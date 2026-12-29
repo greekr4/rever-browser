@@ -549,7 +549,14 @@ mod tests {
         scan.probe_checks = vec![check];
         scan.probe_params = vec![param.map(str::to_owned)];
         scan.keep_requests(&probes, &context.traffic.lock().unwrap());
-        let outcomes = run_probes(&probes, &context, registry, &Arc::default(), |_, _, _| ());
+        let outcomes = run_probes(
+            &probes,
+            &context,
+            registry,
+            &Arc::default(),
+            None,
+            |_, _, _| (),
+        );
         // A burst that nothing speaks against is no finding any more, and there are old ones.
         let result = outcomes[0].as_ref().ok().filter(|_| check == "race");
         let old = result

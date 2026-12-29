@@ -1255,6 +1255,17 @@ impl ExploreLedger {
         waiting
     }
 
+    /// The tab of `worker` is gone before the work on the page `key` was done, and the page gets
+    /// another one: whoever works there next has another number and goes on with it. A page that
+    /// somebody else had stays theirs.
+    pub fn reopen_page(&mut self, key: &str, worker: Worker) {
+        if let Some(state) = self.pages.get_mut(key)
+            && *state == PageState::Done(worker)
+        {
+            *state = PageState::Waiting;
+        }
+    }
+
     /// Claim pressing `label` on the page `page` ([`page_key`]) for `worker` at `now`.
     /// The worker that holds a claim wins it again. A claim with no result for
     /// [`CLAIM_TIMEOUT`] goes to whoever asks next.

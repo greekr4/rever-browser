@@ -255,6 +255,9 @@ and the storage reads. Select your tab with
 <!-- inside -->
 Tabs you open are `user` tabs. A tab marked `agent` belongs to an agent outside
 Rever: leave it alone. You cannot close tabs.
+
+Take a ref from the last answer. One whose element or row says something else by
+now is refused and nothing is done: take a snapshot and choose again.
 <!-- /inside -->
 <!-- outside -->
 Tabs you open are `agent` tabs. A popup your action opens is one too, and the
@@ -264,6 +267,12 @@ opens stays a `user` tab. You may keep 6 tabs open. Reuse one or close one with
 `browser_tabs --action close --tab t3`. Close and keep take ids only, never
 an index. You cannot close the user's tabs. Outside agents open only `http`
 and `https` addresses and `about:blank`.
+
+A ref works, with `--tab` and without it, until its element says something else or
+the text of its row changes. Then it is refused, nothing is done, and the answer
+names the ref that is meant now, if only one can be. The numbers go on from page to
+page: take a ref from an answer, and use a selector in a script you run again. In a
+frame of another site (`f1r3`) only the refs of the last answer count.
 
 When your task is done, call `browser_tabs --action finish --keep t3`. Finish
 closes only your own tabs. List in `--keep` the tabs the user should see.
@@ -285,9 +294,7 @@ Pass `--tab` on every call that takes it. `browser_scroll` and
 tab and do not wait for other agents. Without it they act in the selected tab
 and take turns with every other agent.
 In your own tab with `--tab` an action answers with only what changed since your
-last answer from that tab, and says so. The refs of all other lines still work;
-a row whose text changed has new ones, and an old one is refused with the ref
-that is meant now, if only one can be. `--whole` or `browser_snapshot` gives all
+last answer from that tab, and says so. `--whole` or `browser_snapshot` gives all
 that is in view. Take it after you cut an answer off (`| head`) or a subagent of
 yours used the tab: Rever takes both as read by you.
 An agent with no process to check (`REVB_AGENT`, a terminal session) counts as
@@ -464,6 +471,14 @@ is nothing changed in what it asked, 1 something changed, 2 no verdict, for exam
 signed out. Inputs come from a file of the user:
 `--values values.json` with `{"<command>": {"<flag>": "<value>"}}`.
 
+`api diff openapi.json api.json` lists the calls of an export that are not in an OpenAPI
+file of the site. The file has to be JSON, version 3 or Swagger 2.0, and only methods and
+paths are compared. `Not sure` has each call that may be in the file, with the reason.
+Look at those yourself and do not report them as undocumented. The file can have more
+operations than the export, which has only what pages called: that does not mean that the
+site took them away. Exit code 1 is a call that is not in the file, 0 none. Two exports,
+as in `api diff old.json new.json`, are compared for what changed between them.
+
 ## Secrets
 
 `get_request`, `auth_dump`, `cookie_list`, storage reads and replay results can
@@ -475,7 +490,8 @@ in your answer, write them to files or put them in commands. Prefer
 `scan_secrets`, which mask them (keep `export_client` at its default), and
 describe auth by header name. Never read or copy `control-endpoint.json`.
 `****` in a URL, header, path, body or websocket frame is a mask Rever put
-there. It is not the real value, so do not send it back in a request.
+there. It is not the real value, so do not send it back in a request. A binary
+body or frame with a secret in it, or a compressed one, is `****` as a whole.
 
 Outside Rever, addresses in snapshots, markdown, `dom_extract` results and tab
 rows show `****` in place of a token. A link whose address shows `****` cannot

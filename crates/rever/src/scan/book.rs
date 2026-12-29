@@ -1006,6 +1006,7 @@ impl ScanRun {
             && (!self.collecting.is_empty()
                 || self.book.reading.is_some()
                 || self.book.read_after != Some(self.book.looked)
+                || self.book.site.lists_wait
                 || self.book.open > 0
                 || self.heard_of().next().is_some()
                 || self.sent_waits())
@@ -1299,7 +1300,8 @@ impl ScanRun {
         self.queue.push_back(job);
     }
 
-    /// Reads what the site names, once the first pages are open and once all of them are.
+    /// Reads what the site names, once the first pages are open and once all of them are, and
+    /// again after a pause of the site that came in between.
     fn read_site(&mut self, pages_left: usize) {
         if let Some((_, result)) = &self.book.reading {
             let read = result.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -1311,7 +1313,10 @@ impl ScanRun {
         }
         let due = match self.book.read_after {
             None => true,
-            Some(pages) => pages_left == 0 && pages != self.book.looked,
+            Some(pages) => {
+                let after_pause = self.book.site.lists_wait && !self.site_pause.is_on();
+                after_pause || pages_left == 0 && pages != self.book.looked
+            }
         };
         let Some(read) = self.book.read.clone().filter(|_| due) else {
             return;
@@ -1578,6 +1583,7 @@ impl ScanRun {
     pub(super) fn reads_a_page(&self) -> bool {
         let pages = self.queue.iter().filter(|job| job.task.is_none());
         !self.awaiting_tab.is_empty()
+            || !self.loading.is_empty()
             || !self.collecting.is_empty()
             || pages.filter_map(|job| self.open_tab(&job.url)).count() > 0
     }
@@ -2443,6 +2449,8 @@ mod tests {
         open: Vec<usize>,
         most: usize,
         opened: Vec<String>,
+        /// The pages that were loaded into the tab they have.
+        loaded: Vec<String>,
         /// The tab each session was told, and whether it was open then.
         told: Vec<Option<(usize, bool)>>,
         /// One page after the other gives its links, one with each pump: these wait.
@@ -2500,6 +2508,7 @@ mod tests {
                 open: Vec::new(),
                 most: 0,
                 opened: Vec::new(),
+                loaded: Vec::new(),
                 told: Vec::new(),
                 unread: None,
                 reads: true,
@@ -2522,6 +2531,10 @@ mod tests {
                             self.close(self.tabs);
                         }
                         self.opened.push(url);
+                    }
+                    ScanAction::LoadInTab(tab, url) => {
+                        self.scan.tab_opened(&url, Some(tab));
+                        self.loaded.push(url);
                     }
                     ScanAction::CloseTab(tab) => self.open.retain(|open| *open != tab),
                     ScanAction::CollectLinks(tab) if self.unread.is_some() => {
@@ -2601,6 +2614,41 @@ mod tests {
         std::fs::write(&cli, "#!/bin/sh\nexec cat 3>&1 > /dev/null\n").unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
         bin
+    }
+
+    /// A page that the site refused is not read before it was loaded once more, and never a third
+    /// time.
+    #[test]
+    fn a_page_that_the_site_refused_is_loaded_once_more_before_it_is_read() {
+        let mut row = Row::of(2, Vec::new(), Vec::new());
+        let page = format!("{LAB}page1");
+        let refuse = |row: &Row| {
+            let refused = StoredRequest {
+                method: "GET".to_owned(),
+                url: page.clone(),
+                resource_type: "Document".to_owned(),
+                status: Some(429),
+                started_at: crate::app::now_ms(),
+                response_headers: Some([("retry-after".to_owned(), "1".to_owned())].into()),
+                tab_id: Some(7),
+                ..StoredRequest::default()
+            };
+            row.scan.hear_answers(&[&refused], &[7].into());
+        };
+        refuse(&row);
+        row.pump();
+        let left = |row: &Row| row.scan.queue.iter().any(|job| job.url == page);
+        assert!(left(&row) && row.scan.reads_a_page());
+        assert_eq!(row.loaded, Vec::<String>::new());
+        row.scan.site_pause.wait(|| false);
+        row.pump();
+        assert_eq!(row.loaded, std::slice::from_ref(&page));
+        refuse(&row);
+        row.scan.site_pause.wait(|| false);
+        for _ in 0..3 {
+            row.pump();
+        }
+        assert_eq!((row.loaded.len(), left(&row)), (1, false));
     }
 
     /// The scan closes the tab of a page that was read when another page waits, the start page
@@ -3342,6 +3390,43 @@ mod tests {
         }
     }
 
+    /// A site can allow a foreign origin at one of its addresses only.
+    #[test]
+    fn some_reads_with_a_login_are_asked_for_a_foreign_origin_when_no_answer_allowed_one() {
+        let read = |name: &str| CapturedRequest {
+            has_cookie: true,
+            ..call(name, "GET", &format!("api/{name}?q=1"))
+        };
+        let scan = ScanRun::new(LAB, 4, "full");
+        let asked = |captured: &[CapturedRequest]| -> Vec<String> {
+            let endpoints = captured.iter().map(|row| format!("GET {}", row.url));
+            let endpoints: Vec<String> = endpoints.collect();
+            let checks = scan.plan_checks(&endpoints, captured, &LetIn::default());
+            let probes = checks.probes.iter().enumerate();
+            let cors = probes.filter(|(_, probe)| probe.check == "cors");
+            cors.map(|(at, probe)| {
+                let mut plans = checks.plan.iter();
+                let own = plans.find(|plan| plan.indices.contains(&at)).unwrap();
+                assert_eq!(own.endpoint, probe.endpoint);
+                probe.args["requestId"].as_str().unwrap().to_owned()
+            })
+            .collect()
+        };
+        let mut captured = ["ws", "a", "b", "c", "d", "e", "f"].map(read);
+        // A socket has checks of its own and nothing that allows an origin.
+        captured[0].url = "ws://127.0.0.1:8099/ws".to_owned();
+        assert_eq!(asked(&captured), ["a", "b", "c", "d", "e"]);
+        // An answer that never ends. Its token is checked all the same.
+        captured[1].endless = true;
+        captured[1].authorization = Some("Bearer eyJhbGciOiJIUzI1NiJ9.e30.c2ln".to_owned());
+        assert_eq!(asked(&captured), ["b", "c", "d", "e", "f"]);
+        captured[6].response_acao = Some("https://b.test".to_owned());
+        assert_eq!(asked(&captured), ["f"]);
+        captured[6].response_acao = None;
+        captured.iter_mut().for_each(|row| row.has_cookie = false);
+        assert!(asked(&captured).is_empty());
+    }
+
     /// A user that a session let into a group is no stranger to it any more, nor to what is below
     /// it. What was asked before that counts, and every other thing is checked.
     #[test]
@@ -3665,6 +3750,41 @@ mod tests {
         assert!(calls[1].line.contains("s7") && calls[1].sample.contains("보낸 본문"));
         // Nothing more is sent, so the scan goes on.
         assert!(!row.scan.sent_waits() && row.scan.heard_of().next().is_none());
+    }
+
+    /// The lists of the site are not asked in a pause, and nothing else would ask them later.
+    #[test]
+    fn the_site_is_read_again_after_a_pause_that_cut_the_reading() {
+        use rever_scope::site_pause;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut row = Row::of(1, vec![call("a", "GET", "api/one")], Vec::new());
+        while row.scan.book.sessions == 0 {
+            row.pump();
+        }
+        (row.scan.phase, row.scan.book.open) = (Phase::Workers, 0);
+        assert!(!row.scan.calls_wait());
+        let times = Arc::new(AtomicUsize::new(0));
+        let read = times.clone();
+        row.scan.read_site_with(move || {
+            read.fetch_add(1, Ordering::Relaxed);
+            Site::default()
+        });
+
+        // In the pause it waits, and the scan with it.
+        row.scan.book.site.lists_wait = true;
+        row.scan.site_pause.answered(site_pause::Answer {
+            url: LAB,
+            sent_ms: site_pause::now_ms(),
+            status: 429,
+            retry_after: Some("1"),
+            is_page: false,
+        });
+        row.scan.read_site(0);
+        assert!(times.load(Ordering::Relaxed) == 0 && row.scan.calls_wait());
+        row.scan.site_pause.wait(|| false);
+        row.scan.read_site(0);
+        assert!(times.load(Ordering::Relaxed) == 1 && !row.scan.calls_wait());
     }
 
     /// The last session can end with its tools used up. What it left waits for one more.

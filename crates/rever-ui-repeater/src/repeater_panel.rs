@@ -1892,6 +1892,23 @@ mod tests {
     }
 
     #[gpui::test]
+    fn event_stream_is_in_the_text_field_as_it_came(cx: &mut TestAppContext) {
+        let body = "event: token\ndata: {\"text\":\"hi\"}\n\ndata: [DONE]\n\n";
+        let response = RepeaterResponse {
+            headers: headers(&[("content-type", "text/event-stream")]),
+            body: body.to_owned(),
+            ..ok_response()
+        };
+        let mut stage = open(cx, Ok(response), true);
+        stage.click("repeater-send");
+        assert!(!stage.shown("repeater-response-tree"));
+        let text = stage.panel.read_with(stage.cx, |panel, cx| {
+            panel.response_text.read(cx).text().to_owned()
+        });
+        assert_eq!(text, body);
+    }
+
+    #[gpui::test]
     fn body_of_500kb_is_in_the_text_field_like_a_smaller_one(cx: &mut TestAppContext) {
         let response = RepeaterResponse {
             headers: headers(&[("content-type", "text/plain")]),

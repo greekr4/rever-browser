@@ -114,7 +114,7 @@ fn of_item(url: &Url, item: &str) -> Option<Url> {
 
 /// The addresses to ask, each with the request that was seen for it: one of each kind, those
 /// about `item` first.
-fn addresses(
+pub(crate) fn addresses(
     rows: &[Arc<StoredRequest>],
     values: &[String],
     item: Option<&str>,
@@ -169,6 +169,27 @@ fn addresses(
     });
     of_items.truncate(ADDRESSES);
     of_items
+}
+
+/// `url` asked for as `row` was, with its login or with the `cookies` that the browser has now.
+pub(crate) fn plainly(url: &Url, row: &StoredRequest, cookies: Option<&str>) -> RequestSpec {
+    let headers = row.request_headers.clone().unwrap_or_default();
+    let cookie = cookies
+        .map(str::to_owned)
+        .or_else(|| header(&headers, "cookie"));
+    let authorization = header(&headers, "authorization");
+    let headers = with_credentials(&headers, cookie.as_deref(), authorization.as_deref());
+    // The whole answer, and not that nothing is new.
+    let headers = headers.into_iter().filter(|(name, _)| {
+        let name = name.to_ascii_lowercase();
+        !name.starts_with("if-") && !["accept-encoding", "range", "upgrade"].contains(&&*name)
+    });
+    RequestSpec {
+        url: url.to_string(),
+        method: "GET".to_owned(),
+        headers: headers.collect(),
+        ..RequestSpec::default()
+    }
 }
 
 /// The request that sent one of `values`: the newest that writes.
@@ -248,25 +269,7 @@ impl Tool for ShownWhere {
             let asked = addresses(&rows, &values, item.as_deref());
             let specs: Vec<RequestSpec> = asked
                 .iter()
-                .map(|(url, row)| {
-                    let headers = row.request_headers.clone().unwrap_or_default();
-                    let cookie = cookies.clone().or_else(|| header(&headers, "cookie"));
-                    let authorization = header(&headers, "authorization");
-                    let headers =
-                        with_credentials(&headers, cookie.as_deref(), authorization.as_deref());
-                    // The whole answer, and not that nothing is new.
-                    let headers = headers.into_iter().filter(|(name, _)| {
-                        let name = name.to_ascii_lowercase();
-                        !name.starts_with("if-")
-                            && !["accept-encoding", "range"].contains(&name.as_str())
-                    });
-                    RequestSpec {
-                        url: url.to_string(),
-                        method: "GET".to_owned(),
-                        headers: headers.collect(),
-                        ..RequestSpec::default()
-                    }
-                })
+                .map(|(url, row)| plainly(url, row, cookies.as_deref()))
                 .collect();
             let answers = send_all(specs.clone(), AT_ONCE, TIMEOUT).await;
             let silent = answers.iter().filter(|answer| answer.silent()).count();

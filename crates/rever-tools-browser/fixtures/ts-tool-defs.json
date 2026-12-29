@@ -68,7 +68,7 @@
   },
   {
     "name": "browser_click",
-    "description": "Click the element of a ref from the latest browser_snapshot: scrolls it into view, then sends a real mouse press at its center. With `tab` the press is sent from script. Pass human=true on a site that blocks robots. Returns a fresh snapshot of the page the click led to — DO NOT call browser_snapshot afterwards; older refs are stale. Refs are per tab: pass the `tab` of the snapshot.",
+    "description": "Click the element of a ref from the latest browser_snapshot: scrolls it into view, then sends a real mouse press at its center. With `tab` the press is sent from script. Pass human=true on a site that blocks robots. Returns a fresh snapshot of the page the click led to — DO NOT call browser_snapshot afterwards; the answer says which older refs still work. Refs are per tab: pass the `tab` of the snapshot.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
@@ -115,7 +115,7 @@
   },
   {
     "name": "browser_hover",
-    "description": "Move the real pointer onto the element of a ref from the latest browser_snapshot WITHOUT clicking, to open menus and tooltips that show on hover. Scrolls it into view first. With `tab` the move is sent from script, and what only a CSS :hover rule shows stays closed: select the tab and leave out `tab` for that. Returns a fresh snapshot with what the hover revealed; older refs are stale. Refs are per tab: pass the `tab` of the snapshot.",
+    "description": "Move the real pointer onto the element of a ref from the latest browser_snapshot WITHOUT clicking, to open menus and tooltips that show on hover. Scrolls it into view first. With `tab` the move is sent from script, and what only a CSS :hover rule shows stays closed: select the tab and leave out `tab` for that. Returns a fresh snapshot with what the hover revealed; the answer says which older refs still work. Refs are per tab: pass the `tab` of the snapshot.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
@@ -154,7 +154,7 @@
   },
   {
     "name": "browser_type",
-    "description": "Click the field of a ref from the latest browser_snapshot and type the text key by key, as a person does. submit=true presses Enter after it. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards; older refs are stale. Refs are per tab: pass the `tab` of the snapshot. There the text is set in one step and replaces what the field holds; without `tab` it is typed beside it.",
+    "description": "Click the field of a ref from the latest browser_snapshot and type the text key by key, as a person does. submit=true presses Enter after it. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards; the answer says which older refs still work. Refs are per tab: pass the `tab` of the snapshot. There the text is set in one step and replaces what the field holds; without `tab` it is typed beside it.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",

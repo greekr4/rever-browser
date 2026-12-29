@@ -278,18 +278,19 @@ fn to_entry(raw: &Value, request_id: String) -> Option<StoredRequest> {
         .and_then(|initiator| initiator.get("stack")?.get("callFrames")?.as_array())
         .filter(|frames| !frames.is_empty());
     let body = text(content, "text");
+    let in_base64 = |part| text(part, "encoding") == Some("base64");
+    // Other tools break the lines of a base64 text.
+    let one_line = |wrapped: &str| wrapped.split_ascii_whitespace().collect::<String>();
     let released = body.is_none() && text(content, "comment") == Some(RELEASED_BODY);
     let post_data = request.and_then(|request| request.get("postData"));
     let posted = text(post_data, "text");
     // The format has no name for a binary body here: this is the one it has for an answer.
-    // Other tools write a text like this too, and break its lines.
-    let bytes = posted
-        .filter(|_| text(post_data, "encoding") == Some("base64"))
-        .and_then(|posted| {
-            let line: String = posted.split_ascii_whitespace().collect();
-            let digits = line.trim_end_matches('=');
-            STANDARD_NO_PAD.decode(digits).ok()
-        });
+    // Other tools write a text like this too.
+    let bytes = posted.filter(|_| in_base64(post_data)).and_then(|posted| {
+        let line = one_line(posted);
+        let digits = line.trim_end_matches('=');
+        STANDARD_NO_PAD.decode(digits).ok()
+    });
     let sent = match bytes {
         Some(bytes) => Some(encode_request_body(bytes)),
         None => posted.map(|text| EncodedBody {
@@ -327,9 +328,11 @@ fn to_entry(raw: &Value, request_id: String) -> Option<StoredRequest> {
             .then_some(true),
         request_post_data: sent.map(|sent| sent.text),
         response_headers: Some(header_record(response.and_then(|r| r.get("headers")))),
-        response_body: body.map(str::to_owned),
-        response_body_base64: (body.is_some() && text(content, "encoding") == Some("base64"))
-            .then_some(true),
+        response_body: body.map(|body| match in_base64(content) {
+            true => one_line(body),
+            false => body.to_owned(),
+        }),
+        response_body_base64: (body.is_some() && in_base64(content)).then_some(true),
         initiator_type: text(initiator, "type")
             .filter(|kind| !kind.is_empty())
             .map(str::to_owned),
@@ -606,6 +609,21 @@ mod tests {
         // A part of a body is no body to send again.
         let row = posted(json!({ "text": "a=1", "comment": "truncated (original 9 bytes)" }));
         assert!(row.check_body_is_whole().is_err());
+    }
+
+    #[test]
+    fn the_line_breaks_of_a_base64_answer_are_left_out() {
+        for (encoding, kept) in [
+            (json!("base64"), "iVBOR/8="),
+            (json!(null), " iVBO\r\nR/8=\n"),
+        ] {
+            let mut entry = chrome_entry();
+            let content = &mut entry["response"]["content"];
+            content["text"] = json!(" iVBO\r\nR/8=\n");
+            content["encoding"] = encoding;
+            let row = &har_to_entries(&har(vec![entry]), "imp1").unwrap().entries[0];
+            assert_eq!(row.response_body.as_deref(), Some(kept));
+        }
     }
 
     #[test]

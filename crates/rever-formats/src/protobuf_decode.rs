@@ -3,6 +3,8 @@
 //! structure without a .proto schema. Pure functions only, so it stays
 //! unit-testable.
 
+use std::borrow::Cow;
+
 use base64::Engine as _;
 use indexmap::IndexMap;
 use indexmap::map::Entry;
@@ -354,6 +356,81 @@ pub fn decode_protobuf(buf: &[u8], options: ProtobufDecodeOptions) -> ProtobufDe
     }
 }
 
+/// `Buffer.from(text, 'base64')` (and `'base64url'`, which Node decodes the
+/// same way): both alphabets, characters outside them skipped, decoding
+/// stopped at the first `=`. It never fails. Node reads only the low byte of
+/// each code unit, so a non-ASCII character counts as whatever that byte is.
+pub fn base64_bytes(units: impl IntoIterator<Item = u16>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut bits, mut pending) = (0u32, 0u32);
+    for unit in units {
+        let c = unit as u8;
+        let sextet = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        bits = (bits << 6) | u32::from(sextet);
+        pending += 6;
+        if pending >= 8 {
+            pending -= 8;
+            out.push((bits >> pending) as u8);
+        }
+    }
+    out
+}
+
+/// The bytes of a grpc-web-text body. The server writes it in pieces, each base64 with a
+/// padding of its own, so the padding does not end it.
+pub fn web_text_bytes(text: &[u8]) -> Vec<u8> {
+    text.split(|byte| *byte == b'=')
+        .flat_map(|piece| base64_bytes(piece.iter().map(|byte| u16::from(*byte))))
+        .collect()
+}
+
+/// The largest message [`decode_body`] takes.
+///
+/// shortcut: the window builds the tree of the result on its own thread, up to a tenth of a
+/// second for this much. Decode off that thread when larger messages are to be read.
+const MAX_BODY: usize = 64 * 1024;
+
+/// The longest stored text [`decode_body`] looks into: Base64 makes a message longer, and
+/// the many short pieces of grpc-web-text make it longer still.
+const MAX_STORED: usize = 4 * MAX_BODY;
+
+/// A captured body as protobuf, when its `content_type` says that it is. `None` for any
+/// other type, for an empty message, for bytes that do not parse and for a message over
+/// [`MAX_BODY`]. `bytes` reads the `stored` text, and only when type and length fit.
+pub fn decode_body<'a>(
+    stored: &'a str,
+    content_type: &str,
+    bytes: impl FnOnce(&'a str) -> Option<Cow<'a, [u8]>>,
+) -> Option<ProtobufDecodeResult> {
+    // Not the parameters: `multipart/signed; protocol=...` is no protobuf.
+    let kind = content_type.split(';').next()?.to_ascii_lowercase();
+    if !["proto", "grpc"].iter().any(|name| kind.contains(name)) || kind.contains("json") {
+        return None;
+    }
+    if stored.len() > MAX_STORED {
+        return None;
+    }
+    let mut bytes = bytes(stored)?;
+    if kind.contains("grpc-web-text") {
+        bytes = Cow::Owned(web_text_bytes(&bytes));
+    }
+    if bytes.is_empty() || bytes.len() > MAX_BODY {
+        return None;
+    }
+    let decoded = decode_protobuf(&bytes, ProtobufDecodeOptions::default());
+    // A frame says itself why it is not read. A bare message with an error is no message.
+    let reads = decoded.grpc_web || decoded.frames.iter().all(|frame| frame.error.is_none());
+    reads.then_some(decoded)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
@@ -587,6 +664,92 @@ mod tests {
         let res = decode(&engine.decode(b64).unwrap());
         assert!(res.grpc_web);
         assert_eq!(json(&res.frames[0].fields)["#1"]["value"], 150);
+    }
+
+    // a captured body, by its content type
+
+    /// [`decode_body`] on `bytes` as a capture keeps the ones that are no text.
+    fn decode_stored(bytes: &[u8], kind: &str) -> Option<ProtobufDecodeResult> {
+        let engine = base64::engine::general_purpose::STANDARD;
+        decode_body(&engine.encode(bytes), kind, |stored| {
+            engine.decode(stored).ok().map(Cow::Owned)
+        })
+    }
+
+    #[test]
+    fn decode_body_reads_the_stored_text_only_when_type_and_length_fit() {
+        let unread =
+            |stored: &str, kind: &str| decode_body(stored, kind, |_| panic!("{kind} was read"));
+        let long = "A".repeat(MAX_STORED + 1);
+        assert_eq!(unread("CJYB", "application/pdf"), None);
+        assert_eq!(unread(&long, "application/x-protobuf"), None);
+        assert_eq!(unread(&long, "application/grpc-web-text"), None);
+    }
+
+    #[test]
+    fn decode_body_reads_a_message_a_frame_and_grpc_web_text() {
+        let bare = [tag(1, 0), varint(150)].concat();
+        let framed = [data_frame(), trailer_frame()].concat();
+        // Each piece is base64 with a padding of its own.
+        let engine = base64::engine::general_purpose::STANDARD;
+        let text = [data_frame(), trailer_frame()].map(|piece| engine.encode(piece));
+        assert!(text[0].ends_with('='));
+        for (body, kind) in [
+            (bare.clone(), "application/x-protobuf"),
+            (bare, "Application/Vnd.Google.Protobuf; proto=a.B"),
+            (framed.clone(), "application/grpc-web+proto"),
+            (framed, "application/grpc"),
+            (
+                text.concat().into_bytes(),
+                "application/grpc-web-text; charset=utf-8",
+            ),
+        ] {
+            let decoded = decode_stored(&body, kind).unwrap_or_else(|| panic!("{kind}"));
+            let first = json(&decoded.frames[0].fields);
+            assert_eq!(first["#1"]["value"], 150, "{kind}");
+        }
+    }
+
+    #[test]
+    fn decode_body_leaves_other_types_and_what_does_not_parse() {
+        let bare = [tag(1, 0), varint(150)].concat();
+        for kind in [
+            "application/json",
+            "application/json+protobuf",
+            "application/grpc-web+json",
+            "application/octet-stream",
+            "multipart/signed; protocol=\"application/x-protobuf\"",
+            "",
+        ] {
+            assert_eq!(decode_stored(&bare, kind), None, "{kind}");
+        }
+        let kind = "application/x-protobuf";
+        assert_eq!(decode_stored(b"", kind), None);
+        assert_eq!(decode_stored(b"syntax = \"proto3\";", kind), None);
+        // The start of a message whose rest was cut off.
+        assert_eq!(decode_stored(&data_frame()[..7], "application/grpc"), None);
+    }
+
+    #[test]
+    fn decode_body_takes_a_message_of_64_kb_and_no_larger_one() {
+        let message = |length: usize| {
+            // A tag of one byte and a length of three.
+            let body = len_delim(1, &vec![b'a'; length - 4]);
+            assert_eq!(body.len(), length);
+            body
+        };
+        let kind = "application/x-protobuf";
+        assert!(decode_stored(&message(MAX_BODY), kind).is_some());
+        assert_eq!(decode_stored(&message(MAX_BODY + 1), kind), None);
+    }
+
+    #[test]
+    fn decode_body_keeps_the_note_of_a_compressed_frame() {
+        let body = [grpc_frame(1, &[0x1f, 0x8b]), trailer_frame()].concat();
+        let decoded = decode_stored(&body, "application/grpc+proto").unwrap();
+        let frame = json(&decoded.frames[0]);
+        assert!(frame["error"].as_str().unwrap().contains("not unpacked"));
+        assert_eq!(json(&decoded.frames[1])["trailerText"], "grpc-status:0\r\n");
     }
 
     #[test]

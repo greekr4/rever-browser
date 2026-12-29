@@ -701,16 +701,24 @@ const MAY_CHANGE: &[&str] = &[
     "shutdown",
 ];
 
-/// The starts of words that are written as one, such as `deleteuser`. For a check too.
-const CHANGE_STARTS: &[&str] = &[
+/// The [`CHANGES`] words that take something away and stay clear when they are written
+/// together with another word ([`joins_change`]). The others do not, since usual names hold
+/// them by chance: `address`, `createdat`, `dispatch`, `camerasettings` (erase), `logoffset`.
+/// For a check too.
+const CLEAR_CHANGES: &[&str] = &[
     "delete",
     "remove",
     "destroy",
+    "purge",
+    "revoke",
+    "terminate",
+    "cancel",
+    "deactivate",
+    "unsubscribe",
+    "unfollow",
+    "unpublish",
     "logout",
     "signout",
-    "unsubscribe",
-    "deactivate",
-    "cancel",
 ];
 
 const SECRET_WORDS: &[&str] = &[
@@ -757,6 +765,15 @@ static BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
 static JWT_RE: LazyLock<Regex> =
     LazyLock::new(|| fixed_regex(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"));
 static MUTATION_RE: LazyLock<Regex> = LazyLock::new(|| fixed_regex(r"(?-u:\b)mutation(?-u:\b)"));
+/// The endings that make a state or a thing of a [`CLEAR_CHANGES`] word: the English ones, with
+/// the field names `deletedat`, `deletedby` and `deletedon`, and the Spanish, Portuguese and
+/// Italian ones of `cancel`, the one word of the list that these languages have too.
+static ENDING_RE: LazyLock<Regex> = LazyLock::new(|| {
+    fixed_regex(concat!(
+        r"^l?(?:e?d(?:at|by|on)?|e?rs?|e?s|ing|able|ations?|ments?",
+        r"|ad[oa]s?|at[aeio]|amentos?|acao|acoes|aci(?:on(?:es)?)?|azion[ei])$",
+    ))
+});
 static PLACEHOLDER_RE: LazyLock<Regex> = LazyLock::new(|| fixed_regex(r"\{([^}]+)\}"));
 
 /// JavaScript's whitespace set (`String.prototype.trim`).
@@ -1053,12 +1070,29 @@ fn acts(raw: &str) -> bool {
     MUTATION_RE.is_match(&sent) || names_change(&sent)
 }
 
-/// Whether `value` holds a word that may name a change ([`MAY_CHANGE`], [`CHANGE_STARTS`]).
-fn may_change(value: &str) -> bool {
-    words_of(&decoded(value)).iter().any(|word| {
-        MAY_CHANGE.contains(&word.as_str())
-            || CHANGE_STARTS.iter().any(|start| word.starts_with(start))
-    })
+/// Whether `value` holds a change that [`dangerous_intent`] does not see: one in a joined word
+/// ([`joins_change`]), and when `strict` also a word that only may name one ([`MAY_CHANGE`],
+/// the forms of [`CLEAR_CHANGES`]).
+fn may_change(value: &str, strict: bool) -> bool {
+    let in_doubt = |word: &str| {
+        MAY_CHANGE.contains(&word) || CLEAR_CHANGES.iter().any(|change| word.starts_with(change))
+    };
+    words_of(&decoded(value))
+        .iter()
+        .any(|word| joins_change(word) || (strict && in_doubt(word)))
+}
+
+/// Whether `word` names a change in one word with something else, as `deleteuser`, `userdelete`
+/// and `userdeleteall` do. The rule: a [`CLEAR_CHANGES`] word anywhere in it is a change, unless
+/// nothing but an ending of its own follows ([`ENDING_RE`]), as in `cancelled` and `isdeleted`.
+/// `deletedocument` begins like `deleted` and deletes, so `deleteditems` counts too.
+fn joins_change(word: &str) -> bool {
+    // The usual words of the dictionary that hold a clear one by chance.
+    !matches!(word, "deleterious" | "determinate" | "indeterminate")
+        && CLEAR_CHANGES.iter().any(|change| {
+            let mut behind = word.split(change).skip(1);
+            behind.any(|rest| !ENDING_RE.is_match(rest))
+        })
 }
 
 /// The words of `text` in lower case, past camel case and separators.
@@ -1923,9 +1957,10 @@ fn effect_for(method: &str, template: &str, name: &str, raw: &str, page: bool) -
 
 /// What a call of `command` with the values `given` does, judged as a captured call is
 /// ([`effect_for`]), and a HEAD or an OPTIONS by its words too. [`CliCommand::effect`] is
-/// not asked: a file can say anything there. `strict` is for a call that nobody named, sent
-/// among others: a word that only may name a change counts too, and a page with a form is a
-/// read only when it goes out with the mark of the site's router.
+/// not asked: a file can say anything there. A clear change in a joined word counts as well
+/// ([`joins_change`]). `strict` is for a call that nobody named, sent among others: a word
+/// that only may name a change counts too, and a page with a form is a read only when it goes
+/// out with the mark of the site's router.
 pub fn effect_of(command: &CliCommand, given: &Record<String>, strict: bool) -> CliEffect {
     let (path, fixed) = command
         .path
@@ -1943,7 +1978,7 @@ pub fn effect_of(command: &CliCommand, given: &Record<String>, strict: bool) -> 
     for (name, value) in sent() {
         raw.push_str(&format!("&{name}={value}"));
     }
-    if strict && (may_change(path) || may_change(&raw)) {
+    if may_change(path, strict) || may_change(&raw, strict) {
         return CliEffect::Write;
     }
     // Many servers run what a GET does for a HEAD too.
@@ -6541,7 +6576,6 @@ mod tests {
             ("/portfolio/create", &[][..]),
             ("/cart/add", &[]),
             ("/api/items/update", &[]),
-            ("/deleteuser", &[]),
             ("/orders/cancelled", &[]),
             ("/notifications/clear", &[]),
             ("/items/archive", &[]),
@@ -6563,6 +6597,120 @@ mod tests {
             let strict = judged_as(true, path, given);
             assert_eq!(strict, CliEffect::Read, "{path} {given:?}");
         }
+    }
+
+    /// What a GET of `path` with the values `given` does when the user named the command, and
+    /// when nobody did.
+    fn named_and_not(path: &str, given: &[(&str, &str)]) -> [CliEffect; 2] {
+        let given = given
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        [false, true].map(|strict| effect_of(&command("get-it", "GET", path), &given, strict))
+    }
+
+    const HELD: [CliEffect; 2] = [CliEffect::Write; 2];
+    const ASKED: [CliEffect; 2] = [CliEffect::Read; 2];
+    const ASKED_BY_NAME: [CliEffect; 2] = [CliEffect::Read, CliEffect::Write];
+
+    #[test]
+    fn a_clear_change_anywhere_in_a_joined_word_is_a_write() {
+        for change in CLEAR_CHANGES {
+            for path in [
+                format!("/{change}user"),
+                format!("/user{change}"),
+                format!("/user{change}all"),
+            ] {
+                assert_eq!(named_and_not(&path, &[]), HELD, "{path}");
+            }
+        }
+        for (path, given) in [
+            ("/DELETEUSER", &[][..]),
+            ("/ajaxdeletecomment.php", &[]),
+            ("/%64eleteuser", &[]),
+            ("/cart/removeItem", &[]),
+            ("/items?deleteuser=7", &[]),
+            ("/items", &[("userdelete", "7")]),
+            ("/items", &[("action", "bulkdeleteusers")]),
+            // It brings something back.
+            ("/undelete", &[]),
+            // What follows looks like an ending and is a word.
+            ("/cancelads", &[]),
+            ("/cancelaction", &[]),
+            // `deleted` with something behind it can be another word after `delete`.
+            ("/deletedocument", &[]),
+            ("/deletedb", &[]),
+            ("/deleteditems", &[]),
+        ] {
+            assert_eq!(named_and_not(path, given), HELD, "{path} {given:?}");
+        }
+    }
+
+    #[test]
+    fn a_state_is_asked_when_the_user_names_the_command() {
+        for path in [
+            "/removed",
+            "/deletes",
+            "/orders/canceled",
+            "/cancellations",
+            "/pedidos/cancelados",
+            "/pedidos?estado=cancelado",
+            "/pedidos?status=cancelada",
+            "/ordini?stato=cancellato",
+            "/cancelaciones",
+            "/cancelaci%C3%B3n",
+            "/cancelacao",
+            "/cancelamentos",
+            "/cancellazioni",
+        ] {
+            assert_eq!(named_and_not(path, &[]), ASKED_BY_NAME, "{path}");
+        }
+        // Not at the start of a word it is no doubt either.
+        for path in [
+            "/undeleted-items",
+            "/items?includedeleted=false",
+            "/orders/gecanceld",
+        ] {
+            assert_eq!(named_and_not(path, &[]), ASKED, "{path}");
+        }
+    }
+
+    #[test]
+    fn the_field_that_holds_the_time_of_a_change_is_a_state() {
+        for field in [
+            "deletedat",
+            "canceledat",
+            "cancelledby",
+            "destroyedat",
+            "unpublishedon",
+            "unfollowedat",
+        ] {
+            let sorted = named_and_not("/items", &[("sort", field)]);
+            assert_eq!(sorted, ASKED_BY_NAME, "{field}");
+        }
+    }
+
+    #[test]
+    fn a_word_that_holds_a_change_by_chance_is_a_read() {
+        for path in [
+            "/tasks?state=indeterminate",
+            "/tasks?state=determinate",
+            "/camerasettings",
+            "/logs?logoffset=20",
+            "/storemovements",
+            "/address",
+            "/dispatch",
+            "/preset",
+            "/payload",
+            "/items?sort=createdat",
+            "/items?updatetime=7",
+        ] {
+            assert_eq!(named_and_not(path, &[]), ASKED, "{path}");
+        }
+        let effect = named_and_not("/variants?effect=deleterious", &[]);
+        assert_eq!(effect, ASKED_BY_NAME);
+        // Not one of them.
+        assert_eq!(named_and_not("/nodeterminate", &[]), HELD);
     }
 
     #[test]

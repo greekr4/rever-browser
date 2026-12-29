@@ -32,6 +32,7 @@ use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use rever_tools_http::{
     build_request_spec, parse_raw_response, raw_request_of, restore_marker, send_raw_over_socket,
+    turned_away,
 };
 use serde_json::{Value, json};
 use url::Url;
@@ -294,7 +295,8 @@ fn target_order(base_url: &str) -> [&'static str; 3] {
     targets
 }
 
-/// Replay `spec` once over a raw socket and reduce the reply to status + body.
+/// Replay `spec` once over a raw socket and reduce the reply to status + body. `None` when the
+/// site had no time for it too: that says nothing of the address it was given.
 fn raw_fetch(spec: &rever_tools_http::RequestSpec, u: &Url) -> Option<FetchReply> {
     let host = u.host_str()?;
     let port = u
@@ -320,6 +322,9 @@ fn raw_fetch(spec: &rever_tools_http::RequestSpec, u: &Url) -> Option<FetchReply
     let payload = raw_request_of(spec, &path_and_search, &headers, &host_line);
     let raw = send_raw_over_socket(host, port, &payload, tls, RAW_TIMEOUT).ok()?;
     let parsed = parse_raw_response(&raw);
+    if turned_away(parsed.status, &parsed.headers) {
+        return None;
+    }
     Some(FetchReply {
         status: parsed.status,
         body: parsed.body,

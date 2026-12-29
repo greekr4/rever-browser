@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use rever_tools_http::SendOutcome;
+use rever_tools_http::{SendOutcome, turned_away};
 use serde_json::Value;
 
 use crate::common::encode_uri_component;
@@ -206,6 +206,8 @@ pub struct Rounds {
     asked: Vec<(bool, u16, String)>,
     /// What the requests carried. An answer may repeat it, the one of an earlier call too.
     sent: Vec<String>,
+    /// The site had no time for one of them, so nothing is proven any more.
+    broken: bool,
 }
 
 impl Default for Rounds {
@@ -215,6 +217,7 @@ impl Default for Rounds {
             known: 0,
             asked: Vec::new(),
             sent: Vec::new(),
+            broken: false,
         }
     }
 }
@@ -239,7 +242,8 @@ impl Rounds {
     pub fn next(&self) -> Option<(usize, bool)> {
         let asked = self.asked.len() - self.known;
         let truth = *self.order.get(asked)?;
-        (asked < 2 || self.difference().is_some()).then_some((asked / 2, truth))
+        let goes_on = !self.broken && (asked < 2 || self.difference().is_some());
+        goes_on.then_some((asked / 2, truth))
     }
 
     /// Keeps the answer to the condition [`Self::next`] gave, asked with the texts `sent`.
@@ -250,6 +254,7 @@ impl Rounds {
             Some(to) => format!("{} {}", out.body, to.split(['?', '#']).next().unwrap_or(to)),
             None => out.body.clone(),
         };
+        self.broken |= turned_away(out.status, &out.headers);
         self.asked.push((truth, out.status, body));
         self.sent.extend(sent.iter().map(|text| (*text).to_owned()));
     }
@@ -268,7 +273,7 @@ impl Rounds {
 
     /// Where every answer followed the condition once all pairs were asked.
     pub fn verdict(&self) -> Option<String> {
-        (self.asked.len() - self.known == self.order.len())
+        (!self.broken && self.asked.len() - self.known == self.order.len())
             .then(|| self.difference())
             .flatten()
     }
@@ -323,6 +328,23 @@ mod tests {
             calls += 1;
         }
         (calls, rounds.verdict())
+    }
+
+    /// A site that has no time for every false condition says nothing of the condition.
+    #[test]
+    fn a_refusal_of_a_busy_site_ends_the_rounds_without_a_verdict() {
+        for (status, proof) in [(429, false), (503, true)] {
+            let mut rounds = Rounds::default();
+            while let Some((_, truth)) = rounds.next() {
+                let out = SendOutcome {
+                    status: if truth { 200 } else { status },
+                    body: if truth { "3 results" } else { "no results" }.to_owned(),
+                    ..SendOutcome::default()
+                };
+                rounds.answered(truth, &[], &out);
+            }
+            assert_eq!(rounds.verdict().is_some(), proof, "{status}");
+        }
     }
 
     #[test]

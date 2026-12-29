@@ -26,7 +26,7 @@ use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use rever_tools_http::{
     RequestSpec, build_request_spec, parse_raw_response, raw_request_of, restore_marker,
-    send_raw_over_socket,
+    send_raw_over_socket, turned_away,
 };
 use serde_json::{Value, json};
 use url::Url;
@@ -222,11 +222,14 @@ fn inject_and_replay(
     let payload = raw_request_of(base, &path_and_search, &headers, &host_line);
     let raw = send_raw_over_socket(real_host, port, &payload, tls, RAW_TIMEOUT).ok()?;
     let parsed = parse_raw_response(&raw);
+    // Every page of a site can have links to it, the one that says no too.
+    let own_links = !turned_away(parsed.status, &parsed.headers)
+        && detect_reflection(&parsed.body, &parsed.headers, own_host).reflects_url();
     Some(ActiveReply {
         header: inject_header,
         status: parsed.status,
         reflection: detect_reflection(&parsed.body, &parsed.headers, EVIL_HOST),
-        own_links: detect_reflection(&parsed.body, &parsed.headers, own_host).reflects_url(),
+        own_links,
     })
 }
 

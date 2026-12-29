@@ -16,8 +16,9 @@ use rever_analysis::source_scan::inline_scripts;
 use rever_core::traffic::{StoredRequest, site_call};
 use rever_scope::fence::beyond_a_yes;
 use rever_scope::scope::port_key;
+use rever_scope::site_pause::SitePause;
 use rever_tools_api::tool::ToolContext;
-use rever_tools_http::{RequestSpec, SendOutcome, send_all, stop_on};
+use rever_tools_http::{RequestSpec, SendOutcome, send_all, stop_on, tell};
 use serde_json::Value;
 
 use super::named::{NamedBy, Site};
@@ -427,13 +428,17 @@ pub(crate) struct Fields {
     found: Mutex<BTreeMap<String, Vec<String>>>,
     /// Once it is set nothing more goes out: the user stopped the scan.
     stop: Arc<AtomicBool>,
+    /// The scan waits for what this reads, so nothing here waits for the pause: no list is asked
+    /// while it is on.
+    pause: Arc<SitePause>,
 }
 
 impl Fields {
-    pub(crate) fn new(stop: Arc<AtomicBool>) -> Self {
+    pub(crate) fn new(stop: Arc<AtomicBool>, pause: Arc<SitePause>) -> Self {
         Self {
             found: Mutex::default(),
             stop,
+            pause,
         }
     }
 
@@ -464,15 +469,23 @@ impl Fields {
             let cookies = cookies.join("; ");
             let (scripts, forms) = (scripts_of(rows, target), forms_of(site));
             for list in all {
+                if self.pause.is_on() {
+                    site.lists_wait = true;
+                    break;
+                }
                 let questions = questions(&list, &scripts, &forms);
                 let specs = specs(&list, &questions, &cookies);
                 let answers = runtime.block_on(send_all(specs, AT_ONCE, TIMEOUT));
+                for answer in &answers {
+                    tell(&self.pause, answer);
+                }
                 let stopped = self.stop.load(Ordering::Relaxed);
                 if stopped
                     || answers
                         .iter()
                         .any(|answer| matches!(answer.status, 429 | 503))
                 {
+                    site.lists_wait = self.pause.is_on();
                     break;
                 }
                 found.insert(list.url.to_string(), listened(&questions, &answers));
@@ -665,11 +678,12 @@ mod tests {
         ];
         let context = ToolContext::new(Arc::default(), Arc::new(NoBrowser), std::env::temp_dir());
         let mut site = Site::default();
-        let stopped = Fields::new(Arc::new(AtomicBool::new(true)));
+        let no_pause = Arc::new(SitePause::new(&site_url));
+        let stopped = Fields::new(Arc::new(AtomicBool::new(true)), no_pause.clone());
         stopped.find(&rows, &mut site, &site_url, &context);
         assert_eq!(site.fields, []);
         let find = move || {
-            let fields = Fields::new(Arc::default());
+            let fields = Fields::new(Arc::default(), no_pause);
             fields.find(&rows, &mut site, &site_url, &context);
             (site, site_url)
         };
@@ -678,6 +692,57 @@ mod tests {
         let list = format!("{site_url}/api/seats?q=a");
         let expected = vec!["tutor".to_owned(), "debug=1".to_owned()];
         assert_eq!(site.fields, [(list, expected)]);
+    }
+
+    /// The scan waits for this, so it does not wait itself.
+    #[test]
+    fn a_list_that_is_refused_begins_a_pause_and_no_list_is_asked_in_one() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site_url = format!("http://{}", server.local_addr().unwrap());
+        let came = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let heard = came.clone();
+        std::thread::spawn(move || {
+            for mut socket in server.incoming().flatten() {
+                heard.fetch_add(1, Ordering::Relaxed);
+                let _ = socket.read(&mut [0; 4096]);
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        let rows = ["/api/seats?q=a", "/api/rooms?q=a"].map(|path| {
+            Arc::new(StoredRequest {
+                request_id: path.to_owned(),
+                method: "GET".to_owned(),
+                url: format!("{site_url}{path}"),
+                resource_type: "XHR".to_owned(),
+                status: Some(200),
+                response_body: Some(r#"{"rows":[{"id":1},{"id":2}]}"#.to_owned()),
+                ..StoredRequest::default()
+            })
+        });
+        let context = ToolContext::new(Arc::default(), Arc::new(NoBrowser), std::env::temp_dir());
+        let pause = Arc::new(SitePause::new(&site_url));
+        let since = std::time::Instant::now();
+        let own = pause.clone();
+        // The stop holds for the thread that was stopped.
+        let asked = std::thread::spawn(move || {
+            let mut site = Site::default();
+            assert_eq!(lists(&rows, &site, &site_url).len(), 2);
+            let fields = Fields::new(Arc::default(), own);
+            [(); 2].map(|()| {
+                site.lists_wait = false;
+                fields.find(&rows, &mut site, &site_url, &context);
+                assert!(site.lists_wait);
+                came.load(Ordering::Relaxed)
+            })
+        });
+        let [first, second] = asked.join().unwrap();
+        assert!(first > 0);
+        assert_eq!(second, first);
+        assert_eq!(pause.pauses().count, 1);
+        assert!(since.elapsed() < Duration::from_secs(9), "it waited");
     }
 
     /// A thing has more fields in the answers than a page sends for it.

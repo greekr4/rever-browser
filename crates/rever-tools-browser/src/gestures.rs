@@ -20,6 +20,7 @@ use rever_snapshot::snapshot::{
 };
 use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{Browser, LoadState, ToolContext};
+use rever_tools_api::utils::named_ref;
 use serde_json::Value;
 use tokio::time::Instant;
 
@@ -162,11 +163,9 @@ pub(crate) fn ref_element(r: &str) -> String {
 /// can mark the other call's element. It is cosmetic; keys never go by `picked`.
 const SELECTOR_ELEMENT: &str = "(() => { const s = window.__reverSnapshot; const el = s && s.picked; if (s) s.picked = null; return el })()";
 
-pub(crate) fn entry(ctx: &ToolContext, r: &str) -> Result<RefEntry, String> {
-    let snapshotter = snapshotter(ctx);
-    snapshotter
-        .ref_entry(r)
-        .ok_or_else(|| snapshotter.no_ref(r))
+/// The element of a ref of the selected tab, for an action that is about to use it.
+pub(crate) async fn entry(ctx: &ToolContext, r: &str) -> Result<RefEntry, String> {
+    snapshotter(ctx).ref_to_use(ctx.browser.as_ref(), r).await
 }
 
 /// `button "Save"`: what a ref is, for the result line of a background tab action.
@@ -525,7 +524,7 @@ pub(crate) async fn click_ref_with(
     pointer: Pointer,
 ) -> Result<Before, String> {
     let held = hold_tab(ctx, None).await?;
-    let entry = entry(ctx, r)?;
+    let entry = entry(ctx, r).await?;
     let label = if mouse == Mouse::default() {
         named("AI click", &entry, 32)
     } else if mouse.click_count == Some(2.0) {
@@ -551,7 +550,7 @@ pub(crate) async fn hover_ref(
     pointer: Pointer,
 ) -> Result<Before, String> {
     let held = hold_tab(ctx, None).await?;
-    let label = named("AI hover", &entry(ctx, r)?, 32);
+    let label = named("AI hover", &entry(ctx, r).await?, 32);
     let point = snapshotter(ctx)
         .point_for_ref(ctx.browser.as_ref(), r)
         .await?;
@@ -571,7 +570,7 @@ pub(crate) async fn type_ref(
 ) -> Result<Before, String> {
     outside_typing_limit(text)?;
     let held = hold_tab(ctx, None).await?;
-    let label = named("AI type →", &entry(ctx, r)?, 24);
+    let label = named("AI type →", &entry(ctx, r).await?, 24);
     let snapshotter = snapshotter(ctx);
     let point = snapshotter
         .point_to_type_into(ctx.browser.as_ref(), r)
@@ -588,16 +587,6 @@ pub(crate) async fn type_ref(
         .type_text(&ctx.browser, text, submit, held.key)
         .await?;
     Ok(held.done())
-}
-
-/// The ref a selector names, `r12` or `@r12`. It goes the way of a ref, which knows the
-/// snapshot it is from.
-pub(crate) fn named_ref(selector: &str) -> Option<&str> {
-    let name = selector.trim();
-    let name = name.strip_prefix('@').unwrap_or(name);
-    let digits = name.strip_prefix('r')?;
-    let number = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
-    number.then_some(name)
 }
 
 pub(crate) async fn hover_selector(
@@ -711,6 +700,7 @@ pub(crate) async fn draw_on_ref(
     pointer: Pointer,
 ) -> Result<Before, String> {
     let held = hold_tab(ctx, None).await?;
+    entry(ctx, r).await?;
     let bounds = snapshotter(ctx)
         .marked_point_for_ref(ctx.browser.as_ref(), r)
         .await?;
@@ -801,6 +791,9 @@ pub(crate) async fn drag_ref(
     pointer: Pointer,
 ) -> Result<(&'static str, Before), String> {
     let held = hold_tab(ctx, None).await?;
+    for r in [from_ref, to_ref] {
+        entry(ctx, r).await?;
+    }
     let snapshotter = snapshotter(ctx);
     let mut scrolled = false;
     let mut point = async |r: &str| -> Result<Point, String> {
@@ -881,7 +874,7 @@ pub(crate) async fn upload_to_ref(
     paths: &[&str],
     target: Option<(u32, String)>,
 ) -> Result<Attached, String> {
-    entry(ctx, r)?;
+    entry(ctx, r).await?;
     let missing: Vec<&str> = paths
         .iter()
         .copied()
@@ -1144,15 +1137,24 @@ pub(crate) async fn wait_for_settle_in(ctx: &ToolContext, opts: Settle, tab_id: 
 mod tests {
     use rever_core::traffic::RequestPatch;
     use rever_snapshot::snapshot::SnapshotOptions;
-    use rever_tools_api::tool::{Input, TabInfo};
+    use rever_tools_api::tool::{Input, TabInfo, Tool};
     use serde_json::json;
 
     use rever_tools_api::tool::unsupported;
 
-    use rever_tools_api::caller::as_external;
+    use rever_tools_api::caller::{
+        AgentId, add_scan_session, as_external, as_external_agent, as_own_agent, as_saved_steps,
+    };
 
     use super::*;
-    use crate::test_support::{FakeBrowser, context, settle_overlay};
+    use crate::browser::{
+        BrowserClick, BrowserClickModified, BrowserClickSelector, BrowserDrag, BrowserDraw,
+        BrowserFileUpload, BrowserHover, BrowserHoverSelector, BrowserPaste, BrowserPressKey,
+        BrowserSelectOption, BrowserSnapshot, BrowserType, BrowserTypeSelector, OUTDATED,
+    };
+    use crate::explore_share::ExploreShare;
+    use crate::insert_text::BrowserInsertText;
+    use crate::test_support::{FakeBrowser, call, context, one_button, settle_overlay};
 
     /// Take the snapshot that hands the button `r1`, and forget the calls it made.
     async fn snapshot(browser: &FakeBrowser, ctx: &ToolContext) {
@@ -1426,7 +1428,7 @@ mod tests {
     /// A selector that is a ref is used as one: with its snapshot, which a selector has not.
     #[tokio::test(start_paused = true)]
     async fn a_selector_that_names_a_ref_goes_the_way_of_the_ref() {
-        for selector in ["r1", "@r1", " r1 "] {
+        for selector in ["\u{feff}r1", "r1", "@r1", " r1 "] {
             let (browser, ctx) = context(FakeBrowser::new());
             let click = async || ended(click_selector(&ctx, selector, Pointer::Direct).await);
             let hover = async || ended(hover_selector(&ctx, selector, Pointer::Direct).await);
@@ -1816,8 +1818,9 @@ mod tests {
     async fn an_outside_agent_stops_typing_when_the_selected_tab_changes() {
         let (browser, ctx) = context(FakeBrowser::new());
         two_tabs(&browser, 0);
-        snapshot(&browser, &ctx).await;
-        let switch = async {
+        as_external(snapshot(&browser, &ctx)).await;
+        // With an end: a refusal sends no key.
+        let switch = tokio::time::timeout(Duration::from_secs(60), async {
             while !browser
                 .inputs()
                 .iter()
@@ -1826,12 +1829,13 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             two_tabs(&browser, 1);
-        };
-        let (typed, ()) = tokio::join!(
+        });
+        let (typed, switched) = tokio::join!(
             as_external(type_ref(&ctx, "r1", "abcdef", false, Pointer::Direct)),
             switch
         );
         assert_eq!(ended(typed), Err(TAB_CHANGED.to_owned()));
+        assert!(switched.is_ok(), "no key was sent");
         let keys = browser
             .inputs()
             .iter()
@@ -2174,5 +2178,340 @@ mod tests {
         };
         wait_for_settle_in(&ctx, opts, None).await;
         assert_eq!(started.elapsed().as_millis(), 250 + 540);
+    }
+
+    /// A list with a "Delete" in the row of each name. The first row is the element 10 and its
+    /// button 11. In the first outline of a caller the button of the first row is `r1`.
+    fn orders(names: &[&str]) -> Value {
+        let mut nodes = vec![
+            json!({ "nodeId": "1", "role": { "value": "RootWebArea" }, "name": { "value": "Orders" }, "childIds": [] }),
+        ];
+        for (name, row) in names.iter().zip((10..).step_by(10)) {
+            let [item, text, button] = [row, row + 2, row + 1].map(|id: u64| id.to_string());
+            let inside = nodes[0]["childIds"].as_array_mut().unwrap();
+            inside.push(json!(item));
+            nodes.push(json!({ "nodeId": item, "role": { "value": "listitem" }, "backendDOMNodeId": row, "childIds": [text, button] }));
+            nodes.push(json!({ "nodeId": text, "role": { "value": "StaticText" }, "name": { "value": name } }));
+            nodes.push(json!({ "nodeId": button, "role": { "value": "button" }, "name": { "value": "Delete" }, "backendDOMNodeId": row + 1 }));
+        }
+        json!({ "meta": { "url": "https://a.test/orders", "title": "Orders" }, "nodes": nodes })
+    }
+
+    /// The list as `who` got it, `None` for the app itself, without a tab.
+    async fn list_for(who: Option<&AgentId>) -> (Arc<FakeBrowser>, ToolContext, String) {
+        let (browser, ctx) = context(FakeBrowser::new());
+        *browser.capture.lock().unwrap() = Some(orders(&["Anna", "Dora"]));
+        let outline = by(who, &BrowserSnapshot, &ctx, json!({})).await.unwrap();
+        browser.calls.lock().unwrap().clear();
+        (browser, ctx, outline)
+    }
+
+    async fn by(
+        who: Option<&AgentId>,
+        tool: &dyn Tool,
+        ctx: &ToolContext,
+        args: Value,
+    ) -> Result<String, String> {
+        match who.cloned() {
+            None => call(tool, ctx, args).await,
+            Some(own) if own.is_own() => as_own_agent(own, call(tool, ctx, args)).await,
+            Some(agent) => as_external_agent(agent, call(tool, ctx, args)).await,
+        }
+    }
+
+    fn outside() -> AgentId {
+        AgentId::from_wire(Some("one"))
+    }
+
+    fn chat() -> AgentId {
+        AgentId::own("pid:8200002:7")
+    }
+
+    /// Whether a page was only read by its call. "secret" asks what kind of field it is.
+    fn only_read(call: &str) -> bool {
+        ["\"look\"", "(\"capture\"", "(\"setRefs\"", "\"secret\""]
+            .iter()
+            .any(|reading| call.contains(reading))
+    }
+
+    /// The page sorts its list in place: the element of Dora's button is the one of Anna's now.
+    #[tokio::test(start_paused = true)]
+    async fn no_action_in_the_selected_tab_takes_an_old_ref_for_another_row() {
+        let half = json!({ "x": 0.5, "y": 0.5 });
+        let uses: [(&dyn Tool, Value); 14] = [
+            (&BrowserClick, json!({ "ref": "r2" })),
+            (
+                &BrowserClickModified,
+                json!({ "ref": "r2", "button": "right" }),
+            ),
+            (&BrowserClickSelector, json!({ "selector": "r2" })),
+            (&BrowserHover, json!({ "ref": "r2" })),
+            (&BrowserHoverSelector, json!({ "selector": "@r2" })),
+            (&BrowserType, json!({ "ref": "r2", "text": "Ann" })),
+            (
+                &BrowserTypeSelector,
+                json!({ "selector": "r2", "text": "Ann" }),
+            ),
+            (&BrowserInsertText, json!({ "ref": "r2", "text": "Ann" })),
+            (&BrowserPaste, json!({ "selector": "r2", "text": "Ann" })),
+            (&BrowserPressKey, json!({ "ref": "r2", "key": "Enter" })),
+            (
+                &BrowserSelectOption,
+                json!({ "ref": "r2", "values": ["Ann"] }),
+            ),
+            (
+                &BrowserDraw,
+                json!({ "ref": "r2", "from": half, "to": half }),
+            ),
+            (&BrowserDrag, json!({ "from": "r2", "to": "r1" })),
+            (
+                &BrowserFileUpload,
+                json!({ "ref": "r2", "paths": ["/tmp/a.txt"] }),
+            ),
+        ];
+        // An older revb does not say which agent runs it.
+        for who in [outside(), AgentId::legacy(), chat()] {
+            for (tool, args) in &uses {
+                let name = &tool.def().name;
+                let (browser, ctx, _) = list_for(Some(&who)).await;
+                *browser.capture.lock().unwrap() = Some(orders(&["Dora", "Anna"]));
+                let error = by(Some(&who), *tool, &ctx, args.clone()).await.unwrap_err();
+                assert!(error.contains("ref \"r2\" is gone"), "{name}: {error}");
+                assert!(error.contains("Nothing was done"), "{name}: {error}");
+                let now = "The button is r3 now: \"Delete\".";
+                assert!(error.contains(now), "{name}: {error}");
+                let calls = browser.calls();
+                assert!(
+                    calls.iter().all(|call| only_read(call)),
+                    "{name}: {calls:?}"
+                );
+                assert!(browser.inputs().is_empty(), "{name}");
+            }
+        }
+        // The drop target counts as well.
+        let (browser, ctx, _) = list_for(Some(&outside())).await;
+        *browser.capture.lock().unwrap() = Some(orders(&["Anna", "Cid"]));
+        let args = json!({ "from": "r1", "to": "r2" });
+        let error = by(Some(&outside()), &BrowserDrag, &ctx, args)
+            .await
+            .unwrap_err();
+        assert!(error.contains("ref \"r2\" is gone"), "{error}");
+        assert!(browser.inputs().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_old_ref_names_nothing_on_the_next_page_of_the_selected_tab() {
+        for who in [outside(), chat()] {
+            let (browser, ctx, _) = list_for(Some(&who)).await;
+            *browser.capture.lock().unwrap() = Some(one_button());
+            *browser.taken.lock().unwrap() = Value::Null;
+            let next = by(Some(&who), &BrowserSnapshot, &ctx, json!({}))
+                .await
+                .unwrap();
+            assert!(next.contains("\"Save\" [ref=r3]"), "{next}");
+            let error = by(Some(&who), &BrowserClick, &ctx, json!({ "ref": "r1" }))
+                .await
+                .unwrap_err();
+            assert!(error.contains("Nothing was done"), "{error}");
+            assert!(browser.inputs().is_empty());
+            let click = by(Some(&who), &BrowserClick, &ctx, json!({ "ref": "r3" })).await;
+            assert!(click.is_ok(), "{click:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ref_of_the_selected_tab_outlives_what_the_user_does() {
+        for who in [outside(), chat()] {
+            let (browser, ctx, _) = list_for(Some(&who)).await;
+            let click = || by(Some(&who), &BrowserClick, &ctx, json!({ "ref": "r2" }));
+            // The user looks at another tab, and comes back.
+            let taken = browser.taken.lock().unwrap().take();
+            *browser.capture.lock().unwrap() = Some(one_button());
+            let error = click().await.unwrap_err();
+            assert!(error.contains("is from another tab"), "{error}");
+            assert!(error.contains("Nothing was done"), "{error}");
+            assert!(browser.inputs().is_empty());
+            *browser.taken.lock().unwrap() = taken;
+            // A row that the user added moved the other ones, which the page drew anew.
+            *browser.capture.lock().unwrap() = Some(orders(&["Cid", "Anna", "Dora"]));
+            let clicked = click().await;
+            assert!(clicked.is_err_and(|error| error.contains("The button is r")));
+            *browser.capture.lock().unwrap() = Some(orders(&["Anna", "Dora"]));
+            let clicked = click().await.unwrap();
+            assert!(clicked.starts_with("clicked r2"), "{clicked}");
+            assert!(clicked.contains("\"Delete\" [ref=r2]"), "{clicked}");
+            assert_eq!(presses(&browser.inputs()).len(), 2);
+        }
+    }
+
+    /// In a tab of a scan the press goes to the element, and what the scan judged is what the last
+    /// outline said of it.
+    #[tokio::test(start_paused = true)]
+    async fn no_action_in_a_tab_of_a_scan_reaches_a_row_that_is_another_one_by_now() {
+        let uses: [(&dyn Tool, Value); 5] = [
+            (&BrowserClick, json!({ "tab": 1, "ref": "r2" })),
+            (
+                &BrowserClick,
+                json!({ "tab": 1, "ref": "r2", "how": "right" }),
+            ),
+            (
+                &BrowserType,
+                json!({ "tab": 1, "ref": "r2", "text": "Ann" }),
+            ),
+            (
+                &BrowserInsertText,
+                json!({ "tab": 1, "ref": "r2", "text": "Ann" }),
+            ),
+            (
+                &BrowserSelectOption,
+                json!({ "tab": 1, "ref": "r2", "values": ["Ann"] }),
+            ),
+        ];
+        for (tool, args) in uses {
+            let page = Arc::new(FakeBrowser::new());
+            *page.capture.lock().unwrap() = Some(orders(&["Anna", "Dora"]));
+            let (browser, ctx) = context(FakeBrowser {
+                tab_pages: vec![Arc::new(FakeBrowser::new()), page.clone()],
+                ..FakeBrowser::new()
+            });
+            *browser.tabs.lock().unwrap() = [0, 1]
+                .map(|number| TabInfo {
+                    id: 7 + u64::from(number),
+                    number,
+                    active: number == 0,
+                    ..TabInfo::default()
+                })
+                .into();
+            let share = ctx.state::<ExploreShare>();
+            share.start();
+            share.add_worker(1, 1);
+            let look = call(&BrowserSnapshot, &ctx, json!({ "tab": 1 }));
+            assert!(look.await.unwrap().contains("[ref=r2]"));
+            page.calls.lock().unwrap().clear();
+            *page.capture.lock().unwrap() = Some(orders(&["Dora", "Anna"]));
+            let error = call(tool, &ctx, args.clone()).await.unwrap_err();
+            assert!(error.contains(OUTDATED), "{args}: {error}");
+            let calls = page.calls();
+            let acts = |call: &&String| call.contains("\"action\":") && !only_read(call);
+            assert_eq!(calls.iter().find(acts), None, "{args}");
+        }
+    }
+
+    /// A session of a scan without a tab of its own, and the app itself, which crawls and checks.
+    #[tokio::test(start_paused = true)]
+    async fn the_callers_of_the_app_get_refs_from_r1_on_each_page_and_no_look_at_a_row() {
+        add_scan_session(8_200_001, Some(7));
+        let scan = AgentId::own("pid:8200001:7");
+        for who in [Some(&scan), None] {
+            let (browser, ctx, outline) = list_for(who).await;
+            assert!(outline.contains("[ref=r2]"), "{outline}");
+            let args = json!({ "ref": "r2" });
+            let clicked = by(who, &BrowserClick, &ctx, args).await.unwrap();
+            assert!(clicked.contains("[ref=r2]"), "{clicked}");
+            let calls = browser.calls();
+            assert!(calls[0].contains("\"point\""), "{calls:?}");
+            assert!(calls.iter().all(|call| !call.contains("\"look\"")));
+            *browser.capture.lock().unwrap() = Some(one_button());
+            *browser.taken.lock().unwrap() = Value::Null;
+            let next = by(who, &BrowserSnapshot, &ctx, json!({})).await.unwrap();
+            assert!(next.contains("\"Save\" [ref=r1]"), "{next}");
+        }
+    }
+
+    /// Its steps were written down with refs from r1, whoever runs it.
+    #[tokio::test(start_paused = true)]
+    async fn the_steps_of_a_macro_count_from_r1_and_leave_no_ref_of_the_agent_that_ran_it() {
+        for who in [outside(), chat()] {
+            let who = Some(&who);
+            let (browser, ctx, _) = list_for(who).await;
+            *browser.capture.lock().unwrap() = Some(one_button());
+            *browser.taken.lock().unwrap() = Value::Null;
+            let no_args = || json!({});
+            let next = by(who, &BrowserSnapshot, &ctx, no_args()).await.unwrap();
+            assert!(next.contains("\"Save\" [ref=r3]"), "{next}");
+            let step = by(who, &BrowserSnapshot, &ctx, no_args());
+            let step = as_saved_steps(step).await.unwrap();
+            assert!(step.contains("\"Save\" [ref=r1]"), "{step}");
+            let step = by(who, &BrowserClick, &ctx, json!({ "ref": "r1" }));
+            assert!(as_saved_steps(step).await.is_ok());
+            browser.inputs.lock().unwrap().clear();
+            for r in ["r1", "r3"] {
+                let click = by(who, &BrowserClick, &ctx, json!({ "ref": r })).await;
+                let error = click.unwrap_err();
+                assert!(error.contains("Nothing was done"), "{r}: {error}");
+            }
+            assert!(browser.inputs().is_empty());
+        }
+    }
+
+    /// The refs at hand are those of the agent that looked at the page, or there are none.
+    #[tokio::test(start_paused = true)]
+    async fn a_ref_in_a_saved_step_is_one_of_an_outline_from_r1() {
+        let who = &chat();
+        let saved = |ctx, r| as_saved_steps(by(Some(who), &BrowserClick, ctx, json!({ "ref": r })));
+        let (browser, ctx, _) = list_for(Some(who)).await;
+        *browser.capture.lock().unwrap() = Some(orders(&["Eva", "Finn"]));
+        *browser.taken.lock().unwrap() = Value::Null;
+        let next = by(Some(who), &BrowserSnapshot, &ctx, json!({})).await;
+        assert!(next.unwrap().contains("[ref=r4]"));
+        let clicked = saved(&ctx, "r2").await.unwrap();
+        assert!(clicked.starts_with("clicked r2"), "{clicked}");
+        let of_r1 = |call: &String| {
+            call.contains("\"setRefs\"") && call.contains("\"r1\":11") && call.contains("\"r2\":21")
+        };
+        assert!(browser.calls().iter().any(of_r1));
+        // The next step takes no outline of its own.
+        browser.calls.lock().unwrap().clear();
+        saved(&ctx, "r1").await.unwrap();
+        assert!(browser.calls()[0].contains("\"point\""));
+
+        let (browser, ctx) = context(FakeBrowser::new());
+        *browser.capture.lock().unwrap() = Some(one_button());
+        // A step before this one named its tab.
+        snapshotter(&ctx).read_another_tab();
+        let clicked = saved(&ctx, "r1").await.unwrap();
+        assert!(clicked.starts_with("clicked r1"), "{clicked}");
+        let error = saved(&ctx, "r2").await.unwrap_err();
+        assert!(error.starts_with("unknown ref"), "{error}");
+    }
+
+    /// The answer to a macro shows refs that are the app's own, and nothing judges those.
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_that_read_nothing_yet_has_no_ref_of_a_macro() {
+        for who in [outside(), chat()] {
+            let (browser, ctx, outline) = list_for(None).await;
+            assert!(outline.contains("[ref=r1]"), "{outline}");
+            let click = |r| by(Some(&who), &BrowserClick, &ctx, json!({ "ref": r }));
+            let error = click("r1").await.unwrap_err();
+            assert!(error.contains("Nothing was done"), "{error}");
+            assert!(error.contains("call browser_snapshot"), "{error}");
+            assert!(browser.inputs().is_empty());
+            let outline = by(Some(&who), &BrowserSnapshot, &ctx, json!({})).await;
+            let outline = outline.unwrap();
+            let (_, own) = outline.split_once("\"Delete\" [ref=").unwrap();
+            assert!(click(own.split(']').next().unwrap()).await.is_ok());
+        }
+    }
+
+    /// The agent of the chat reads the page between two calls of an outside agent, and the other
+    /// way round.
+    #[tokio::test(start_paused = true)]
+    async fn refs_of_the_chat_and_of_an_outside_agent_never_stand_for_each_other() {
+        let callers = [outside(), chat()];
+        for (first, second) in [(0, 1), (1, 0)] {
+            let [first, second] = [first, second].map(|at| Some(&callers[at]));
+            let (browser, ctx, _) = list_for(first).await;
+            let outline = by(second, &BrowserSnapshot, &ctx, json!({})).await.unwrap();
+            let error = by(first, &BrowserClick, &ctx, json!({ "ref": "r1" })).await;
+            let error = error.unwrap_err();
+            assert!(
+                error.contains("another agent read this page last"),
+                "{error}"
+            );
+            assert!(browser.inputs().is_empty());
+            let (_, theirs) = outline.split_once("\"Delete\" [ref=").unwrap();
+            let args = json!({ "ref": theirs.split(']').next() });
+            assert!(by(second, &BrowserClick, &ctx, args).await.is_ok());
+        }
     }
 }

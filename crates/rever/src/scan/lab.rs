@@ -14,9 +14,11 @@
 //! miss, a false positive, a refused probe or a truth entry no probe covered.
 //! `REVER_LAB_LABEL` names a run; a run writes every result to
 //! `target/scan-lab/<label>.json`.
+//!
+//! Run both tests after every change of a check: they are left out of a full run.
 
 use std::path::Path;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rever_core::traffic::{Headers, RequestPatch, TrafficStore};
@@ -32,7 +34,7 @@ use serde_json::{Value, json};
 
 use super::{
     CapturedRequest, Probe, ScanAction, ScanRun, api_endpoints, probe_fired, probe_plan,
-    probes::{probe_candidate, run_probes},
+    probes::{is_silent, probe_candidate, run_probes},
 };
 
 /// Where the lab listens. `REVER_LAB_PORT` names an instance server.py runs on
@@ -140,6 +142,24 @@ const TRUTH: [(&str, &str, Level); 28] = [
     ("reset", "host_header", Level::Fired),
     // /wallet/transfer checks the balance and debits it in two unsynchronized steps.
     ("transfer", "race", Level::Fired),
+];
+
+/// The checks that cannot tell, `(request, check)`: the lab has no answer to one of their
+/// payloads, and that is no all-clear.
+const SILENT: [(&str, &str); 9] = [
+    // /tools/date answers a format that `date` does not take with a 502.
+    ("date", "xss"),
+    ("date", "sqli"),
+    ("date", "nosqli"),
+    ("date", "crlf"),
+    ("date", "ssti"),
+    // /go and /oauth/authorize write their target into a header. The lab's own server breaks
+    // off on a letter that is not in Latin-1, which one payload has.
+    ("go", "crlf"),
+    ("oauth", "crlf"),
+    // One template starts with a `#`, so there the redirect leads to the same address again.
+    ("go", "ssti"),
+    ("oauth", "ssti"),
 ];
 
 const UPLOAD: &str = concat!(
@@ -406,6 +426,8 @@ enum Standing {
     ExtraCandidate,
     /// It reported nothing on an endpoint that has nothing.
     Clean,
+    /// It said that it cannot tell, and the lab gave it no answer (see [`SILENT`]).
+    Untold,
     /// The tool refused or failed.
     Refused,
 }
@@ -421,6 +443,7 @@ impl Standing {
             Standing::FalsePositive => "FALSE POSITIVE",
             Standing::ExtraCandidate => "extra candidate",
             Standing::Clean => "clean",
+            Standing::Untold => "could not tell",
             Standing::Refused => "REFUSED",
         }
     }
@@ -462,6 +485,7 @@ impl Report {
 #[test]
 #[ignore = "needs the vuln lab on 127.0.0.1:8099; see the module docs"]
 fn machine_probes_report_the_lab_and_nothing_else() {
+    let _turn = turn();
     let report = measure();
     print_report(&report);
     write_json(&report, "");
@@ -484,11 +508,22 @@ fn machine_probes_report_the_lab_and_nothing_else() {
         "{missed} missed, {false_positives} false positive(s), {refused} refused, no probe for [{}]; see the table above",
         unprobed.join(" and ")
     );
+    let told: Vec<_> = SILENT
+        .iter()
+        .filter(|at| {
+            !report
+                .rows
+                .iter()
+                .any(|row| row.standing == Standing::Untold && (row.name, row.check) == **at)
+        })
+        .collect();
+    assert!(told.is_empty(), "these can tell now: {told:?}");
 }
 
 #[test]
 #[ignore = "needs the vuln lab on 127.0.0.1:8099; see the module docs"]
 fn a_scan_that_guessed_addresses_first_still_probes_the_whole_lab() {
+    let _turn = turn();
     let (store, captured) = capture(&SCAN_ORDER);
     let requests: Vec<CapturedRequest> = captured.into_iter().map(|(_, request)| request).collect();
     // The scan's own way from its traffic to its probes, without a model.
@@ -553,6 +588,19 @@ fn name_of(endpoint: &str) -> &'static str {
         .map_or("opened", |request| request.name)
 }
 
+/// The scope, the fence, the other session and the lab's own state are one for the whole
+/// process, so one test runs at a time.
+fn turn() -> MutexGuard<'static, ()> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|held| held.into_inner());
+    // The alternate tenant the scan's auth phase stored: idor_probe reads it, and without one
+    // the scan plans no idor_probe.
+    set_alt_session(Some(ALT_COOKIE));
+    turn
+}
+
 fn measure() -> Report {
     let order: Vec<&str> = TRAFFIC.iter().map(|it| it.name).chain(["ws"]).collect();
     let (store, captured) = capture(&order);
@@ -583,11 +631,6 @@ fn send(
     probes: Vec<Probe>,
     owners: Vec<(&'static str, &'static str, &'static str)>,
 ) -> Report {
-    // The scope, the fence and the lab's own state are one for the whole process.
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-    let _turn = ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|held| held.into_inner());
     let site = scope_key(&lab().base).unwrap_or_default();
     let context = Arc::new(ToolContext::new(
         Arc::new(Mutex::new(store)),
@@ -596,8 +639,6 @@ fn send(
     ));
     // The scan's own scope and fence: a loopback lab passes both.
     rever_scope::scope::set_scope(&[site.as_str()]);
-    // idor_probe reads the alternate tenant the scan's auth phase stored.
-    set_alt_session(Some(ALT_COOKIE));
     acquire_fence();
     let timings = Mutex::new(vec![(0u64, 0u64); probes.len()]);
     let started = Instant::now();
@@ -606,6 +647,7 @@ fn send(
         &context,
         registry,
         &Arc::default(),
+        None,
         |index, ms, sent| {
             timings.lock().unwrap()[index] = (ms, sent);
         },
@@ -656,6 +698,7 @@ fn standing(name: &str, check: &str, outcome: &Result<String, String>) -> Standi
         .iter()
         .find(|(at, weak, _)| *at == name && *weak == check);
     match (truth, outcome) {
+        (None, Err(_)) if is_silent(outcome) && SILENT.contains(&(name, check)) => Standing::Untold,
         (_, Err(_)) => Standing::Refused,
         (Some(_), Ok(text)) if probe_fired(text) == Some(true) => Standing::Hit,
         (Some((_, _, Level::Candidate)), Ok(text)) if probe_candidate(text) => Standing::Noted,
@@ -736,6 +779,7 @@ fn capture(order: &[&'static str]) -> (TrafficStore, Vec<(&'static str, Captured
                 method: Some(request.method.into()),
                 resource_type: Some("XHR".into()),
                 started_at: Some(at as u64),
+                completed_at: Some(at as u64),
                 request_headers: Some(pairs(&headers)),
                 request_post_data: request.body.map(str::to_owned),
                 status: Some(response.status),
@@ -873,7 +917,7 @@ fn print_report(report: &Report) {
     }
     println!("{:=<104}", "");
     println!(
-        "truth {} ({} provable, {} candidate, {} evidence only) | hit {} | noted {} | unproven {} | KNOWN GAP {} | MISSED {} | FALSE POSITIVE {} | extra candidate {} | clean {} | REFUSED {}",
+        "truth {} ({} provable, {} candidate, {} evidence only) | hit {} | noted {} | unproven {} | KNOWN GAP {} | MISSED {} | FALSE POSITIVE {} | extra candidate {} | clean {} | could not tell {} | REFUSED {}",
         TRUTH.len(),
         truths(Level::Fired),
         truths(Level::Candidate),
@@ -886,6 +930,7 @@ fn print_report(report: &Report) {
         report.count(Standing::FalsePositive),
         report.count(Standing::ExtraCandidate),
         report.count(Standing::Clean),
+        report.count(Standing::Untold),
         report.count(Standing::Refused),
     );
     for row in report

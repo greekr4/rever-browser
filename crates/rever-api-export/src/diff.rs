@@ -191,7 +191,7 @@ fn written_before(bundle: &ApiBundle, than: [u32; 3]) -> bool {
 
 /// `host[:port]` of a base URL, without the scheme: a site that moved to https has the
 /// same API.
-fn host(base_url: &str) -> String {
+pub(crate) fn host(base_url: &str) -> String {
     let url = Url::parse(base_url).ok();
     let host = url.as_ref().and_then(|url| {
         let host = url.host_str()?;
@@ -234,7 +234,7 @@ fn partners(old: &ApiBundle, new: &ApiBundle) -> Vec<Option<usize>> {
 }
 
 /// The method, the path and the command of `endpoint`.
-fn line(endpoint: &ApiEndpoint) -> String {
+pub(crate) fn line(endpoint: &ApiEndpoint) -> String {
     let command = &endpoint.command;
     plain(&format!(
         "{} {}  {}",

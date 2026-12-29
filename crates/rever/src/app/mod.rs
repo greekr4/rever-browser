@@ -506,6 +506,7 @@ pub(crate) fn record(
                 request_id: id,
                 user_held,
                 let_go,
+                went_to: Some(url.to_string()),
                 url: Some(url.to_string()),
                 method: Some(method.to_string()),
                 resource_type: Some(resource_type.to_owned()),
@@ -2224,6 +2225,7 @@ pub(crate) struct Browser {
     /// The finding that is checked again: the question about it, or the running check.
     pub(crate) check_again: Option<redteam::check_again::CheckAgain>,
     pub(crate) last_list: RefCell<redteam::check_again::LastList>,
+    pub(crate) copied_finding: redteam::check_again::CopiedFinding,
     /// The list of the findings, and the setup page it stands on.
     pub(crate) findings_scroll: gpui::ScrollHandle,
     pub(crate) scan_page_scroll: gpui::ScrollHandle,
@@ -3885,6 +3887,7 @@ impl Browser {
             trust_verify: None,
             check_again: None,
             last_list: RefCell::default(),
+            copied_finding: None,
             findings_scroll: gpui::ScrollHandle::new(),
             scan_page_scroll: gpui::ScrollHandle::new(),
             scan_ask_focus: cx.focus_handle(),
@@ -8375,6 +8378,34 @@ pub(crate) mod tests {
             .collect();
         rows.sort();
         rows
+    }
+
+    /// The row of a chain of reads keeps the address of its link, and who answered is known.
+    #[test]
+    fn a_row_knows_where_its_redirects_ended() {
+        for (kind, second) in [("None", "7"), ("Document", "8")] {
+            let sent = |id, path| sent_as(id, "GET", path, kind);
+            // The answer that leads on can be read to its end after the next request left.
+            for late in [false, true] {
+                let mut events = vec![sent("7", "/auth"), sent(second, "/sign-in")];
+                events.insert(if late { 2 } else { 1 }, answered_at("7", 302, "/auth"));
+                events.push(answered_at(second, 429, "/auth"));
+                let store = Mutex::new(TrafficStore::default());
+                for event in events {
+                    record(
+                        &store,
+                        &handoff::HeldTabs::default(),
+                        &DownloadState::default(),
+                        event,
+                    );
+                }
+                let store = store.lock().unwrap();
+                let row = store.get(second).unwrap();
+                let at = |path: &str| format!("http://127.0.0.1:8099{path}");
+                assert_eq!((row.status, &row.url), (Some(429), &at("/auth")), "{kind}");
+                assert_eq!(row.went_to, Some(at("/sign-in")), "{kind} {late}");
+            }
+        }
     }
 
     fn row(id: &str, line: &str) -> (String, String) {

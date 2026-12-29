@@ -21,13 +21,16 @@ function (command, arg, taken) {
     // crossFrames: the <iframe> elements of another origin the last capture met, by
     // id. The script cannot read their documents; the engine goes into them by element.
     // edited: fields whose text was changed since the page got their last `change`, with
-    // the text of that time. typed: by field, the text an agent put there last and the one
-    // before its first. pressed, keyed: the press and the Enter key that wait for their
-    // second half. before: what had the focus before the last press.
+    // the text of that time. typed: by field, the text an agent or the user put there last
+    // and the one before their first. put: the same of what the script here wrote
+    // for an agent alone, without the text in a secret field. key: the last key that writes,
+    // until its text is there. pressed, keyed: the press and the Enter key that wait for
+    // their second half. before: what had the focus before the last press.
     // errors: what the scripts of the page threw and nobody caught, the newest 20.
     state = {
       ids: new WeakMap(), next: 1, last: null, refs: new Map(), crossFrames: new Map(),
-      edited: new WeakMap(), typed: new WeakMap(), pressed: null, keyed: null, before: null,
+      edited: new WeakMap(), typed: new WeakMap(), put: new WeakMap(), key: null,
+      pressed: null, keyed: null, before: null,
       errors: []
     }
     // Non-enumerable, so a page that lists its own globals does not see it.
@@ -46,6 +49,28 @@ function (command, arg, taken) {
       if (event.message) threw(event.message, event.lineno ? (file || 'page') + ':' + event.lineno : '')
     })
     window.addEventListener('unhandledrejection', (event) => threw(event.reason, ''))
+    // What comes by key, from the user or from an agent in the selected tab. A page can put
+    // another text into a field that has the focus and says nothing of it, so a text is a
+    // typed one only when the key made it out of the text right before it. The next key can
+    // come before the `input` of the last one.
+    // shortcut: not in a frame. A text typed there makes another row of the one it is in.
+    const byKey = (event) => {
+      const el = event.isTrusted && event.composedPath()[0]
+      if (!el || el.nodeType !== 1) return
+      // The text of an agent in it that was not kept is not all there is any more.
+      if ((state.put.get(el) || {}).text === null) state.put.delete(el)
+      if (secretKind(el)) return
+      const key = state.key
+      state.key = null
+      // The page can stop a key and says nothing of it, so none is waited for longer.
+      const soon = key && key.el === el && event.timeStamp - key.at < 1000
+      if (soon && madeBy(key, textIn(el))) noteTyped(el, key.before)
+      if (event.type !== 'beforeinput') return
+      const data = event.data == null && !/^insert/.test(event.inputType) ? '' : event.data
+      state.key = { el: el, before: textIn(el), data: data, at: event.timeStamp }
+    }
+    window.addEventListener('beforeinput', byKey, true)
+    window.addEventListener('input', byKey, true)
     // The page can come back as it was. The refs of that time then name other elements
     // than the snapshot the caller read last, so they go when the page is left. Not by
     // `window`, which is the next page's by then.
@@ -698,11 +723,13 @@ function (command, arg, taken) {
         if (control) describe(control, 'INPUT', role, node)
         else if (shown && !quiet) describe(el, tag, role, node)
         else node.ignored = true
-        // What an agent typed makes no other row of the one the field is in: rows are
-        // compared by the text before it.
-        const put = state.typed.get(control || el)
+        // What an agent or the user typed makes no other row of the one the field is in:
+        // rows are compared by the text before it.
+        const field = control || el
+        const put = state.typed.get(field)
         const now = node.value ? node.value.value : ''
-        if (put && !secretKind(control || el) && sameText(put.text, now)) node.before = { value: put.first }
+        if (put && secretKind(field)) letGo(field)
+        else if (put && sameText(put.text, now)) node.before = { value: put.first }
         // A point in time stays the same however the page words it ("3 s ago"), but one of
         // this minute may be a clock.
         const when = tag === 'TIME' ? Date.parse(attr(el, 'datetime')) : NaN
@@ -1615,7 +1642,7 @@ function (command, arg, taken) {
         else leaf.value = before
         return { error: NOT_TAKEN }
       }
-      noteTyped(leaf, before)
+      notePut(leaf, before)
     } else {
       insertIntoEditor(leaf, text)
     }
@@ -1863,7 +1890,48 @@ function (command, arg, taken) {
   const textIn = (el) => String((el.value == null ? el.isContentEditable && its(el).textContent : el.value) || '')
   const noteTyped = (el, before) => {
     const was = state.typed.get(el)
-    state.typed.set(el, { text: textIn(el), first: was ? was.first : before })
+    // Another text than the last one typed is the page's, of another row maybe.
+    const goesOn = was && sameText(was.text, before)
+    state.typed.set(el, { text: textIn(el), first: goesOn ? was.first : before })
+  }
+  const notePut = (el, before) => {
+    noteTyped(el, before)
+    const was = state.put.get(el)
+    state.put.set(el, { text: textIn(el), first: was ? was.first : before })
+  }
+
+  // A field that showed its password hides it again: no text of it is kept. That an agent wrote
+  // it stays known, or a scan would take its own password for one of the user.
+  const letGo = (el) => {
+    state.typed.delete(el)
+    if (state.key && state.key.el === el) state.key = null
+    const put = state.put.get(el)
+    if (put) state.put.set(el, { text: null, first: put.first && '\u2022' })
+  }
+
+  // Whether `text` is the one before `key` with one part taken out or replaced by what the
+  // key brought. For a break or in an editor the engine does not say what that was: there
+  // nothing may be missing. An editor also writes a space at the end as a hard one until the
+  // next letter comes.
+  const madeBy = (key, text) => {
+    const plain = (text) => text.replace(/\u00a0/g, ' ')
+    const was = plain(key.before)
+    const now = plain(text)
+    const most = Math.min(was.length, now.length)
+    let head = 0
+    while (head < most && was[head] === now[head]) head++
+    let tail = 0
+    while (tail < most - head && was[was.length - 1 - tail] === now[now.length - 1 - tail]) tail++
+    if (key.data == null) return head + tail === was.length
+    const data = plain(key.data)
+    const came = now.slice(head, now.length - tail)
+    if (data === '' || came === '' ? data === came : data.includes(came)) return true
+    // What came can begin as the text behind it does: "ab" before "a" also reads as "ba" behind it.
+    for (let at = head; at >= Math.max(0, head - data.length); at--) {
+      const rest = now.slice(at + data.length)
+      if (rest.length <= was.length - at && now.startsWith(data, at) && was.endsWith(rest)) return true
+    }
+    return false
   }
 
   // The page may write a text in another form, also when the field is left: 010-1234 for
@@ -1898,7 +1966,7 @@ function (command, arg, taken) {
     }
     const plain = tag === 'INPUT' && /^(text|search|url|tel|number)$/.test(inputType(el))
     const button = defaultButton(controls)
-    const typed = state.typed.get(el)
+    const put = state.put.get(el)
     const text = textIn(el)
     return {
       ok: {
@@ -1908,8 +1976,8 @@ function (command, arg, taken) {
         bare: form
           ? !inForm.buttons.length && !controls.some((control) => isButton(control, control.tagName.toUpperCase(), ''))
           : !outer && !beside.buttons.length,
-        filled: typed ? typed.first !== '' : text !== '',
-        theirs: text !== '' && !(typed && sameText(typed.text, text)),
+        filled: put ? put.first !== '' : text !== '',
+        theirs: text !== '' && !(put && (put.text === null || sameText(put.text, text))),
         named: normalize([nameOf(el, tag, roleOf(el, tag)), attr(el, 'placeholder'), attr(el, 'title')].join(' ')),
         around: cut(normalize(around.concat(heading ? contentName(heading) : '').join(' ')), 1500),
         buttons: beside.buttons.slice(0, 200),
@@ -2139,7 +2207,7 @@ function (command, arg, taken) {
         } else {
           return { error: 'ref is a <' + tag.toLowerCase() + '>, not a text field' }
         }
-        noteTyped(el, before)
+        notePut(el, before)
         fire('input')
         // A field for digits throws letters away, and one for names makes a chip of the text.
         if (tag === 'INPUT' && a.value !== '' && textIn(el) === '' && el.isConnected) {
@@ -2148,7 +2216,7 @@ function (command, arg, taken) {
         fire('change')
         state.edited.delete(el)
         // Again: what the page made of the text is no text of the user.
-        noteTyped(el, before)
+        state.typed.get(el).text = state.put.get(el).text = textIn(el)
         return { ok: true }
       }
       case 'text': {

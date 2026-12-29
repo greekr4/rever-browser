@@ -1,8 +1,9 @@
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Instant;
 
+use rever_scope::site_pause::SitePause;
 use serde_json::{Value, json};
 
 use super::checks::{
@@ -251,6 +252,7 @@ pub fn probes_for(
         for (tool, check) in [
             ("payload_probe", "xss"),
             ("crlf_test", "crlf"),
+            ("ssti_probe", "ssti"),
             ("sqli_probe", "sqli"),
             ("nosqli_probe", "nosqli"),
             ("cmd_probe", "cmdi"),
@@ -369,13 +371,15 @@ impl ProbeRun {
         probes: Vec<Probe>,
         context: Arc<rever_tools_api::tool::ToolContext>,
         registry: fn() -> rever_tools_api::tool::ToolRegistry,
+        pause: Arc<SitePause>,
         wake: impl FnOnce() + Send + 'static,
     ) {
         let (stop, outcomes) = (self.stop.clone(), self.outcomes.clone());
         std::thread::spawn(move || {
             // The scan waits for this thread also when it was stopped, so it always answers.
             let ran = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                run_probes(&probes, &context, registry, &stop, |_, _, _| ())
+                let pause = Some(&pause);
+                run_probes(&probes, &context, registry, &stop, pause, |_, _, _| ())
             }))
             .unwrap_or_else(|_| {
                 vec![Err("the checks ended on an internal error".to_owned()); probes.len()]
@@ -408,12 +412,13 @@ impl ProbeRun {
 /// order given. A check that found nothing while a request of it was held or got no answer
 /// did not look at all of what it is for, so its outcome is the reason and not a clean
 /// result. Once `stop` is set no request goes out: the checks left and those cut short did
-/// not run.
+/// not run. Nor does one while the site wants a `pause`: a check waits for its end.
 pub fn run_probes(
     probes: &[Probe],
     context: &Arc<rever_tools_api::tool::ToolContext>,
     registry: fn() -> rever_tools_api::tool::ToolRegistry,
     stop: &Arc<AtomicBool>,
+    pause: Option<&Arc<SitePause>>,
     done: impl Fn(usize, u64, u64) + Sync,
 ) -> ProbeOutcomes {
     let registry = registry();
@@ -421,20 +426,34 @@ pub fn run_probes(
         probes.iter().map(|_| Mutex::new(None)).collect();
     // Each thread takes the next one: a slow check holds up none of the others.
     let next = AtomicUsize::new(0);
+    // But nothing runs beside a race check. It counts what its own calls moved, and another
+    // check that sends the same call would move it too. The lock stands here since a scan
+    // never has two of these runs at once: the last one waits for the early one.
+    let alone = RwLock::new(());
     std::thread::scope(|scope| {
         for _ in 0..probes.len().min(4) {
             let (registry, context, done) = (&registry, context, &done);
-            let (slots, next) = (&slots, &next);
+            let (slots, next, alone) = (&slots, &next, &alone);
             scope.spawn(move || {
                 rever_tools_http::stop_on(stop.clone());
+                if let Some(pause) = pause {
+                    rever_tools_http::pause_on(pause.clone());
+                }
                 loop {
                     let at = next.fetch_add(1, Ordering::Relaxed);
                     let (Some(probe), Some(slot)) = (probes.get(at), slots.get(at)) else {
                         return;
                     };
+                    // Before it takes its turn, so that nothing waits for a check that waits.
+                    rever_tools_http::wait_for_site();
                     let slot = |outcome| {
                         *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
                     };
+                    let race = (probe.check == "race")
+                        .then(|| alone.write().unwrap_or_else(PoisonError::into_inner));
+                    let _beside = race
+                        .is_none()
+                        .then(|| alone.read().unwrap_or_else(PoisonError::into_inner));
                     if stop.load(Ordering::Relaxed) {
                         slot(Err(rever_tools_http::STOPPED.to_owned()));
                         continue;
@@ -719,6 +738,7 @@ mod tests {
             &context,
             registry,
             &Arc::default(),
+            None,
             |_, _, sent| assert_eq!(sent, 0),
         );
         set_own_site_scan(None);
@@ -772,7 +792,14 @@ mod tests {
             rever_tools_probe::register(&mut registry);
             registry
         };
-        let outcomes = run_probes(&probes, &context, registry, &Arc::default(), |_, _, _| ());
+        let outcomes = run_probes(
+            &probes,
+            &context,
+            registry,
+            &Arc::default(),
+            None,
+            |_, _, _| (),
+        );
         assert!(outcomes.iter().all(is_silent), "{outcomes:?}");
 
         let mut scan = ScanRun::new("http://127.0.0.1:1/", 1, "full");
@@ -811,7 +838,9 @@ mod tests {
             "연결이 끊겼습니다.",
             "HTTP 429나 502나 503이나 504로 응답했습니다.",
             "리디렉션이 끝나지 않았습니다.",
+            "모두 HTTP 403으로 응답했습니다. 앞에 방화벽이 있거나 로그인이 끝났을 수 있습니다.",
         ];
+        assert_eq!(sentences.len(), rever_tools_http::SILENCE.len());
         let mut scan = ScanRun::new("http://127.0.0.1:1/", 1, "full");
         for (why, sentence) in rever_tools_http::SILENCE.into_iter().zip(sentences) {
             let why = format!("Could not tell: 1 of 1 requests had no answer ({why}).");
@@ -876,7 +905,14 @@ mod tests {
             registry
         };
         let context = Arc::new(ToolContext::for_tests());
-        let outcomes = run_probes(&probes, &context, registry, &Arc::default(), |_, _, _| ());
+        let outcomes = run_probes(
+            &probes,
+            &context,
+            registry,
+            &Arc::default(),
+            None,
+            |_, _, _| (),
+        );
         for ((check, says, stands), outcome) in rows.iter().zip(outcomes) {
             let expected = if *stands {
                 Ok(says.to_string())
@@ -884,6 +920,49 @@ mod tests {
                 Err(part.to_owned())
             };
             assert_eq!(outcome, expected, "{check}");
+        }
+    }
+
+    /// A check that says how many ran at the same time, itself too.
+    struct Beside(&'static str);
+
+    impl Tool for Beside {
+        fn def(&self) -> ToolDef {
+            ToolDef::new(self.0, "Counts.", json!({ "type": "object" }))
+        }
+
+        fn call<'a>(&'a self, _: &'a ToolContext, _: Value) -> BoxFuture<'a, ToolResult> {
+            static NOW: AtomicUsize = AtomicUsize::new(0);
+            Box::pin(async move {
+                let first = NOW.fetch_add(1, Ordering::SeqCst) + 1;
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                ok(first.max(NOW.fetch_sub(1, Ordering::SeqCst)).to_string())
+            })
+        }
+    }
+
+    /// What another check sends would count as the effect of a call of the burst.
+    #[test]
+    fn nothing_runs_beside_a_race_check() {
+        let registry = || {
+            let mut registry = rever_tools_api::tool::ToolRegistry::default();
+            registry.register(Beside("noauth_probe"));
+            registry.register(Beside("race_probe"));
+            registry
+        };
+        let checks = ["broken_auth", "race", "broken_auth", "broken_auth", "race"];
+        let probes = checks.map(|check| Probe {
+            endpoint: "POST http://a.test/pay".to_owned(),
+            tool: ["noauth_probe", "race_probe"][usize::from(check == "race")],
+            args: json!({}),
+            check,
+            severity: "high",
+        });
+        let context = Arc::new(ToolContext::for_tests());
+        let stop = Arc::default();
+        let outcomes = run_probes(&probes, &context, registry, &stop, None, |_, _, _| ());
+        for at in [1, 4] {
+            assert_eq!(outcomes[at], Ok("1".to_owned()), "{outcomes:?}");
         }
     }
 
@@ -988,6 +1067,100 @@ mod tests {
         actions.extend(pump(&mut scan));
         assert_eq!(actions, [ScanAction::ExportReport]);
         assert_eq!(scan.missed, 5);
+    }
+
+    #[test]
+    fn a_check_takes_its_turn_after_the_pause_and_not_in_it() {
+        let url = "http://127.0.0.1:1/";
+        let pause = Arc::new(SitePause::new(url));
+        pause.answered(rever_scope::site_pause::Answer {
+            url,
+            sent_ms: crate::app::now_ms(),
+            status: 429,
+            retry_after: Some("1"),
+            is_page: false,
+        });
+        // It sends nothing, so no request of it waits.
+        let probe = Probe {
+            endpoint: format!("GET {url}"),
+            tool: "sqli_probe",
+            args: json!({}),
+            check: "sqli",
+            severity: "high",
+        };
+        let registry = || {
+            let mut registry = rever_tools_api::tool::ToolRegistry::default();
+            registry.register(Says);
+            registry
+        };
+        let context = Arc::new(ToolContext::for_tests());
+        let (began, stop) = (Instant::now(), Arc::default());
+        run_probes(
+            &[probe],
+            &context,
+            registry,
+            &stop,
+            Some(&pause),
+            |_, ms, _| {
+                assert!(ms < 700, "the pause is in its time: {ms} ms");
+            },
+        );
+        assert!(began.elapsed().as_millis() >= 900, "it did not wait");
+    }
+
+    #[test]
+    fn a_scan_that_is_stopped_while_its_checks_wait_for_the_site_ends_at_once() {
+        let _serial = crate::intercept::fence_serial();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        let probe = Probe {
+            endpoint: format!("GET {url}"),
+            tool: "sqli_probe",
+            args: json!({ "url": url }),
+            check: "sqli",
+            severity: "high",
+        };
+        let mut scan = ScanRun::new(&url, 1, "full");
+        // The checks that run beside the sessions.
+        scan.phase = Phase::Workers;
+        scan.early = Some(Early {
+            probes: vec![probe.clone()],
+            sources: Vec::new(),
+            outcomes: Vec::new(),
+            asked_again: Default::default(),
+            running: true,
+        });
+        scan.site_pause.answered(rever_scope::site_pause::Answer {
+            url: &url,
+            sent_ms: crate::app::now_ms(),
+            status: 429,
+            retry_after: Some("60"),
+            is_page: false,
+        });
+        let context = ToolContext::new(
+            Arc::default(),
+            Arc::new(rever_tools_api::tool::NoBrowser),
+            std::env::temp_dir(),
+        );
+        let registry = || {
+            let mut registry = rever_tools_api::tool::ToolRegistry::default();
+            registry.register(TwoRequests);
+            registry
+        };
+        let (wake, woken) = std::sync::mpsc::channel();
+        scan.run_probes(vec![probe], Arc::new(context), registry, move || {
+            wake.send(()).unwrap();
+        });
+        let second = std::time::Duration::from_secs(1);
+        assert!(woken.recv_timeout(second).is_err(), "it did not wait");
+        scan.stop();
+        woken.recv_timeout(10 * second).unwrap();
+        server.set_nonblocking(true).unwrap();
+        assert!(server.accept().is_err(), "a request came in the pause");
+        let mut pump = || scan.pump(&mut |_| Err("no session".to_owned()), &[]);
+        let mut actions = pump();
+        actions.extend(pump());
+        assert_eq!(actions, [ScanAction::ExportReport]);
     }
 
     /// What each check answers when it has proven something and when it has not: whether the

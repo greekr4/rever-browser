@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use rever_core::secret_scan::{mask_credential_headers, mask_secret_named_headers, mask_urls_in};
 use rever_scope::own_send::{Outgoing, refusal};
 use rever_scope::scope::{PageFetch, same_origin, scope_block_for_url, site_of};
 use rever_tools_api::caller::is_scans;
@@ -369,7 +370,11 @@ impl Tool for RepeaterSend {
                     // As replay_request does, and before the cut: what is kept to read on
                     // is masked too.
                     if external {
-                        rever_core::secret_scan::mask_urls_in(&mut response);
+                        mask_credential_headers(&mut response);
+                        if let Some(headers) = response.get_mut("headers") {
+                            mask_secret_named_headers(headers);
+                        }
+                        mask_urls_in(&mut response);
                     }
                     let results = ctx.state::<Mutex<ResultStore>>();
                     let keep = |body| {
@@ -769,6 +774,26 @@ mod tests {
                 assert_eq!(whole.contains(secret), !outside, "{secret} {outside}");
             }
         }
+    }
+
+    /// Which headers came is shown, and not what stands in one that is named like a
+    /// credential, as get_request shows them.
+    #[tokio::test]
+    async fn an_outside_repeater_answer_hides_the_headers_named_like_a_credential() {
+        let mut answer = response("{}", 2);
+        answer["headers"] = json!({
+            "content-type": "application/json",
+            "authorization": "Bearer fake-token-0123456789",
+            "x-new-token": "fake-token-0123456789",
+            "location": "/next?token=fake-token-0123456789",
+        });
+        let (shown, _) = sent(answer.clone(), None).await;
+        assert_eq!(shown["headers"], answer["headers"]);
+        let (shown, _) = rever_tools_api::caller::as_external(sent(answer, None)).await;
+        assert!(!shown.to_string().contains("fake-token-0123456789"));
+        let names: Vec<&String> = shown["headers"].as_object().unwrap().keys().collect();
+        assert_eq!(names.len(), 4, "{shown}");
+        assert_eq!(shown["headers"]["content-type"], "application/json");
     }
 
     #[tokio::test]

@@ -600,19 +600,24 @@ mod tests {
         };
         let login = binary(b"\x10\xff{\"user\":\"kim\",\"password\":\"hunter2\"}\x00");
         let move_to = binary(b"\x10\xff{\"x\":4,\"y\":7}\x00");
+        // Nobody can tell what is in a compressed one.
+        let packed = binary(b"\x78\x9c\xce\0hunter2");
         {
             let mut store = lock(&ctx.traffic);
             store.append_ws_frame("ws1", login.clone());
             store.append_ws_frame("ws1", move_to.clone());
+            store.append_ws_frame("ws1", packed.clone());
         }
         let args = json!({ "requestId": "ws1" });
         let outside = rever_tools_api::caller::as_external;
         let seen = outside(call_json(&GetWsFrames, &ctx, args.clone())).await;
         assert_eq!(seen[0]["payload"], "****");
         assert_eq!(seen[1]["payload"], move_to.payload_data);
+        assert_eq!(seen[2]["payload"], "****");
         // The app's own agents get the bytes.
         let seen = call_json(&GetWsFrames, &ctx, args).await;
         assert_eq!(seen[0]["payload"], login.payload_data);
+        assert_eq!(seen[2]["payload"], packed.payload_data);
     }
 
     #[tokio::test]

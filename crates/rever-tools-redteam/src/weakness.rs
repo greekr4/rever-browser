@@ -16,6 +16,9 @@ use rever_scope::findings_dedupe::{DedupableFinding, title_without_param};
 use rever_scope::findings_scope::origin_of;
 use serde_json::Value;
 
+use crate::findings::check_for;
+use crate::fix_hints::fix_hint;
+
 /// The pattern with `\b` and `\w` as ASCII, so that Hangul next to a word ends it.
 fn regex(pattern: &str) -> Regex {
     let ascii = pattern
@@ -227,6 +230,25 @@ pub fn kinds(f: &DedupableFinding) -> BTreeSet<&'static str> {
         kinds.extend(named(&EFFECTS).first());
     }
     kinds
+}
+
+/// The kinds that lead a finding: the causes its title names, or its tags, and then the effects
+/// in the same order. A cause of a tag has to have a text for its repair to hide the title.
+/// Of two findings that became one the title is of the one that leads, and the tags are of both.
+pub fn leading(f: &DedupableFinding) -> BTreeSet<&'static str> {
+    let title = DedupableFinding {
+        tags: Vec::new(),
+        ..f.clone()
+    };
+    let (named, all) = (kinds(&title), kinds(f));
+    let effect = |kind: &&str| EFFECTS.iter().any(|(effect, _)| effect == kind);
+    let repaired = |kind: &&str| fix_hint(&check_for(kind)).is_some();
+    let cause = !all.iter().any(effect) && all.iter().any(repaired);
+    if named.is_empty() || (cause && named.iter().all(effect)) {
+        all
+    } else {
+        named
+    }
 }
 
 /// Kinds that are repaired at one place of an endpoint. Every session has its own word for

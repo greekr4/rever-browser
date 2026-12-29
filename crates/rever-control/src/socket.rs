@@ -17,7 +17,7 @@
 //! process [`Access::ReadOnly`]. The kernel names the peer's pid, so there is
 //! no key to copy out of an environment. The handler decides what each may run.
 //! For the same reason a process the app started has no say in who it is: its
-//! `agent` is replaced by the pid of the app's child it runs under.
+//! `agent` is replaced by the pid of the app's child it runs under, or by that of the app.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -286,9 +286,9 @@ pub fn serve(
                         // the pid of the process that called connect().
                         let peer = trusted_root
                             .zip(peer_pid(&stream))
-                            .and_then(|(root, pid)| Some((branch_of(pid, root)?, root)));
+                            .and_then(|(root, pid)| branch_of(pid, root));
                         let (access, own) = match peer {
-                            Some((child, root)) => (Access::Full, own_id(child, root)),
+                            Some(child) => (Access::Full, own_id(child)),
                             None => (Access::ReadOnly, None),
                         };
                         // One thread per client: a scan's workers may all be
@@ -392,10 +392,11 @@ fn branch_of(pid: u32, root: u32) -> Option<u32> {
     None
 }
 
-/// The id of `child`, a process `root` started, by pid and start time as in
-/// [`crate::agent`]. None for `root` itself.
-fn own_id(child: u32, root: u32) -> Option<String> {
-    let process = crate::agent::process(child).filter(|_| child != root)?;
+/// The id of a process of the app's own, by pid and start time as in [`crate::agent`]. The
+/// app itself has one too: what it asks here comes from the agent of its chat that runs on an
+/// API key. Its macros, its crawl and its checks call the tools without the socket.
+fn own_id(pid: u32) -> Option<String> {
+    let process = crate::agent::process(pid)?;
     Some(format!("pid:{}:{}", process.pid, process.started))
 }
 
@@ -529,7 +530,10 @@ mod tests {
         let line = r#"{"token":"t0ken","tool":"browser_click","agent":"pid:42:7"}"#;
         let reply = send(&path, line);
         assert_eq!(reply["result"]["full"], true);
-        assert!(reply["result"]["agent"].is_null(), "the app is no agent");
+        // The agent of the chat that runs on an API key lives in the app.
+        let started = crate::agent::process(std::process::id()).unwrap().started;
+        let own = format!("pid:{}:{started}", std::process::id());
+        assert_eq!(reply["result"]["agent"], own);
         server.close();
     }
 

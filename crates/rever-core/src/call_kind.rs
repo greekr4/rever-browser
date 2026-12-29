@@ -137,7 +137,8 @@ fn posts_a_form(content_type: Option<&str>) -> bool {
     })
 }
 
-fn is_event_stream(media: Option<&str>) -> bool {
+/// Whether a media type, with or without parameters, is that of server-sent events.
+pub fn is_event_stream(media: Option<&str>) -> bool {
     media.is_some_and(|media| essence(media).eq_ignore_ascii_case("text/event-stream"))
 }
 

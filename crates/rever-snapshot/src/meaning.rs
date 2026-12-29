@@ -8,9 +8,9 @@
 //! of its row too. A change there costs the holder of the old ref an error, never a click in
 //! the wrong row.
 //!
-//! What moves by itself is no word of a row ([`Word::loose`]), and a number in it that moved
-//! once counts no more ([`Numbers::moves`]). What is out of view or covered is a word: the
-//! names of a table that is scrolled to the side still tell its rows apart.
+//! What moves by itself is no word of a row ([`Word::loose`]), and a number of a clock counts no
+//! more ([`Numbers::ticks`]). What is out of view or covered is a word: the names of a table that
+//! is scrolled to the side still tell its rows apart.
 //!
 //! shortcut: a control that is alone in its role and name in its part of the page, and in no
 //! row or list item, keeps its ref when only the text around it changes. The answer shows
@@ -33,6 +33,10 @@ const NEAR: usize = 40;
 /// The numbers a node can get back: "Save", "Saving...", "Saved", "Save".
 const PAST: usize = 5;
 
+/// By how much a time goes on in the second between two looks, also when the page is slow. The
+/// times of two records are seldom that close: slots are five minutes apart or more.
+const MOST_TICKS: u32 = 4;
+
 /// The nodes with a number. With more, those the page does not have any more are let go of.
 const MOST_KEPT: usize = 2_000;
 
@@ -45,9 +49,11 @@ pub(crate) struct Numbers {
     /// The nodes of `kept` that the page at hand does not have, by where they were and by
     /// their role and name.
     gone: HashMap<(u64, u64), Vec<u64>>,
-    /// What each node of the page at hand stands for ([`meanings`]). Empty: a ref goes by its
-    /// node alone.
+    /// What each node of the page at hand stands for ([`meanings`]).
     now: HashMap<u64, Meaning>,
+    /// A node keeps its number whatever it stands for. That is only noted, to be compared with
+    /// when the ref is used ([`Self::still`]).
+    by_node: bool,
 }
 
 /// What is known of a node.
@@ -55,15 +61,24 @@ pub(crate) struct Numbers {
 struct Known {
     /// The numbers it has had, each with what its ref stood for, the newest last.
     numbers: Vec<(usize, Meaning)>,
-    /// The places of the words around it whose numbers do not count ([`Numbers::moves`]).
-    moving: Vec<u32>,
+    /// The spots in its name and around it where a clock is ([`Numbers::ticks`]).
+    clocks: Vec<u32>,
 }
 
 /// What a ref stood for when it was given out.
 pub(crate) struct Stood {
-    node: u64,
+    pub node: u64,
     pub meaning: Meaning,
-    moving: Vec<u32>,
+    clocks: Vec<u32>,
+}
+
+/// A node at which numbers changed since its ref was given out, and nothing else. That is a clock
+/// or the number of another record.
+pub(crate) struct Moved {
+    node: u64,
+    now: Meaning,
+    /// The spots of those numbers.
+    spots: Vec<u32>,
 }
 
 /// Why a ref is taken for the one that is meant by an old one.
@@ -73,14 +88,15 @@ pub(crate) enum Meant {
     Same,
     /// For the same but for a number in its name.
     Counted,
-    /// It is the same element, with another name or with other numbers in its row, which
-    /// stand at these places.
+    /// It is the same element, with another name or with other numbers in its row, at these
+    /// spots.
     Element(Vec<u32>),
 }
 
 impl Numbers {
     /// The page was read, to be outlined next.
     pub(crate) fn read(&mut self, now: HashMap<u64, Meaning>) {
+        self.by_node = false;
         if self.kept.len() > MOST_KEPT {
             self.kept.retain(|node, _| now.contains_key(node));
         }
@@ -98,6 +114,22 @@ impl Numbers {
         self.now = now;
     }
 
+    /// The same for refs that go by their nodes alone. `same_page`: the last outline was of this
+    /// document, whose nodes no other one has.
+    pub(crate) fn read_by_node(&mut self, now: HashMap<u64, Meaning>, same_page: bool) {
+        self.by_node = true;
+        for known in self.kept.values_mut() {
+            if !same_page {
+                known.clocks.clear();
+            }
+            // Nobody goes by what the next outline does not show.
+            for (_, stood) in &mut known.numbers {
+                *stood = Meaning::default();
+            }
+        }
+        self.now = now;
+    }
+
     /// The page is outlined.
     pub(crate) fn done(&mut self) {
         self.now = HashMap::new();
@@ -106,12 +138,17 @@ impl Numbers {
 
     pub(crate) fn number(&mut self, node: u64) -> usize {
         let meaning = self.now.get(&node).map(Meaning::cut);
-        let mut meaning = meaning.unwrap_or_default();
-        if let Some(known) = self.kept.get(&node) {
-            meaning.leave_out(&known.moving);
-        }
-        let number = self
-            .had(node, &meaning)
+        let meaning = meaning.unwrap_or_default();
+        let own = match self.by_node {
+            true => self
+                .kept
+                .get_mut(&node)
+                .and_then(|known| known.numbers.pop()),
+            false => None,
+        };
+        let number = own
+            .map(|(number, _)| number)
+            .or_else(|| self.had(node, &meaning))
             .or_else(|| {
                 // The page drew the same anew, with other elements.
                 let gone = self.gone.get(&(meaning.way, meaning.key))?.iter();
@@ -137,9 +174,10 @@ impl Numbers {
 
     /// Take the number that `node` had while it stood for `meaning`. It is never at two nodes.
     fn had(&mut self, node: u64, meaning: &Meaning) -> Option<usize> {
-        let had = &mut self.kept.get_mut(&node)?.numbers;
-        let at = had.iter().rposition(|(_, stood)| stood.same(meaning))?;
-        Some(had.remove(at).0)
+        let Known { numbers, clocks } = self.kept.get_mut(&node)?;
+        let is = |(_, stood): &(usize, Meaning)| stood.same_but(meaning, clocks);
+        let at = numbers.iter().rposition(is)?;
+        Some(numbers.remove(at).0)
     }
 
     /// The nodes are of another document, or somebody else's refs came in between.
@@ -161,7 +199,7 @@ impl Numbers {
             Some(Stood {
                 node,
                 meaning: meaning.clone(),
-                moving: known.moving.clone(),
+                clocks: known.clocks.clone(),
             })
         })
     }
@@ -175,41 +213,108 @@ impl Numbers {
     /// Which one of the nodes `shown` the ref `r` most likely means now that it is gone.
     /// `None` when there is no such node, or a second one.
     pub(crate) fn meant(&self, r: &str, shown: &[u64]) -> Option<(u64, Meant)> {
-        let stood = self.stood(r)?;
-        let (node, stood) = (stood.node, stood.meaning);
-        let only = |how: Meant, is: &dyn Fn(&Meaning) -> bool| {
-            let mut found = shown.iter().filter(|&&node| self.now(node).is_some_and(is));
+        let Stood {
+            node,
+            meaning: stood,
+            clocks,
+        } = self.stood(r)?;
+        let only = |how: Meant, is: &dyn Fn(u64, &Meaning) -> bool| {
+            let shown = shown.iter().copied();
+            let mut found = shown.filter(|&at| self.now(at).is_some_and(|now| is(at, now)));
             let first = found.next()?;
-            found.next().is_none().then_some((*first, how))
+            found.next().is_none().then_some((first, how))
         };
-        only(Meant::Same, &|now| now.same(&stood))
-            .or_else(|| {
-                // Of the pages 1, 2 and 3 none is the other.
-                only(Meant::Counted, &|now| {
-                    stood.only && now.only && now.but_numbers == stood.but_numbers
-                })
+        only(Meant::Same, &|at, now| match at == node {
+            true => now.same_but(&stood, &clocks),
+            false => now.same(&stood),
+        })
+        .or_else(|| {
+            // Of the pages 1, 2 and 3 none is the other.
+            only(Meant::Counted, &|_, now| {
+                stood.only && now.only && now.but_numbers == stood.but_numbers
             })
-            .or_else(|| {
-                let now = self.now(node).filter(|_| shown.contains(&node))?;
-                // Where a name is what the control leads to, another one is another control.
-                let alike = now.key == stood.key || (now.toggles && now.role == stood.role);
-                let moved = now.differ(&stood).filter(|_| alike)?;
-                // A row that moved up into this element says what another one said.
-                let mut others = self.kept.iter().filter(|(at, _)| **at != node);
-                let said = |known: &Known| known.numbers.iter().any(|(_, was)| was.same(now));
-                let moved_up = !moved.is_empty() && others.any(|(_, known)| said(known));
-                (!moved_up).then_some((node, Meant::Element(moved)))
-            })
+        })
+        .or_else(|| {
+            let now = self.now(node).filter(|_| shown.contains(&node))?;
+            // Where a name is what the control leads to, another one is another control.
+            let named = now.named.counted(&stood.named);
+            let named = named.is_some_and(|moved| moved.iter().all(|spot| clocks.contains(spot)));
+            let alike = named || (now.toggles && now.role == stood.role);
+            let mut moved = now.differ(&stood, false).filter(|_| alike)?;
+            moved.retain(|spot| !clocks.contains(spot));
+            let moved_up = !moved.is_empty() && self.was_at_another(node, now);
+            (!moved_up).then_some((node, Meant::Element(moved)))
+        })
     }
 
-    /// Numbers at these places in the row of `node` moved, and its holder was told. From now
-    /// on they do not count, or a clock would refuse every press.
-    pub(crate) fn moves(&mut self, node: u64, places: &[u32]) {
-        let known = self.kept.entry(node).or_default();
-        known.moving.extend(places);
-        for (_, stood) in &mut known.numbers {
-            stood.leave_out(&known.moving);
-        }
+    /// Whether another element than `node` stood for `now`: its row moved into this one.
+    fn was_at_another(&self, node: u64, now: &Meaning) -> bool {
+        let mut others = self.kept.iter().filter(|(at, _)| **at != node);
+        others.any(|(_, known)| known.numbers.iter().any(|(_, was)| was.same(now)))
+    }
+
+    /// Whether the node of a ref still stands for what it `stood`, `now` being what the page has
+    /// there. When not, and only numbers changed, somebody has to look once more ([`Self::ticks`]).
+    pub(crate) fn still(
+        &self,
+        stood: &Stood,
+        now: Option<&Meaning>,
+    ) -> Result<(), Option<Box<Moved>>> {
+        let Some(now) = now.map(Meaning::cut) else {
+            return Err(None);
+        };
+        let spots = match now.counted(&stood.meaning, &stood.clocks) {
+            None => return Err(None),
+            Some(spots) if spots.is_empty() => return Ok(()),
+            Some(spots) => spots,
+        };
+        let node = stood.node;
+        let moved_up = self.was_at_another(node, &now);
+        Err((!moved_up).then(|| Box::new(Moved { node, now, spots })))
+    }
+
+    /// The numbers that changed at the node of `r` since that was given out, by the last outline.
+    pub(crate) fn moved(&self, r: &str) -> Option<Box<Moved>> {
+        let stood = self.stood(r)?;
+        self.still(&stood, self.now(stood.node)).err()?
+    }
+
+    /// Whether there is a clock among the numbers that `moved`: one that changed again until
+    /// `page`, which was read about a second later. It counts no more, or it would refuse every
+    /// press. The number of another record stays what it is until the next one comes, and a list
+    /// that is filled anew each second has the old one in another element by then.
+    /// Beside a time that runs, the row of the next record is found in no other element. So of
+    /// several numbers only a time is a clock, and only when it went on by about that second.
+    /// shortcut: not told from a clock is a place that shows one record after the other, a new one
+    /// each second, with nothing but their numbers to tell them apart. Two rows with the same words
+    /// and a clock each are not told apart either.
+    pub(crate) fn ticks(&mut self, moved: &Moved, page: &HashMap<u64, Meaning>) -> bool {
+        let Moved { node, now, spots } = moved;
+        let known = self.kept.get(node).map(|known| known.clocks.as_slice());
+        let known = known.unwrap_or_default();
+        let next = page.get(node).map(Meaning::cut);
+        let again = next.and_then(|next| {
+            let mut again = next.counted(now, known)?;
+            let mut others = page.iter().filter(|(at, _)| *at != node);
+            let went_on = others.any(|(_, other)| now.same_but(other, known));
+            // A clock that is known moves along.
+            let alone = known.is_empty() && spots.len() == 1 && again == *spots;
+            let runs = |spot: &u32| {
+                let times = now.time_at(*spot).zip(next.time_at(*spot));
+                times.is_some_and(|(was, is)| was.abs_diff(is) <= MOST_TICKS)
+            };
+            again.retain(|spot| spots.contains(spot) && (alone || runs(spot)));
+            (!went_on && !self.was_at_another(*node, &next)).then_some(again)
+        });
+        let clocks = again.unwrap_or_default();
+        let found = !clocks.is_empty();
+        self.kept.entry(*node).or_default().clocks.extend(clocks);
+        found
+    }
+
+    /// Whether the refs go by their nodes alone.
+    pub(crate) fn go_by_node(&self) -> bool {
+        self.by_node
     }
 }
 
@@ -217,11 +322,13 @@ fn number_of(r: &str) -> Option<usize> {
     r.strip_prefix('r')?.parse().ok()
 }
 
-/// What a control stands for. The default is that of a ref that goes by its node alone.
+/// What a control stands for. The default is that of one nobody was shown.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Meaning {
     /// Its role and name.
     key: u64,
+    /// The same as a word.
+    named: Word,
     role: u64,
     /// The way to it from the root of its document.
     way: u64,
@@ -232,6 +339,9 @@ pub(crate) struct Meaning {
     /// How many of the words before its name and behind it are its row. None when it is told
     /// by its name.
     row_words: [usize; 2],
+    /// The same among all the controls that have its name but for the numbers in it. That is its
+    /// row once such a number does not tell it any more.
+    bare_row: [usize; 2],
     /// The element of its row.
     pub(crate) row: u64,
     /// The element of the place that is read to see whether it still means the same.
@@ -245,11 +355,13 @@ pub(crate) struct Meaning {
 }
 
 /// What a node says, hashed.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, Default)]
 struct Word {
     says: u32,
     /// The same without the numbers in it.
     but_numbers: u32,
+    /// Each hashed, and as a time ([`time`]).
+    numbers: Arc<[(u32, Option<u32>)]>,
     /// Where it stands ([`Document::settle`]).
     place: u32,
     /// It moves by itself, or the outline does not print it: it may change, come and go.
@@ -258,12 +370,35 @@ struct Word {
 
 impl Word {
     fn new(role: &str, text: &str, loose: bool) -> Self {
+        let (bare, numbers) = apart(text);
         Self {
             says: hash((role, text)) as u32,
-            but_numbers: hash((role, but_numbers(text))) as u32,
+            but_numbers: hash((role, bare)) as u32,
+            numbers: numbers.into(),
             place: 0,
             loose,
         }
+    }
+
+    /// Where its numbers stand.
+    fn spots(&self) -> impl Iterator<Item = u32> {
+        (0..self.numbers.len()).map(|nth| hash((self.place, nth)) as u32)
+    }
+
+    /// The spots of the numbers in which both differ, when that is by numbers alone.
+    fn counted(&self, other: &Self) -> Option<Vec<u32>> {
+        if self.says == other.says {
+            return Some(Vec::new());
+        }
+        let alike = self.but_numbers == other.but_numbers;
+        (alike && self.numbers.len() == other.numbers.len()).then(|| {
+            let numbers = self.numbers.iter().zip(&*other.numbers);
+            let spots = self.spots().zip(numbers);
+            spots
+                .filter(|(_, (a, b))| a != b)
+                .map(|(at, _)| at)
+                .collect()
+        })
     }
 }
 
@@ -273,7 +408,33 @@ impl Meaning {
     }
 
     fn same(&self, other: &Self) -> bool {
-        self.key == other.key && self.differ(other).is_some_and(|moved| moved.is_empty())
+        self.named.says == other.named.says && self.same_but(other, &[])
+    }
+
+    /// The same but for the `clocks` in it.
+    fn same_but(&self, other: &Self, clocks: &[u32]) -> bool {
+        let moved = self.counted(other, clocks);
+        moved.is_some_and(|moved| moved.is_empty())
+    }
+
+    /// The spots of the numbers in which the names and the rows of both differ, when that is by
+    /// numbers alone. The `clocks` do not count.
+    fn counted(&self, other: &Self, clocks: &[u32]) -> Option<Vec<u32>> {
+        let mut moved = self.named.counted(&other.named)?;
+        let ticks = self.named.spots().any(|spot| clocks.contains(&spot));
+        let bare = ticks || !moved.is_empty();
+        moved.extend(self.differ(other, bare)?);
+        moved.retain(|spot| !clocks.contains(spot));
+        Some(moved)
+    }
+
+    /// The time that is written at a spot.
+    fn time_at(&self, spot: u32) -> Option<u32> {
+        let mut words = self.words.iter().chain([&self.named]);
+        words.find_map(|word| {
+            let nth = word.spots().position(|at| at == spot)?;
+            word.numbers[nth].1
+        })
     }
 
     /// Whether a new element that stands for this is the `gone` one drawn anew. Without a row
@@ -281,16 +442,16 @@ impl Meaning {
     /// in the place of the last one.
     fn redraws(&self, gone: &Self) -> bool {
         let before = |of: &Self| -> Vec<u32> {
-            let firm = of.side(0).into_iter().filter(|word| !word.loose);
+            let firm = of.side(0, 0).into_iter().filter(|word| !word.loose);
             firm.take(10).map(|word| word.but_numbers).collect()
         };
         let alone = [self, gone].iter().all(|of| of.row_words == [0; 2]);
         self.same(gone) && (!alone || before(self) == before(gone))
     }
 
-    /// The words before its name (0) or behind it (1), the nearest first.
-    fn side(&self, nth: usize) -> Vec<&Word> {
-        let most = self.row_words[nth].max(NEAR);
+    /// The words before its name (0) or behind it (1), the nearest first, with all of the `row`.
+    fn side(&self, nth: usize, row: usize) -> Vec<&Word> {
+        let most = row.max(NEAR);
         match nth {
             0 => self.words[..self.name.start]
                 .iter()
@@ -303,7 +464,10 @@ impl Meaning {
 
     /// The same with the words near it alone.
     fn cut(&self) -> Self {
-        let [before, after] = [0, 1].map(|nth| self.side(nth).len());
+        let [before, after] = [0, 1].map(|nth| {
+            let row = self.row_words[nth].max(self.bare_row[nth]);
+            self.side(nth, row).len()
+        });
         Self {
             words: self.words[self.name.start - before..self.name.end + after].into(),
             name: before..before + self.name.len(),
@@ -311,36 +475,27 @@ impl Meaning {
         }
     }
 
-    /// The numbers at these places do not count.
-    fn leave_out(&mut self, places: &[u32]) {
-        if places.is_empty() {
-            return;
-        }
-        for word in Arc::make_mut(&mut self.words) {
-            if places.contains(&word.place) {
-                word.says = word.but_numbers;
-            }
-        }
-    }
-
-    /// The places of the words in which the rows of both differ, when that is by numbers
+    /// The spots of the numbers in which the rows of both differ, when that is by numbers
     /// alone. The larger row counts: a control gets a row when a second one of its name comes.
-    fn differ(&self, other: &Self) -> Option<Vec<u32>> {
+    /// `bare`: the numbers in its name do not tell it.
+    fn differ(&self, other: &Self, bare: bool) -> Option<Vec<u32>> {
+        let rows = [self, other].map(|of| if bare { of.bare_row } else { of.row_words });
         let mut moved = Vec::new();
         for nth in [0, 1] {
-            let (a, b) = (self.side(nth), other.side(nth));
+            let [in_a, in_b] = rows.map(|row| row[nth]);
+            let (a, b) = (self.side(nth, in_a), other.side(nth, in_b));
             let (mut i, mut j) = (0, 0);
-            while i < self.row_words[nth] || j < other.row_words[nth] {
+            while i < in_a || j < in_b {
                 match (a.get(i), b.get(j)) {
                     (Some(x), Some(y)) if x.says == y.says => (i, j) = (i + 1, j + 1),
                     (Some(x), _) if x.loose => i += 1,
                     (_, Some(y)) if y.loose => j += 1,
-                    (Some(x), Some(y)) if x.but_numbers == y.but_numbers => {
-                        moved.push(x.place);
+                    (Some(x), Some(y)) => {
+                        moved.extend(x.counted(y)?);
                         (i, j) = (i + 1, j + 1);
                     }
                     // One is at its end, where both were cut.
-                    (None, _) | (_, None) if a.len() == NEAR && b.len() == NEAR => break,
+                    _ if a.len() == NEAR && b.len() == NEAR => break,
                     _ => return None,
                 }
             }
@@ -403,24 +558,23 @@ impl Part {
         };
         let document = Document::read(&self.nodes, &self.root, &laid, None);
         let words: Arc<[Word]> = document.words.as_slice().into();
-        let whole = stood.meaning.row_words.iter().any(|&words| words > NEAR);
+        let rows = [stood.meaning.row_words, stood.meaning.bare_row];
+        let whole = rows.iter().flatten().any(|&words| words > NEAR);
         let row = Row {
             place: Some(0),
             most: if whole { usize::MAX } else { NEAR },
             look: 0,
         };
-        document.twins.iter().any(|(&key, twins)| {
-            let twin = twins.iter().find(|twin| twin.node == stood.node);
-            twin.is_some_and(|twin| {
-                let mut now = document.meaning(key, twin, &row, &words);
-                now.leave_out(&stood.moving);
-                now.same(&stood.meaning)
-            })
+        let mut twins = document.twins.values().flatten();
+        let twin = twins.find(|twin| twin.node == stood.node);
+        twin.is_some_and(|twin| {
+            let now = document.meaning(twin, [row, row], &words);
+            now.same_but(&stood.meaning, &stood.clocks)
         })
     }
 
-    /// What it says around the control `node` in one line, from where the first word at one of the places `moved` is
-    /// still among the first `most` UTF-16 units.
+    /// What it says around the control `node` in one line, from where the first word with a number
+    /// at one of the spots `moved` is still among the first `most` UTF-16 units.
     /// shortcut: with a text that has no opacity, which the outline leaves out. Read the layout
     /// of the place too if that ever misleads.
     pub(crate) fn says(&self, node: u64, moved: &[u32], most: usize) -> String {
@@ -437,7 +591,7 @@ impl Part {
                 continue;
             }
             line.push(said);
-            if !found && moved.contains(&word.place) {
+            if !found && word.spots().any(|spot| moved.contains(&spot)) {
                 found = true;
                 while line.len() > 1 && line.join(" ").encode_utf16().count() > most {
                     line.remove(0);
@@ -449,6 +603,7 @@ impl Part {
 }
 
 /// The row of a control.
+#[derive(Clone, Copy)]
 struct Row {
     /// `None` for one that is told by its name.
     place: Option<usize>,
@@ -483,6 +638,9 @@ struct Place {
 struct Twin {
     at: usize,
     node: u64,
+    /// Its role and name, hashed and as a word.
+    key: u64,
+    named: Word,
     role: u64,
     /// Its role and name without the numbers in it.
     but_numbers: u64,
@@ -515,8 +673,6 @@ struct Document<'a> {
     parts: Vec<usize>,
     /// The places that can get a ref, by role and name, in their order.
     twins: HashMap<u64, Vec<Twin>>,
-    /// What [`Self::text`] found.
-    texts: HashMap<usize, u64>,
     visited: HashSet<&'a str>,
 }
 
@@ -545,7 +701,6 @@ impl<'a> Document<'a> {
             said,
             parts: Vec::new(),
             twins: HashMap::new(),
-            texts: HashMap::new(),
             visited: HashSet::new(),
         };
         let within = Within {
@@ -661,12 +816,18 @@ impl<'a> Document<'a> {
                 true => first_text(node, self.nodes, 0),
                 false => name.clone(),
             };
-            let twins = self.twins.entry(hash((role, &label))).or_default();
-            twins.push(Twin {
+            let key = hash((role, &label));
+            let named = Word {
+                place: hash(number) as u32,
+                ..Word::new(role, &label, false)
+            };
+            self.twins.entry(key).or_default().push(Twin {
                 at,
                 node: number,
+                key,
+                named,
                 role: hash(role),
-                but_numbers: hash((role, but_numbers(&label))),
+                but_numbers: hash((role, apart(&label).0)),
                 toggles: !matches!(role, "link" | "option" | "clickable"),
             });
         }
@@ -703,78 +864,113 @@ impl<'a> Document<'a> {
         self.places[at].words.end = self.words.len();
     }
 
-    fn tell_apart(mut self, found: &mut HashMap<u64, Meaning>) {
+    fn tell_apart(self, found: &mut HashMap<u64, Meaning>) {
         let words: Arc<[Word]> = self.words.as_slice().into();
-        for (key, twins) in std::mem::take(&mut self.twins) {
-            let mut parts = HashMap::new();
-            for twin in &twins {
-                *parts.entry(self.places[twin.at].part).or_insert(0) += 1;
+        // The controls whose names are the same but for the numbers in them.
+        let mut alike: HashMap<u64, Vec<&Twin>> = HashMap::new();
+        for twin in self.twins.values().flatten() {
+            alike.entry(twin.but_numbers).or_default().push(twin);
+        }
+        let mut bare = HashMap::new();
+        for twins in alike.values_mut() {
+            if twins.iter().any(|twin| twin.key != twins[0].key) {
+                twins.sort_by_key(|twin| twin.at);
+                let rows = self.rows(twins);
+                bare.extend(twins.iter().map(|twin| twin.node).zip(rows));
             }
-            // The other ones are in rows, which have to tell them apart.
-            let mut rows = vec![None; twins.len()];
-            let mut times = [HashMap::new(), HashMap::new()];
-            for (i, twin) in twins.iter().enumerate() {
-                if parts[&self.places[twin.at].part] > 1 {
-                    let row = self.row(&twins, i);
-                    let texts = [self.near(row, twin.at), self.text(row)];
-                    for (times, text) in times.iter_mut().zip(texts) {
-                        *times.entry(text).or_insert(0) += 1;
-                    }
-                    rows[i] = Some((row, texts));
-                }
-            }
-            let mut around = HashMap::new();
-            for (twin, row) in twins.iter().zip(rows) {
-                let of = |place, most| Row {
-                    place: Some(place),
-                    most,
-                    look: place,
-                };
-                let row = match row {
-                    None => {
-                        let record = self.record(twin.at);
-                        Row {
-                            place: record,
-                            most: NEAR,
-                            look: self.surroundings(record, twin.at),
-                        }
-                    }
-                    Some((row, [near, _])) if times[0][&near] == 1 => of(row, NEAR),
-                    // Only what is farther away tells it from the next one.
-                    Some((row, [_, all])) if times[1][&all] == 1 => of(row, usize::MAX),
-                    // Rows that say the same are told apart by nothing, so what is around them
-                    // counts.
-                    Some((row, [_, all])) => {
-                        let same = (self.places[row].parent, all);
-                        let place = around.entry(same);
-                        of(*place.or_insert_with(|| self.wider(row, row)), NEAR)
-                    }
-                };
-                found.insert(twin.node, self.meaning(key, twin, &row, &words));
+        }
+        for twins in self.twins.values() {
+            let twins: Vec<&Twin> = twins.iter().collect();
+            for (twin, row) in twins.iter().zip(self.rows(&twins)) {
+                let rows = [row, bare.get(&twin.node).copied().unwrap_or(row)];
+                found.insert(twin.node, self.meaning(twin, rows, &words));
             }
         }
     }
 
-    fn meaning(&self, key: u64, twin: &Twin, row: &Row, words: &Arc<[Word]>) -> Meaning {
+    /// The row of each of the twins, which are in the order of the document.
+    fn rows(&self, twins: &[&Twin]) -> Vec<Row> {
+        let mut parts = HashMap::new();
+        for twin in twins {
+            *parts.entry(self.places[twin.at].part).or_insert(0) += 1;
+        }
+        // The other ones are in rows, which have to tell them apart.
+        let mut rows = vec![None; twins.len()];
+        let mut near = HashMap::new();
+        for (i, twin) in twins.iter().enumerate() {
+            if parts[&self.places[twin.at].part] > 1 {
+                let row = self.row(twins, i);
+                let text = self.near(row, twin.at, NEAR);
+                *near.entry(text).or_insert(0) += 1;
+                rows[i] = Some((row, text));
+            }
+        }
+        let far = |twin: &Twin, row| self.near(row, twin.at, usize::MAX);
+        let mut all = HashMap::new();
+        for (twin, row) in twins.iter().zip(&rows) {
+            if let Some((row, text)) = row
+                && near[text] > 1
+            {
+                *all.entry(far(twin, *row)).or_insert(0) += 1;
+            }
+        }
+        let mut around = HashMap::new();
+        let row_of = |(twin, row): (&&Twin, Option<(usize, u64)>)| {
+            let of = |place, most| Row {
+                place: Some(place),
+                most,
+                look: place,
+            };
+            let Some((row, text)) = row else {
+                let record = self.record(twin.at);
+                return Row {
+                    place: record,
+                    most: NEAR,
+                    look: self.surroundings(record, twin.at),
+                };
+            };
+            if near[&text] == 1 {
+                return of(row, NEAR);
+            }
+            let text = far(twin, row);
+            // Only what is farther away tells it from the next one.
+            if all[&text] == 1 {
+                return of(row, usize::MAX);
+            }
+            // Rows that say the same are told apart by nothing, so what is around them counts.
+            let place = around.entry((self.places[row].parent, text));
+            of(*place.or_insert_with(|| self.wider(row, row)), NEAR)
+        };
+        twins.iter().zip(rows).map(row_of).collect()
+    }
+
+    /// `rows`: its row among the controls of its name, and among those that have it but for the
+    /// numbers in it.
+    fn meaning(&self, twin: &Twin, rows: [Row; 2], words: &Arc<[Word]>) -> Meaning {
         let element = |at: usize| self.places[at].node.unwrap_or(twin.node);
         let name = self.name(twin.at);
-        let (row_words, near) = match row.place {
-            None => ([0; 2], 0),
+        let [row_words, bare_row] = rows.map(|row| match row.place {
+            None => [0; 2],
             Some(place) => {
                 let all = &self.places[place].words;
                 let sides = [name.start - all.start, all.end - name.end];
-                (sides.map(|n| n.min(row.most)), self.near(place, twin.at))
+                sides.map(|n| n.min(row.most))
             }
-        };
+        });
+        let [row, bare] = rows;
+        let near = row.place.map_or(0, |place| self.near(place, twin.at, NEAR));
         Meaning {
-            key,
+            key: twin.key,
+            named: twin.named.clone(),
             role: twin.role,
             way: self.places[twin.at].way,
             words: words.clone(),
             name,
             row_words,
+            bare_row,
             row: element(row.place.unwrap_or(twin.at)),
-            look: element(row.look),
+            // The outer one of the two: both are around the control.
+            look: element(row.look.min(bare.look)),
             but_numbers: hash((twin.but_numbers, near)),
             only: false,
             toggles: twin.toggles,
@@ -798,7 +994,7 @@ impl<'a> Document<'a> {
     /// The row of the twin `i`: the largest place around it that holds no other one, and not
     /// the main part of the page beside the menu it is in. A row of a table ends it as well,
     /// but no list item and no form: the buttons of a card can be in one, below its title.
-    fn row(&self, twins: &[Twin], i: usize) -> usize {
+    fn row(&self, twins: &[&Twin], i: usize) -> usize {
         let at = twins[i].at;
         let others = [i.checked_sub(1), Some(i + 1)].map(|i| twins.get(i?).map(|twin| twin.at));
         let holds = |place: usize, at: usize| (place..self.places[place].end).contains(&at);
@@ -859,24 +1055,15 @@ impl<'a> Document<'a> {
         start..start + usize::from(self.places[at].says)
     }
 
-    /// The firm ones of the words in a place that are next to the control at `at`, hashed.
-    fn near(&self, place: usize, at: usize) -> u64 {
+    /// The firm ones of the words in a place that are next to the control at `at`, hashed: `most`
+    /// on each side.
+    fn near(&self, place: usize, at: usize, most: usize) -> u64 {
         let (all, name) = (&self.places[place].words, self.name(at));
-        let before = self.words[all.start..name.start].iter().rev().take(NEAR);
-        let after = self.words[name.end..all.end].iter().take(NEAR);
+        let before = self.words[all.start..name.start].iter().rev().take(most);
+        let after = self.words[name.end..all.end].iter().take(most);
         let says = |word: &Word| (!word.loose).then_some(word.says);
         let before: Vec<u32> = before.filter_map(says).collect();
         hash((before, after.filter_map(says).collect::<Vec<_>>()))
-    }
-
-    /// All the firm words of a place in their order, hashed.
-    fn text(&mut self, at: usize) -> u64 {
-        if let Some(text) = self.texts.get(&at) {
-            return *text;
-        }
-        let text = hash(self.firm(at).collect::<Vec<_>>());
-        self.texts.insert(at, text);
-        text
     }
 }
 
@@ -904,9 +1091,32 @@ fn shown(text: &str) -> &str {
     }
 }
 
-fn but_numbers(text: &str) -> String {
-    let number = |c: &char| c.is_numeric() || matches!(c, '.' | ',');
-    text.chars().filter(|c| !number(c)).collect()
+/// A text without the numbers in it, and those, hashed and as a [`time`]. A time of day is one
+/// number.
+fn apart(text: &str) -> (String, Vec<(u32, Option<u32>)>) {
+    let (mut bare, mut numbers) = (String::new(), Vec::new());
+    let mut rest = text;
+    while let Some(start) = rest.find(char::is_numeric) {
+        let (before, from) = rest.split_at(start);
+        let ends = |c: char| !(c.is_numeric() || matches!(c, '.' | ',' | ':'));
+        let (number, behind) = from.split_at(from.find(ends).unwrap_or(from.len()));
+        // Where the number was: "a1 b" is not "a b1".
+        bare.extend([before, "\0"]);
+        numbers.push((hash(number) as u32, time(number)));
+        rest = behind;
+    }
+    bare.push_str(rest);
+    (bare, numbers)
+}
+
+/// A number that is written as a time (09:45, 02:13:45), in its last unit.
+fn time(number: &str) -> Option<u32> {
+    let (first, rest) = number.trim_end_matches([':', '.', ',']).split_once(':')?;
+    rest.split(':')
+        .try_fold(first.parse().ok()?, |all: u32, part| {
+            let part = part.parse().ok().filter(|_| part.len() == 2)?;
+            all.checked_mul(60)?.checked_add(part)
+        })
 }
 
 fn hash(of: impl Hash) -> u64 {

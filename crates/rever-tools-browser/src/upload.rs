@@ -463,7 +463,7 @@ pub(crate) async fn upload_for_outside(
     let [path] = paths else {
         return Err("pass one file per call. Ask again for the next one".to_owned());
     };
-    entry(ctx, r)?;
+    entry(ctx, r).await?;
     if snapshotter(ctx).in_other_origin_frame(r) {
         return Err(
             "this file input sits in an embedded frame of another site. Uploads into embedded frames need the user: ask them to choose the file in Rever"
@@ -942,10 +942,9 @@ mod tests {
             ..TabInfo::default()
         }];
         let (browser, ctx) = context(slow);
-        snapshotter(&ctx)
-            .take_snapshot(ctx.browser.as_ref(), Default::default())
-            .await
-            .unwrap();
+        let snapshotter = snapshotter(&ctx);
+        let look = snapshotter.take_snapshot(ctx.browser.as_ref(), Default::default());
+        as_external(look).await.unwrap();
         let file = home.file("Downloads/report.pdf", "pdf");
         answer(&browser, Approval::Allowed);
         *browser.evaluations.lock().unwrap() =

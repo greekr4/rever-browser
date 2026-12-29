@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::args::Args;
 use crate::js::{JS_SPACE, is_js_space, utf16_len, utf16_slice};
-use crate::{mark_cut, ok_pretty, traffic};
+use crate::{for_caller, is_script, mark_cut, ok_pretty, traffic};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DetectResult {
@@ -112,21 +112,32 @@ pub fn detect(src: &str) -> DetectResult {
 }
 
 /// The URL and body of a captured request and whether the body is only its start; an
-/// unknown id and an empty body are the same error. A caller outside the app is refused one captured while
-/// the user held the tab, as the control server refuses it.
+/// unknown id and an empty body are the same error, and a binary body is no script. A caller
+/// outside the app is refused one captured while the user held the tab, as the control server
+/// refuses it.
 fn captured(ctx: &ToolContext, request_id: &str) -> Result<(String, String, bool), String> {
     let store = traffic(ctx);
     if store.get(request_id).is_some_and(|r| r.user_held) && rever_tools_api::caller::is_external()
     {
         return Err(rever_tools_api::handoff::HELD_REQUEST_REFUSAL.to_owned());
     }
-    store
+    if store
+        .get(request_id)
+        .is_some_and(|r| r.response_body_base64 == Some(true))
+    {
+        return Err(format!(
+            "requestId {request_id} has a binary body and no script"
+        ));
+    }
+    let (script, url, body, cut) = store
         .get(request_id)
         .and_then(|r| {
             let body = r.response_body.as_deref().filter(|b| !b.is_empty())?;
-            Some((r.url.clone(), body.to_owned(), is_cut(r)))
+            Some((is_script(r), r.url.clone(), body.to_owned(), is_cut(r)))
         })
-        .ok_or_else(|| format!("no body for {request_id}"))
+        .ok_or_else(|| format!("no body for {request_id}"))?;
+    drop(store);
+    Ok((url, for_caller(script, body), cut))
 }
 
 pub struct DeobDetect;
@@ -588,6 +599,64 @@ mod tests {
             "{text}"
         );
         assert_eq!(out["preview"], src);
+    }
+
+    #[tokio::test]
+    async fn a_binary_body_is_no_script() {
+        let ctx = context("b1", "eyJhY2Nlc3NfdG9rZW4iOiJzM2NyM3QifQ==");
+        let binary = RequestPatch {
+            request_id: "b1".into(),
+            response_body_base64: Some(true),
+            ..RequestPatch::default()
+        };
+        traffic(&ctx).upsert(binary, 2);
+        let args = json!({ "requestId": "b1" });
+        let refused = (true, "requestId b1 has a binary body and no script".into());
+        assert_eq!(call(DeobDetect, &ctx, args.clone()).await, refused);
+        assert_eq!(call(DeobAuto, &ctx, args).await, refused);
+    }
+
+    /// The start of the text stands in the answer, and what the text is long.
+    #[tokio::test]
+    async fn an_outside_caller_unpacks_the_text_that_get_request_shows() {
+        let page = r#"<html><input name="csrf_token" value="fake-token-1"><script>go()</script>"#;
+        let bodies = [
+            ("XHR", r#"{ "access_token": "fake-token-1", "rows": [1] }"#),
+            ("Document", page),
+            ("Script", r#"go({ access_token: "fake-token-1" });"#),
+            // JSON that a script tag asked for.
+            (
+                "Script",
+                r#"{ "access_token": "fake-token-1", "rows": [1] }"#,
+            ),
+        ];
+        for (kind, body) in bodies {
+            let ctx = context("s1", body);
+            let patch = RequestPatch {
+                request_id: "s1".into(),
+                resource_type: Some(kind.into()),
+                ..RequestPatch::default()
+            };
+            traffic(&ctx).upsert(patch, 2);
+            let args = json!({ "requestId": "s1" });
+            let (_, plain) = call(DeobDetect, &ctx, args.clone()).await;
+            let answers = rever_tools_api::caller::as_external(async {
+                let detected = call(DeobDetect, &ctx, args.clone()).await.1;
+                (detected, call(DeobAuto, &ctx, args).await.1)
+            });
+            let (detected, unpacked) = answers.await;
+            let masked = rever_core::secret_scan::mask_body_secrets(body);
+            assert!(!masked.contains("fake-token-1"), "{masked}");
+            let shown = if body.starts_with("go(") {
+                body
+            } else {
+                &*masked
+            };
+            let read = |answer: &str| serde_json::from_str::<Value>(answer).unwrap();
+            assert_eq!(read(&plain)["bytes"], body.len());
+            assert_eq!(read(&detected)["bytes"], shown.len());
+            assert_eq!(read(&unpacked)["preview"], *shown);
+        }
     }
 
     #[test]

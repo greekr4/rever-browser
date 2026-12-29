@@ -692,10 +692,15 @@ fn an_outside_agent_is_told_its_action_opened_a_popup() {
 fn a_process_the_app_started_asks_for_its_popups_by_its_own_id() {
     let browser = Arc::new(UserTabAndPopup::default());
     let inside = tab_server("tpi", browser.clone(), ServerOptions::default());
-    // The app itself opens no window as an agent.
-    let reply = call_on(&inside, "browser_click", json!({ "ref": "e1" }));
-    assert!(reply["result"]["content"][1].is_null(), "{reply}");
-    assert!(!*browser.popup_told.lock().unwrap());
+    let asked_by = || {
+        let who = browser.popup_asked_by.lock().unwrap().take().unwrap();
+        assert!(who.is_own());
+        rever_control::agent::pid_of(who.as_str()).map(|(pid, _)| pid)
+    };
+    // The agent of the chat with an API key runs in the app and has the id of the app.
+    call_on(&inside, "browser_click", json!({ "ref": "e1" }));
+    assert_eq!(asked_by(), Some(std::process::id()));
+    *browser.popup_told.lock().unwrap() = false;
 
     // An agent's CLI runs the program that calls, and that one gives a false id.
     let mut cli = std::process::Command::new("/bin/sh")
@@ -721,10 +726,7 @@ fn a_process_the_app_started_asks_for_its_popups_by_its_own_id() {
     let _ = cli.kill();
     let _ = cli.wait();
     assert!(reply.contains("[popup] tab t2 opened"), "{reply}");
-    let asked_by = browser.popup_asked_by.lock().unwrap().clone().unwrap();
-    assert!(asked_by.is_own());
-    let named = rever_control::agent::pid_of(asked_by.as_str());
-    assert_eq!(named.map(|(pid, _)| pid), Some(cli.id()));
+    assert_eq!(asked_by(), Some(cli.id()));
 }
 
 #[test]

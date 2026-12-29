@@ -14,6 +14,7 @@ use rever_analysis::script_analysis::{
     Category, Found, GrepMatch, GrepOptions, ScriptFilter, detect_bundler, grep_body_safe, is_cut,
     list_scripts, pattern_for_category, run_webcrack, scripts_without_text,
 };
+use rever_core::secret_scan::mask_body_secrets;
 use rever_core::traffic::{ListFilter, MAX_ENTRIES, TrafficStore};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err, ok};
@@ -23,7 +24,7 @@ use serde_json::{Value, json};
 use crate::args::{Args, MAX_SAFE_INTEGER};
 use crate::js::{js_trim, utf16_len, utf16_slice};
 use crate::js_regex::js_regex;
-use crate::{CUT, mark_cut, ok_pretty, traffic, with_note};
+use crate::{CUT, for_caller, is_script, mark_cut, ok_pretty, traffic, with_note};
 
 const CATEGORIES: [&str; 11] = [
     "api",
@@ -40,7 +41,8 @@ const CATEGORIES: [&str; 11] = [
 ];
 
 /// The text of a script and whether it is only its start.
-fn get_script_body(store: &TrafficStore, request_id: &str) -> Result<(String, bool), String> {
+fn get_script_body(ctx: &ToolContext, request_id: &str) -> Result<(String, bool), String> {
+    let store = traffic(ctx);
     let Some(entry) = store.get(request_id) else {
         return Err(format!("unknown requestId: {request_id}"));
     };
@@ -54,7 +56,9 @@ fn get_script_body(store: &TrafficStore, request_id: &str) -> Result<(String, bo
             "requestId {request_id} body is base64 (binary) — not a text script"
         ));
     }
-    Ok((body.to_owned(), is_cut(entry)))
+    let (script, body, cut) = (is_script(entry), body.to_owned(), is_cut(entry));
+    drop(store);
+    Ok((for_caller(script, body), cut))
 }
 
 enum Pattern {
@@ -217,7 +221,7 @@ async fn grep_one(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String>
         before: args.opt_int("contextBefore", 0, Some(5000))?.unwrap_or(200),
         after: args.opt_int("contextAfter", 0, Some(5000))?.unwrap_or(400),
     };
-    let (body, cut) = get_script_body(&traffic(ctx), request_id)?;
+    let (body, cut) = get_script_body(ctx, request_id)?;
     let pattern = build_pattern(category, pattern)?;
     let Found { matches, more } =
         blocking(move || grep_body_safe(&body, pattern.regex(), &opts).map_err(|e| e.to_string()))
@@ -298,7 +302,9 @@ fn scripts_to_search(ctx: &ToolContext, host: Option<&str>) -> (Vec<(String, Str
 
 /// The text of one script and whether it is cut. One at a time: a search over all of them
 /// neither holds the store nor has a second copy of the whole capture. The user can have
-/// taken the tab since the list was made, so `show_held` counts here too.
+/// taken the tab since the list was made, so `show_held` counts here too. A caller that may not
+/// see that is one outside the app, and reads what [`for_caller`] shows. The thread of a search
+/// does not know who calls.
 fn text_of(
     traffic: &Mutex<TrafficStore>,
     request_id: &str,
@@ -309,7 +315,12 @@ fn text_of(
     if script.user_held && !show_held {
         return None;
     }
-    Some((script.response_body.clone()?, is_cut(script)))
+    let (body, cut) = (script.response_body.clone()?, is_cut(script));
+    if show_held || is_script(script) {
+        return Some((body, cut));
+    }
+    drop(store);
+    Some((mask_body_secrets(&body).into_owned(), cut))
 }
 
 async fn grep_all(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String> {
@@ -452,7 +463,7 @@ fn extract(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String> {
     let byte_offset = args.int("byteOffset", 0, None)?;
     let before = args.opt_int("before", 0, Some(50_000))?.unwrap_or(500);
     let after = args.opt_int("after", 0, Some(50_000))?.unwrap_or(4000);
-    let (body, cut) = get_script_body(&traffic(ctx), request_id)?;
+    let (body, cut) = get_script_body(ctx, request_id)?;
     let size = utf16_len(&body);
     let cut = if cut {
         format!(", {CUT}")
@@ -489,7 +500,7 @@ impl Tool for DetectBundler {
 
 fn bundler(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String> {
     let args = Args::new("detect_bundler", args)?;
-    let (body, cut) = get_script_body(&traffic(ctx), args.str("requestId")?)?;
+    let (body, cut) = get_script_body(ctx, args.str("requestId")?)?;
     let mut answer = json!(detect_bundler(&body));
     if cut {
         mark_cut(&mut answer);
@@ -519,7 +530,7 @@ impl Tool for DeobfuscateScript {
 
 async fn deobfuscate(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String> {
     let args = Args::new("deobfuscate_script", args)?;
-    let (body, cut) = get_script_body(&traffic(ctx), args.str("requestId")?)?;
+    let (body, cut) = get_script_body(ctx, args.str("requestId")?)?;
     let note = cut.then(|| format!("[{CUT}]"));
     let out = blocking(move || run_webcrack(&body))
         .await
@@ -1397,5 +1408,107 @@ mod tests {
         // Also for one that was not held yet when the list of scripts was made.
         assert_eq!(text_of(&ctx.traffic, "held", false), None);
         assert!(text_of(&ctx.traffic, "held", true).is_some());
+    }
+
+    /// A place that one tool names is the same place in the next one, and no secret of an
+    /// answer gets out through a tool for scripts.
+    #[tokio::test]
+    async fn an_outside_caller_searches_the_text_that_get_request_shows() {
+        let bodies = [
+            (
+                "json",
+                "XHR",
+                r#"{ "access_token": "fake-token-1", "next": "MARK" }"#,
+            ),
+            (
+                "page",
+                "Document",
+                r#"<html><input name="csrf_token" value="fake-token-1"><script>MARK()</script>"#,
+            ),
+            (
+                "code",
+                "Script",
+                r#"go({ access_token: "fake-token-1" }); MARK();"#,
+            ),
+            (
+                "jsonp",
+                "Script",
+                r#"go({ "access_token": "fake-token-1", "next": "MARK" });"#,
+            ),
+            // What a script tag on `/api/me.json` gets, whatever type the server gives it.
+            (
+                "me",
+                "Script",
+                r#"{ "access_token": "fake-token-1", "next": "MARK" }"#,
+            ),
+            (
+                "typed",
+                "Script",
+                ")]}'\n{ \"access_token\": \"fake-token-1\", \"next\": \"MARK\" }",
+            ),
+            (
+                "cut",
+                "Script",
+                r#"{ "next": "MARK", "access_token": "fake-token-1", "cu"#,
+            ),
+        ];
+        let rows = bodies.map(|(id, kind, body)| RequestPatch {
+            resource_type: Some(kind.into()),
+            mime_type: Some(match id {
+                "typed" => "application/json; charset=utf-8".into(),
+                _ => "application/javascript".into(),
+            }),
+            ..script(id, "http://a.test/x", body)
+        });
+        let ctx = context(rows.into());
+        for (id, _, body) in bodies {
+            let masked = rever_core::secret_scan::mask_body_secrets(body);
+            assert!(!masked.contains("fake-token-1"), "{masked}");
+            let read = async || {
+                let find = async |pattern: &str| {
+                    let args = json!({ "requestId": id, "pattern": pattern });
+                    json_of(GrepScript, &ctx, args).await
+                };
+                let (mark, secret) = (find("MARK").await, find("fake-token-1").await);
+                let at = &mark["matches"][0]["offset"];
+                let args = json!({ "requestId": id, "byteOffset": at, "before": 0, "after": 4 });
+                let (_, place) = call(ExtractContext, &ctx, args).await;
+                let args = json!({ "requestId": id, "byteOffset": 0 });
+                let (_, whole) = call(ExtractContext, &ctx, args).await;
+                (mark, secret, place, whole)
+            };
+            for outside in [false, true] {
+                let (mark, secret, place, whole) = if outside {
+                    rever_tools_api::caller::as_external(read()).await
+                } else {
+                    read().await
+                };
+                let hidden = outside && !["code", "jsonp"].contains(&id);
+                let shown = if hidden { &*masked } else { body };
+                assert!(whole.ends_with(&format!("\n\n{shown}")), "{whole}");
+                assert!(place.ends_with("\n\nMARK"), "{id} {outside}: {place}");
+                assert_eq!(secret["totalShown"], usize::from(!hidden), "{secret}");
+                if hidden {
+                    assert!(!mark.to_string().contains("fake-token-1"), "{mark}");
+                }
+            }
+        }
+        // The search over all of them reads what came for a script tag alone.
+        let all = ["code", "cut", "jsonp", "me", "typed"];
+        let plain = ["code", "jsonp"];
+        for (pattern, seen) in [("MARK", &all[..]), ("fake-token-1", &plain[..])] {
+            let found = json_of(GrepScripts, &ctx, json!({ "pattern": pattern }));
+            let found = rever_tools_api::caller::as_external(found).await;
+            assert_eq!(found["scriptsScanned"], all.len(), "{found}");
+            let mut ids = Vec::new();
+            for row in found["results"].as_array().unwrap() {
+                let id = row["requestId"].as_str().unwrap();
+                let secret = row.to_string().contains("fake-token-1");
+                assert_eq!(secret, plain.contains(&id), "{row}");
+                ids.push(id);
+            }
+            ids.sort_unstable();
+            assert_eq!(ids, seen, "{found}");
+        }
     }
 }

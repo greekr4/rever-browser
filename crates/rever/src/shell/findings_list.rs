@@ -1,5 +1,5 @@
 //! The findings on the setup page of the Scan tab: what a Red Team scan found on the target,
-//! each with "Check again" or with why it takes a new scan.
+//! each with "Check again" or with why it takes a new scan, and with "Copy for agent".
 
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FontWeight, ScrollHandle, SharedString, Stateful, div,
@@ -12,13 +12,18 @@ use rever_ui_console::format_time;
 use rever_ui_kit::i18n::Lang;
 
 use super::redteam::{
-    CRT_DIM, CRT_EDGE, CRT_FG, CRT_HOVER, CRT_PANEL, CRT_VULN, asked_host, question_text,
+    CRT_DIM, CRT_EDGE, CRT_FG, CRT_GREEN, CRT_HOVER, CRT_PANEL, CRT_VULN, asked_host, question_text,
 };
 use crate::app::redteam::check_again::{Question, Step};
 use crate::app::{Browser, now_ms};
 
 /// The amber of a risk to be careful with.
 const CRT_WARN: u32 = 0xe0_a3_3e;
+
+/// The least width of a title beside the buttons. In a list too narrow for it they stand
+/// under the title.
+const TITLE_MIN_W: f32 = 150.0;
+const COPY_MIN_W: f32 = 101.0;
 
 /// Which child of the setup page the findings are.
 pub(crate) const FINDINGS_PLACE: usize = 1;
@@ -80,9 +85,46 @@ fn question_lines(question: Question, url: &str, lang: Lang) -> Vec<String> {
     own.into_iter().chain([lang.t(what).to_owned()]).collect()
 }
 
-/// One finding with its `button`. Under it stands what the last check said, or why it takes
+/// The box of a button of a finding.
+fn row_button(id: String) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(id))
+        .flex_none()
+        .px(px(8.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(rgb(CRT_EDGE))
+        .text_color(rgb(CRT_FG))
+}
+
+/// The button that copies the finding `id`. It keeps its width while it says that it `copied`.
+fn copy_button(id: &str, copied: bool, lang: Lang) -> Stateful<Div> {
+    let says = div().absolute().inset_0().flex().justify_center();
+    let says = says.text_color(rgb(CRT_GREEN));
+    row_button(format!("copy-for-agent-{id}"))
+        .relative()
+        .min_w(px(COPY_MIN_W))
+        .text_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(CRT_HOVER)))
+        .child(
+            div()
+                .when(copied, |label| label.invisible())
+                .child(lang.t("scan.again.copy")),
+        )
+        .when(copied, |button| {
+            button.child(says.child(lang.t("copy.copied")))
+        })
+}
+
+/// One finding with its `buttons`. Under it stands what the last check said, or why it takes
 /// a scan.
-fn finding_row(row: &Listed, now: u64, button: Option<AnyElement>, lang: Lang) -> Div {
+fn finding_row(
+    row: &Listed,
+    now: u64,
+    buttons: impl IntoIterator<Item = AnyElement>,
+    lang: Lang,
+) -> Div {
     let severe = ["critical", "high"].contains(&row.severity.as_str());
     let scan = takes_a_scan(row).map(|key| (lang.t(key), CRT_DIM, None));
     let note = scan.or_else(|| {
@@ -98,8 +140,10 @@ fn finding_row(row: &Listed, now: u64, button: Option<AnyElement>, lang: Lang) -
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_start()
-                .gap(px(8.0))
+                .gap_x(px(8.0))
+                .gap_y(px(4.0))
                 .child(
                     div()
                         .flex_none()
@@ -107,8 +151,19 @@ fn finding_row(row: &Listed, now: u64, button: Option<AnyElement>, lang: Lang) -
                         .text_color(rgb(if severe { CRT_VULN } else { CRT_DIM }))
                         .child(row.severity.clone()),
                 )
-                .child(question_text(row.title.clone()))
-                .children(button),
+                .child(
+                    question_text(row.title.clone())
+                        .flex_basis(px(TITLE_MIN_W))
+                        .debug_selector(|| "title".to_owned()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .gap(px(8.0))
+                        .ml_auto()
+                        .children(buttons),
+                ),
         )
         .children(note.map(|(text, color, at)| {
             div()
@@ -159,14 +214,7 @@ impl Browser {
                         .into_any_element();
                 }
                 let id = row.id.clone();
-                div()
-                    .id(SharedString::from(format!("check-again-{id}")))
-                    .flex_none()
-                    .px(px(8.0))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(rgb(CRT_EDGE))
-                    .text_color(rgb(CRT_FG))
+                row_button(format!("check-again-{id}"))
                     // One check at a time.
                     .when(self.checks_again(), |button| button.opacity(0.42))
                     .when(!self.checks_again(), |button| {
@@ -187,7 +235,14 @@ impl Browser {
                 )),
                 Step::Runs => None,
             });
-            finding_row(row, now, button, lang).children(question)
+            let id = row.id.clone();
+            let copied = matches!(&self.copied_finding, Some((copied, _)) if *copied == id);
+            let copy =
+                copy_button(&id, copied, lang).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| this.copy_finding_for_agent(&id, cx),
+                ));
+            let buttons = button.into_iter().chain([copy.into_any_element()]);
+            finding_row(row, now, buttons, lang).children(question)
         });
         let list = findings_box(rows, &self.findings_scroll);
         let title = div()
@@ -339,15 +394,17 @@ mod tests {
         assert_eq!(when(now - 49 * hour, now, Lang::Ko), "그저께");
     }
 
-    #[gpui::test]
-    fn a_long_title_wraps_beside_its_button(cx: &mut TestAppContext) {
-        struct Rows;
-        impl Render for Rows {
+    /// Where the title, the two buttons and the row stand in a list `width` wide.
+    fn places(width: f32, cx: &mut TestAppContext) -> [gpui::Bounds<gpui::Pixels>; 4] {
+        struct Row(f32);
+        impl Render for Row {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let button = div()
-                    .flex_none()
-                    .debug_selector(|| "button".to_owned())
+                let again = row_button("again".to_owned())
+                    .debug_selector(|| "again".to_owned())
                     .child("Check again");
+                let copy = copy_button("f1", false, Lang::En);
+                let copy = copy.debug_selector(|| "copy".to_owned());
+                let buttons = [again.into_any_element(), copy.into_any_element()];
                 let long = Listed {
                     title: "SQL injection in the parameter q of GET /api/items/search ".repeat(3),
                     checked: Some(Checked {
@@ -356,21 +413,66 @@ mod tests {
                     }),
                     ..row(Some(KeptRequest::default()))
                 };
-                let row = finding_row(&long, 0, Some(button.into_any_element()), Lang::En);
+                let row = finding_row(&long, 0, buttons, Lang::En);
                 div()
-                    .w(px(500.0))
+                    .w(px(self.0))
                     .text_size(px(11.0))
                     .flex()
                     .flex_col()
                     .child(row.debug_selector(|| "row".to_owned()))
             }
         }
-        let (_, cx) = cx.add_window_view(|_, _| Rows);
+        let (_, cx) = cx.add_window_view(|_, _| Row(width));
         cx.run_until_parked();
-        let row = cx.debug_bounds("row").unwrap();
-        let button = cx.debug_bounds("button").unwrap();
-        assert_eq!(f32::from(row.size.width), 500.0);
-        assert_eq!(f32::from(button.right()), 500.0, "{button:?}");
-        assert!(f32::from(row.size.height) > 40.0, "{row:?}");
+        ["title", "again", "copy", "row"].map(|name| cx.debug_bounds(name).unwrap())
+    }
+
+    #[gpui::test]
+    fn a_long_title_wraps_beside_its_buttons(cx: &mut TestAppContext) {
+        for width in [488.0, 664.0] {
+            let [title, again, copy, row] = places(width, cx);
+            assert_eq!(f32::from(row.size.width), width);
+            assert_eq!(f32::from(copy.right()), width, "{copy:?}");
+            assert!(again.right() < copy.left(), "{again:?} {copy:?}");
+            assert_eq!((again.top(), copy.top()), (title.top(), title.top()));
+            assert!(title.right() < again.left(), "{title:?} {again:?}");
+            assert!(title.size.height > copy.size.height, "{title:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn the_buttons_stand_under_the_title_in_a_list_too_narrow_for_both(cx: &mut TestAppContext) {
+        let [title, again, copy, row] = places(308.0, cx);
+        assert_eq!(f32::from(title.right()), 308.0, "{title:?}");
+        assert!(again.top() >= title.bottom(), "{title:?} {again:?}");
+        assert_eq!(again.top(), copy.top());
+        assert!(again.right() < copy.left(), "{again:?} {copy:?}");
+        assert_eq!(f32::from(copy.right()), 308.0, "{copy:?}");
+        assert!(copy.bottom() < row.bottom(), "{copy:?} {row:?}");
+    }
+
+    #[gpui::test]
+    fn the_copy_button_keeps_its_size_while_it_says_copied(cx: &mut TestAppContext) {
+        struct Buttons;
+        impl Render for Buttons {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let button = |name: &'static str, copied, lang| {
+                    copy_button(name, copied, lang).debug_selector(|| name.to_owned())
+                };
+                div().flex().flex_col().items_start().children([
+                    button("en", false, Lang::En),
+                    button("en copied", true, Lang::En),
+                    button("ko", false, Lang::Ko),
+                    button("ko copied", true, Lang::Ko),
+                ])
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| Buttons);
+        cx.run_until_parked();
+        for (button, copied) in [("en", "en copied"), ("ko", "ko copied")] {
+            let size = cx.debug_bounds(button).unwrap().size;
+            assert!(f32::from(size.width) >= COPY_MIN_W, "{size:?}");
+            assert_eq!(size, cx.debug_bounds(copied).unwrap().size);
+        }
     }
 }

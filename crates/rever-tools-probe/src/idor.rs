@@ -18,7 +18,7 @@ use rever_scope::redteam_tenants::{
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use rever_tools_http::{
-    RequestSpec, build_request_spec, parse_raw_response, raw_request_of, restore_marker,
+    RequestSpec, build_request_spec, measured, parse_raw_response, raw_request_of, restore_marker,
     send_raw_over_socket, unanswered_on_this_thread,
 };
 use serde_json::{Value, json};
@@ -486,6 +486,8 @@ impl Tool for NoauthProbe {
                     "no owner credential available (the capture has neither a Cookie nor an Authorization header, and the partition has no cookie for this origin) — pass ownerCookie.",
                 );
             }
+            // The three are compared: a pause of the site comes before them.
+            let _measured = measured().await;
             let ask = || {
                 [
                     raw_replay(&base, &u, &owner, "baseline"),
@@ -579,6 +581,8 @@ impl Tool for IdorProbe {
                     "no owner credential for the baseline (the capture has neither a Cookie nor an Authorization header, and the partition has none for this origin) — pass ownerCookie.",
                 );
             }
+            // The three are compared: a pause of the site comes before them.
+            let _measured = measured().await;
             let ask = || {
                 [
                     raw_replay(&base, &u, &owner, "baseline"),
@@ -737,7 +741,7 @@ mod tests {
             "{\"id\":\"abc\",\"name\":\"X\"}",
             "{ \"id\": \"abc\", \"name\": \"X\" }"
         ));
-        let owner = "{\"id\":\"cdb11ac2-9993-4ac6-bb9d-6959df5228a9\",\"applicants\":[{\"email\":\"a@b.com\"}]}";
+        let owner = "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"applicants\":[{\"email\":\"a@b.com\"}]}";
         assert!(same_resource(owner, &format!("prefix...{owner}...suffix")));
         assert!(!same_resource(
             "{\"id\":\"abc\",\"data\":1}",
@@ -754,7 +758,7 @@ mod tests {
         );
     }
 
-    const OWNER: &str = "{\"id\":\"cdb11ac2-9993-4ac6-bb9d-6959df5228a9\",\"applicants\":[{\"email\":\"uoojin12@naver.com\"}]}";
+    const OWNER: &str = "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"applicants\":[{\"email\":\"owner@example.com\"}]}";
 
     #[test]
     fn idor_confirmed_when_anon_denied_and_cross_tenant_sees_same_resource() {
@@ -810,7 +814,7 @@ mod tests {
     }
 
     const AUTH_OWNER: &str =
-        "{\"id\":\"cdb11ac2-9993-4ac6-bb9d-6959df5228a9\",\"member\":{\"email\":\"te@test.com\"}}";
+        "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"member\":{\"email\":\"te@test.com\"}}";
 
     #[test]
     fn noauth_confirmed_when_no_cookie_gets_resource_and_bogus_cookie_denied() {

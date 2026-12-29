@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::args::{text, validate};
 use crate::common::{
-    apply_payload, form_slot_to_marker, has_marker, is_form_urlencoded, pick_prime, random_nonce,
+    apply_payload, has_marker, is_form_urlencoded, mark_param, pick_prime, random_nonce,
 };
 use crate::{pretty, schema};
 
@@ -104,11 +104,11 @@ impl Tool for SstiProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "ssti_probe",
-            "Confirm server-side template injection at a reflecting parameter. Fires ONE arithmetic payload per template engine (Velocity, Freemarker/JSP-EL, Jinja2/Twig, ERB/EJS, Thymeleaf, Razor) and reports which engine EVALUATED it — i.e. the computed result (not the literal payload) appears in the response. Pass param=<form field name> (e.g. param: \"text\") and the tool marks the slot itself; no pre-staged § marker needed. Use this instead of concluding \"not SSTI\" from a literal ${7*7}/{{7*7}} echo: Java stacks only evaluate #set/${…} forms, never {{…}}. A positive result is RCE-class (template eval → code execution); escalate severity accordingly.",
+            "Confirm server-side template injection at a reflecting parameter. Fires ONE arithmetic payload per template engine (Velocity, Freemarker/JSP-EL, Jinja2/Twig, ERB/EJS, Thymeleaf, Razor) and reports which engine EVALUATED it — i.e. the computed result (not the literal payload) appears in the response. Pass param=<query or form field name> (e.g. param: \"text\") and the tool marks the slot itself; no pre-staged § marker needed. Use this instead of concluding \"not SSTI\" from a literal ${7*7}/{{7*7}} echo: Java stacks only evaluate #set/${…} forms, never {{…}}. A positive result is RCE-class (template eval → code execution); escalate severity accordingly.",
             schema(
                 json!({
                     "requestId": { "type": "string" },
-                    "param": { "type": "string", "description": "Form field that reflects input (e.g. \"text\") — the tool marks it with § itself" },
+                    "param": { "type": "string", "description": "Query or form field that reflects input (e.g. \"text\") — the tool marks it with § itself" },
                     "a": { "type": "integer", "description": "First factor (test determinism; default random prime)" },
                     "b": { "type": "integer", "description": "Second factor (default random prime)" }
                 }),
@@ -135,16 +135,16 @@ impl Tool for SstiProbe {
                 }
             };
 
-            if let Some(param) = &param {
-                // ssti marks ONLY the body.
-                base.body = Some(form_slot_to_marker(
-                    base.body.as_deref().unwrap_or(""),
-                    param,
+            if let Some(param) = &param
+                && !mark_param(&mut base.url, &mut base.body, param)
+            {
+                return err(format!(
+                    "param {param} is neither a query parameter nor a form field of the request"
                 ));
             }
             if !has_marker(&base) {
                 return err(
-                    "no injectable slot: pass param=<form field name> (e.g. param: \"text\") or stage a request with a literal § marker first",
+                    "no injectable slot: pass param=<query or form field name> (e.g. param: \"text\") or stage a request with a literal § marker first",
                 );
             }
 

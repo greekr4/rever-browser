@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use regex::Regex;
 use rever_scope::scope::limit_block;
+use rever_scope::site_pause::{Answer, SitePause, now_ms};
 use rever_scope::{fence, ip_guard};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err, ok};
@@ -24,7 +25,7 @@ use rever_analysis::script_analysis::is_cut;
 
 use crate::args::{Args, MAX_SAFE_INTEGER};
 use crate::js::{JS_NOT_SPACE, JS_SPACE, node_base64_decode};
-use crate::{CUT, ok_pretty, traffic};
+use crate::{CUT, for_caller, is_script, ok_pretty, traffic};
 
 /// How many parsed maps are kept: one of a large site takes tens of megabytes.
 const MAX_MAPS: usize = 8;
@@ -67,6 +68,29 @@ fn offset_to_line_col(body: &str, offset: usize) -> (usize, usize) {
         }
     }
     (line, col)
+}
+
+/// The line and column in `body` of what stands at `offset` of `shown`, the text of it that the
+/// caller reads. A hidden value is not as long as the one it stands for, so on a line that has
+/// some only the places before or behind all of them are certain.
+fn place_in(body: &str, shown: &str, offset: usize) -> Option<(usize, usize)> {
+    let (line, column) = offset_to_line_col(shown, offset);
+    if body == shown {
+        return Some((line, column));
+    }
+    if body.matches('\n').count() != shown.matches('\n').count() {
+        return None;
+    }
+    let units = |text: &str| -> Option<Vec<u16>> {
+        Some(text.split('\n').nth(line)?.encode_utf16().collect())
+    };
+    let (whole, read) = (units(body)?, units(shown)?);
+    let (before, behind) = read.split_at_checked(column)?;
+    if whole.starts_with(before) {
+        return Some((line, column));
+    }
+    let same = whole.ends_with(behind);
+    same.then(|| (line, whole.len() - behind.len()))
 }
 
 // ── the source map itself ────────────────────────────────────────────────────
@@ -733,11 +757,12 @@ impl ScriptMap {
 }
 
 /// The source map at `url`, an address or a `data:` URL, of at most `most` bytes. A page that a
-/// server sends in its place is an error, and so is a map that another site sends.
-pub async fn read_map(url: &str, most: usize) -> Result<ScriptMap, String> {
+/// server sends in its place is an error, and so is a map that another site sends. `pause` hears
+/// of a server that gets too many requests.
+pub async fn read_map(url: &str, most: usize, pause: &SitePause) -> Result<ScriptMap, String> {
     let text = match url.starts_with("data:") {
         true => data_url_json(url)?,
-        false => fetch_map(url, MAP_SILENCE, Some(most)).await?,
+        false => fetch_map(url, MAP_SILENCE, Some((most, pause))).await?,
     };
     ScriptMap::new(&text)
 }
@@ -750,13 +775,14 @@ pub fn named_map(script: &str) -> Option<&str> {
     (named.end() == line.len()).then(|| named.as_str())
 }
 
-/// With `most`, the fetch of a scan, an answer of more bytes, of another origin or of an address
+/// With `scan`, the fetch of a scan, an answer of more bytes, of another origin or of an address
 /// that reads like it deletes something is an error.
 async fn fetch_map(
     fetch_url: &str,
     silence: Duration,
-    most: Option<usize>,
+    scan: Option<(usize, &SitePause)>,
 ) -> Result<String, String> {
+    let most = scan.map(|(most, _)| most);
     // The name can have another address by now than when the page loaded the script.
     if let Some(block) = limit_block(fetch_url).or_else(|| ip_guard::refusal("GET", fetch_url)) {
         return Err(block);
@@ -787,8 +813,19 @@ async fn fetch_map(
         .read_timeout(silence)
         .build()
         .map_err(failed)?;
+    let sent_ms = now_ms();
     let mut resp = client.get(fetch_url).send().await.map_err(failed)?;
     if !resp.status().is_success() {
+        if let Some((_, pause)) = scan {
+            let told = resp.headers().get(reqwest::header::RETRY_AFTER);
+            pause.answered(Answer {
+                url: resp.url().as_str(),
+                sent_ms,
+                status: resp.status().as_u16(),
+                retry_after: told.and_then(|told| told.to_str().ok()),
+                is_page: false,
+            });
+        }
         return Err(format!(
             "failed to fetch source map {fetch_url}: {}",
             resp.status().as_u16()
@@ -815,12 +852,18 @@ async fn load_source_map(
     script_request_id: &str,
 ) -> Result<Arc<TraceMap>, String> {
     let cache = ctx.state::<SourceMapCache>();
-    if let Some(tm) = cache.get(script_request_id) {
+    // The text of a caller outside the app can name another address of the map, so it does not
+    // get the one that the app loaded.
+    let key = match rever_tools_api::caller::is_external() {
+        true => format!("outside {script_request_id}"),
+        false => script_request_id.to_owned(),
+    };
+    if let Some(tm) = cache.get(&key) {
         return Ok(tm);
     }
 
     // The store is unlocked again before anything is fetched.
-    let (script_url, mapping_url) = {
+    let (script_url, script, body, cut) = {
         let store = traffic(ctx);
         let Some(entry) = store.get(script_request_id) else {
             return Err(format!("unknown requestId: {script_request_id}"));
@@ -831,16 +874,19 @@ async fn load_source_map(
         if entry.response_body_base64 == Some(true) {
             return Err(format!("body is base64 (binary) for {script_request_id}"));
         }
-        // Find sourceMappingURL comment
-        let Some(mapping_url) = MAPPING_URL.captures(body).and_then(|found| found.get(1)) else {
-            let mut why = format!("no sourceMappingURL found in {script_request_id}");
-            if is_cut(entry) {
-                why = format!("{why}: {CUT}, and the comment stands at the end");
-            }
-            return Err(why);
-        };
-        (entry.url.clone(), mapping_url.as_str().to_owned())
+        let (script, cut) = (is_script(entry), is_cut(entry));
+        (entry.url.clone(), script, body.to_owned(), cut)
     };
+    // Find sourceMappingURL comment
+    let body = for_caller(script, body);
+    let Some(mapping_url) = MAPPING_URL.captures(&body).and_then(|found| found.get(1)) else {
+        let mut why = format!("no sourceMappingURL found in {script_request_id}");
+        if cut {
+            why = format!("{why}: {CUT}, and the comment stands at the end");
+        }
+        return Err(why);
+    };
+    let mapping_url = mapping_url.as_str().to_owned();
 
     let map_json = if mapping_url.starts_with("data:") {
         data_url_json(&mapping_url)?
@@ -862,7 +908,7 @@ async fn load_source_map(
         .and_then(|parsed| TraceMap::new(&parsed))
         .map_err(|e| format!("failed to parse source map: {e}"))?;
     let tm = Arc::new(parsed);
-    cache.keep(script_request_id, Arc::clone(&tm));
+    cache.keep(&key, Arc::clone(&tm));
     Ok(tm)
 }
 
@@ -902,13 +948,15 @@ async fn resolve_source(ctx: &ToolContext, args: &Value) -> Result<ToolResult, S
     let tm = load_source_map(ctx, request_id).await?;
 
     if let Some(offset) = byte_offset {
-        let store = traffic(ctx);
-        let body = store
-            .get(request_id)
-            .and_then(|entry| entry.response_body.as_deref())
-            .filter(|body| !body.is_empty());
-        if let Some(body) = body {
-            (line, column) = offset_to_line_col(body, offset);
+        let found = traffic(ctx).get(request_id).and_then(|entry| {
+            let body = entry.response_body.clone().filter(|body| !body.is_empty());
+            Some((is_script(entry), body?))
+        });
+        if let Some((script, body)) = found {
+            let shown = for_caller(script, body.clone());
+            (line, column) = place_in(&body, &shown, offset).ok_or_else(|| {
+                format!("Values are hidden on the line of byteOffset {offset}, so its column cannot be told. Pass line and column.")
+            })?;
         }
     }
 
@@ -1624,8 +1672,19 @@ mod tests {
         let (url, _open) = serve_parts(&parts, Duration::from_millis(300));
         assert_eq!(fetch_map(&url, silence, None).await, Ok("abcde".to_owned()));
         let (url, _open) = serve_parts(&parts, Duration::ZERO);
-        let larger = fetch_map(&url, silence, Some(4)).await;
+        let pause = SitePause::new(&url);
+        let larger = fetch_map(&url, silence, Some((4, &pause))).await;
         assert!(larger.is_err_and(|error| error.contains("larger than 4 bytes")));
+    }
+
+    #[tokio::test]
+    async fn a_site_that_gets_too_many_requests_begins_a_pause_of_the_scan() {
+        let head = "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\nretry-after: 5\r\n\r\n";
+        let (url, _open) = serve_parts(&[head], Duration::ZERO);
+        let pause = SitePause::new(&url);
+        let map = read_map(&url, 9, &pause).await;
+        assert!(map.is_err_and(|error| error.ends_with(": 429")));
+        assert_eq!(pause.pauses().last, (429, Duration::from_secs(5)));
     }
 
     #[tokio::test]
@@ -1762,8 +1821,102 @@ mod tests {
                 answer(to),
                 "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}".to_owned(),
             ]);
-            let map = fetch_map(&url, Duration::from_secs(1), Some(9)).await;
+            let pause = SitePause::new(&url);
+            let map = fetch_map(&url, Duration::from_secs(1), Some((9, &pause))).await;
             assert_eq!(map.map_err(|error| error.ends_with(": 302")), body, "{to}");
+        }
+    }
+
+    /// A page is no script, so an outside caller reads it masked: the places in it are others
+    /// than in the plain text, and so is the address of its map.
+    #[tokio::test]
+    async fn an_outside_caller_gets_the_places_and_the_map_of_the_text_it_can_read() {
+        use rever_core::secret_scan::mask_body_secrets;
+        use rever_tools_api::caller::as_external;
+
+        let page = |id: &str, map: &str| RequestPatch {
+            resource_type: Some("Document".into()),
+            ..script(
+                id,
+                "http://h/",
+                &format!(
+                    "<html><input name=\"csrf_token\" value=\"fake-token-0123456789\"><script>\n    sign(key);\n//# sourceMappingURL={map}\n</script>"
+                ),
+            )
+        };
+        let inline = format!("data:application/json;base64,{}", STANDARD.encode(MAP));
+        let answer = |status: &str, body: &str| {
+            let length = body.len();
+            format!(
+                "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {length}\r\n\r\n{body}"
+            )
+        };
+        let served = serve_each(vec![answer("200 OK", MAP), answer("404 Not Found", "")]);
+        let signed = format!("{served}?token=fake-token-2");
+        let ctx = context(vec![page("inline", &inline), page("linked", &signed)]);
+
+        let plain = page("inline", &inline).response_body.unwrap();
+        let shown = mask_body_secrets(&plain).into_owned();
+        assert!(shown.len() < plain.len());
+        let resolve = async |text: &str| {
+            let at = text.find("sign(").unwrap();
+            let args = json!({ "requestId": "inline", "byteOffset": at });
+            call(ResolveSource, &ctx, args).await.1
+        };
+        for found in [resolve(&plain).await, as_external(resolve(&shown)).await] {
+            assert!(found.contains("\"name\": \"sign\""), "{found}");
+        }
+
+        let list = || call(ListSources, &ctx, json!({ "requestId": "linked" }));
+        let (failed, sources) = list().await;
+        assert!(!failed && sources.contains("util.ts"), "{sources}");
+        let refused = format!("failed to fetch source map {served}?token=****: 404");
+        assert_eq!(as_external(list()).await, (true, refused));
+    }
+
+    /// The hidden value is shorter than the one the map was made for, and what stands behind it on
+    /// the line has the column of the captured text all the same. Between two of them nobody can
+    /// tell.
+    #[tokio::test]
+    async fn an_outside_caller_gets_the_right_place_behind_a_hidden_value_or_none() {
+        use rever_core::secret_scan::mask_body_secrets;
+        use rever_tools_api::caller::as_external;
+
+        let field = "<input name=\"csrf_token\" value=\"fake-token-0123456789\">";
+        for (behind, told) in [("", true), (field, false)] {
+            let line = format!("<html>{field}<script>sign(key);</script>{behind}");
+            let at = line.find("sign(").unwrap();
+            // `key` from the start of the line, `sign` from where it stands: 32 to 511 is two
+            // digits.
+            let digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let digit = |at: usize| digits.as_bytes()[at] as char;
+            let column = [digit((at * 2) % 32 + 32), digit(at * 2 / 32)];
+            let column: String = column.iter().collect();
+            let map = MAP.replace("AAAA;IAUEA,KAAKC;;ACVP", &format!("AAAAC,{column}AUED"));
+            let map = STANDARD.encode(map);
+            let body = format!("{line}\n//# sourceMappingURL=data:application/json;base64,{map}");
+            let shown = mask_body_secrets(&body).into_owned();
+            let page = RequestPatch {
+                resource_type: Some("Document".into()),
+                ..script("page", "http://h/", &body)
+            };
+            let ctx = context(vec![page]);
+            let resolve = async |text: &str, what: &str| {
+                let at = text.find(what).unwrap();
+                let args = json!({ "requestId": "page", "byteOffset": at });
+                call(ResolveSource, &ctx, args).await
+            };
+            let (_, plain) = resolve(&body, "sign(").await;
+            assert!(plain.contains("\"name\": \"sign\""), "{plain}");
+            let (failed, found) = as_external(resolve(&shown, "sign(")).await;
+            assert_eq!(!failed, told, "{found}");
+            if told {
+                assert_eq!(found, plain);
+            } else {
+                assert!(found.contains("its column cannot be told"), "{found}");
+            }
+            let (failed, before) = as_external(resolve(&shown, "<input")).await;
+            assert!(!failed && before.contains("\"name\": \"key\""), "{before}");
         }
     }
 

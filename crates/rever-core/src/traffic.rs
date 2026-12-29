@@ -141,6 +141,10 @@ pub struct StoredRequest {
     /// Whether an intercept rule held it and let it go.
     #[serde(skip)]
     pub let_go: LetGo,
+    /// The last address of its redirects, which is the one that answered: `url` is where they
+    /// began.
+    #[serde(skip)]
+    pub went_to: Option<String>,
     #[serde(skip)]
     pub name: NameOnce,
 }
@@ -319,6 +323,8 @@ pub struct RequestPatch {
     /// Set to `Some(true)` only: see [`StoredRequest::user_held`].
     pub user_held: Option<bool>,
     pub let_go: Option<LetGo>,
+    /// See [`StoredRequest::went_to`].
+    pub went_to: Option<String>,
 }
 
 /// Which store `list` reads.
@@ -337,7 +343,8 @@ pub struct ListFilter {
     /// Substring of the host.
     pub host: Option<String>,
     pub tab_id: Option<u64>,
-    /// Case-insensitive substring of the method or the resource type.
+    /// Case-insensitive substring of the method or the resource type. `XHR` and `Fetch` ask
+    /// for the same rows ([`is_of_type`]).
     pub method_or_type: Option<String>,
     pub since: Option<u64>,
     /// Paging cursor: the boundary entry's `started_at`, and with `before_id` its
@@ -684,7 +691,8 @@ impl TrafficStore {
             initiator_stack,
             initiator_url,
             user_held,
-            let_go
+            let_go,
+            went_to
         );
         self.evict(now_ms);
     }
@@ -1223,6 +1231,17 @@ fn row_mut(row: &mut Arc<StoredRequest>) -> &mut StoredRequest {
     row
 }
 
+/// Whether the resource type `kind` holds `needle`, in lower case. XHR and Fetch are one kind:
+/// the capture writes XHR for both, since the engine does not tell them apart
+/// ([`resource_type_of`]), and a HAR file has both.
+pub fn is_of_type(kind: &str, needle: &str) -> bool {
+    const BY_A_SCRIPT: [&str; 2] = ["xhr", "fetch"];
+    let kind = kind.to_lowercase();
+    kind.contains(needle)
+        || (BY_A_SCRIPT.contains(&kind.as_str())
+            && BY_A_SCRIPT.iter().any(|name| name.contains(needle)))
+}
+
 fn scan<'a>(
     ids: &VecDeque<String>,
     store: &'a HashMap<String, Arc<StoredRequest>>,
@@ -1258,7 +1277,7 @@ fn scan<'a>(
         }
         if let Some(needle) = &needle
             && !entry.method.to_lowercase().contains(needle)
-            && !entry.resource_type.to_lowercase().contains(needle)
+            && !is_of_type(&entry.resource_type, needle)
         {
             continue;
         }
@@ -2819,6 +2838,17 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ids(&seeded(), filter), ["r3"]);
+    }
+
+    #[test]
+    fn xhr_and_fetch_are_one_kind_to_the_filter() {
+        for name in ["XHR", "Fetch", "xhr", "fetch"] {
+            let filter = ListFilter {
+                method_or_type: Some(name.into()),
+                ..Default::default()
+            };
+            assert_eq!(ids(&seeded(), filter), ["r2", "r1"], "{name}");
+        }
     }
 
     #[test]

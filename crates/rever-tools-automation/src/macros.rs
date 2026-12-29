@@ -2,9 +2,9 @@
 //! the macros saved in the Workflows panel.
 
 use rever_tool_profile::macro_guard::{CliEffect, CliEffectLookup, MacroStep, screen_macro_run};
-use rever_tools_api::caller::{is_external, sender, works_for_scan};
+use rever_tools_api::caller::{as_saved_steps, is_external, keeps_refs, sender, works_for_scan};
 use rever_tools_api::tool::{ToolContext, ToolDef, ToolRegistry};
-use rever_tools_api::utils::budget_text;
+use rever_tools_api::utils::{budget_text, named_ref};
 use serde_json::{Value, json};
 
 use crate::args::text;
@@ -165,6 +165,34 @@ fn unknown_tools(ctx: &ToolContext, steps: Option<&Value>) -> Result<(), String>
     }
 }
 
+/// The ref by which a step names an element. A batch has steps of its own.
+fn ref_in(step: &Value) -> Option<&str> {
+    let input = step.get("input")?;
+    let given = |key| text(input, key).filter(|value| !value.is_empty());
+    let drags = text(step, "tool") == Some("browser_drag");
+    let ends = || given("from").or_else(|| given("to")).filter(|_| drags);
+    let batch = || input.get("steps")?.as_array()?.iter().find_map(ref_in);
+    given("ref")
+        .or_else(ends)
+        .or_else(|| named_ref(given("selector")?))
+        .or_else(batch)
+}
+
+/// Refuse to save a step with a ref for an agent whose refs go on from page to page. A replay
+/// counts them from r1 on each page, so its r14 would be another element or none.
+fn saved_refs(steps: Option<&Value>) -> Result<(), String> {
+    let steps = steps.and_then(Value::as_array).filter(|_| keeps_refs());
+    for (index, step) in steps.into_iter().flatten().enumerate() {
+        if let Some(r) = ref_in(step) {
+            return Err(format!(
+                "Step {} names an element by the ref \"{r}\", which holds for one snapshot only. Nothing was saved. Name it by a selector (browser_click_selector, browser_type_selector, browser_insert_text). Where a tool takes none, use browser_evaluate.",
+                index + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The arguments a tool passes on, as the object the TypeScript built from its
 /// destructured arguments: an argument that was not given is left out.
 fn pick(args: &Value, keys: &[&str]) -> Value {
@@ -218,7 +246,7 @@ tool!(
     CreateMacro,
     ToolDef::new(
         "create_macro",
-        "Save a new macro, which is what the user calls a workflow (it appears in the Workflows panel): a named sequence of tool calls replayed deterministically with no LLM in the loop. Use this to turn actions you just performed into a reusable macro — list the same tool calls, in order, with the arguments you used.",
+        "Save a new macro, which is what the user calls a workflow (it appears in the Workflows panel): a named sequence of tool calls replayed deterministically with no LLM in the loop. Use this to turn actions you just performed into a reusable macro — list the same tool calls, in order, with the arguments you used, but name each element by a selector (browser_click_selector, browser_type_selector). A ref like r12 holds for one snapshot only, so a step with one is refused.",
         schema(
             json!({
                 "name": { "type": "string", "description": "Short name shown in the Workflows panel" },
@@ -238,6 +266,7 @@ tool!(
     ),
     |ctx, args| {
         unknown_tools(ctx, args.get("steps"))?;
+        saved_refs(args.get("steps"))?;
         let payload = pick(args, &["name", "description", "steps", "vars"]);
         Ok(pretty(&ask(ctx, "macro:create", payload)?))
     }
@@ -247,7 +276,7 @@ tool!(
     UpdateMacro,
     ToolDef::new(
         "update_macro",
-        "Overwrite fields of a saved macro. Passing `steps` replaces the whole list — call get_macro first, then send the edited sequence. To drop steps by position, prefer remove_macro_steps.",
+        "Overwrite fields of a saved macro. Passing `steps` replaces the whole list — call get_macro first, then send the edited sequence. To drop steps by position, prefer remove_macro_steps. A step names an element by a selector and not by a ref, as in create_macro.",
         schema(
             json!({
                 "id": macro_id(),
@@ -268,6 +297,7 @@ tool!(
     ),
     |ctx, args| {
         unknown_tools(ctx, args.get("steps"))?;
+        saved_refs(args.get("steps"))?;
         let payload = pick(args, &["id", "name", "description", "steps", "vars"]);
         Ok(pretty(&ask(ctx, "macro:update", payload)?))
     }
@@ -340,7 +370,7 @@ tool!(
             screen_macro_run(&guard_steps(&steps), &mut resolve, &stack, reads)??;
         }
         let (mut quiet, opts) = (|_: StepProgress| {}, apart());
-        let run = run_workflow(ctx, &steps, &mut quiet, &opts);
+        let run = as_saved_steps(run_workflow(ctx, &steps, &mut quiet, &opts));
         let results = if by_agent {
             AGENT_RUN.scope((), run).await
         } else {
@@ -480,7 +510,7 @@ pub fn register(registry: &mut ToolRegistry) {
 #[cfg(test)]
 mod tests {
     use rever_tool_profile::macro_guard::macro_run_refusal;
-    use rever_tools_api::caller::{AgentId, add_scan_session, as_external, as_own_agent};
+    use rever_tools_api::caller::{AgentId, add_scan_session, as_external, as_own_agent, holder};
 
     use super::*;
     use crate::test_support::{
@@ -914,6 +944,97 @@ mod tests {
         }
     }
 
+    tool!(
+        WhoseRefs,
+        ToolDef::new("whose_refs", "", schema(json!({}), &[])),
+        |_ctx, _args| { Ok(format!("{:?}", holder().map(|who| who.as_str().to_owned()))) }
+    );
+
+    /// The refs in a saved step were counted when it was written down. Those of `run_steps` are
+    /// from the last answer that the agent got.
+    #[tokio::test]
+    async fn a_saved_step_uses_no_ref_of_the_agent_that_runs_it() {
+        let ctx = with_tools();
+        registry_with(&ctx, |registry| {
+            crate::register(registry);
+            registry.register(WhoseRefs);
+        });
+        let steps = json!([{ "tool": "whose_refs", "input": {} }]);
+        let id = create(&ctx, "Whose", steps.clone()).await;
+        let chat = || AgentId::own("pid:4242:7");
+        let saved = call(&RunMacro, &ctx, json!({ "id": id }));
+        let saved = as_own_agent(chat(), saved).await.unwrap();
+        assert!(saved.contains("\"None\""), "{saved}");
+        let own = call(&RunSteps, &ctx, json!({ "steps": steps }));
+        let own = as_own_agent(chat(), own).await.unwrap();
+        assert!(own.contains("pid:4242:7"), "{own}");
+    }
+
+    /// Its refs go on from page to page, and a replay counts them from r1.
+    #[tokio::test]
+    async fn the_agent_of_the_chat_saves_no_step_that_names_a_ref() {
+        let ctx = with_tools();
+        registry_with(&ctx, |registry| {
+            crate::register(registry);
+            crate::register_extras(registry);
+            for name in ["browser_click", "browser_click_selector", "browser_drag"] {
+                registry.register(Echo(name));
+            }
+        });
+        let step = |tool: &str, input: Value| json!([{ "tool": tool, "input": input }]);
+        let click = step("browser_click", json!({ "ref": "r14" }));
+        let steps = [
+            (click.clone(), Some("r14")),
+            (
+                step("browser_click", json!({ "ref": "{{found}}" })),
+                Some("{{found}}"),
+            ),
+            (
+                step("browser_click_selector", json!({ "selector": " @r3" })),
+                Some("r3"),
+            ),
+            (
+                step("browser_drag", json!({ "from": "", "to": "r2" })),
+                Some("r2"),
+            ),
+            (step("run_steps", json!({ "steps": click })), Some("r14")),
+            (
+                step("browser_click_selector", json!({ "selector": "#r3" })),
+                None,
+            ),
+            (
+                step("browser_click", json!({ "from": "r5", "ref": "" })),
+                None,
+            ),
+        ];
+        let id = create(&ctx, "Old", click.clone()).await;
+        let chat = || AgentId::own("pid:4242:7");
+        for (steps, named) in &steps {
+            let create = json!({ "name": "New", "steps": steps });
+            let update = json!({ "id": id, "steps": steps });
+            for said in [
+                as_own_agent(chat(), call(&CreateMacro, &ctx, create.clone())).await,
+                as_own_agent(chat(), call(&UpdateMacro, &ctx, update.clone())).await,
+            ] {
+                match named {
+                    None => assert!(said.is_ok(), "{steps}: {said:?}"),
+                    Some(r) => {
+                        let error = said.unwrap_err();
+                        assert!(error.contains(&format!("the ref \"{r}\"")), "{error}");
+                        assert!(error.contains("by a selector"), "{error}");
+                    }
+                }
+            }
+            // The app itself counts from r1 as the replay does.
+            assert!(call(&CreateMacro, &ctx, create).await.is_ok(), "{steps}");
+            assert!(call(&UpdateMacro, &ctx, update).await.is_ok(), "{steps}");
+        }
+        // One that is saved already still runs.
+        let old = create(&ctx, "Old", click).await;
+        let ran = as_own_agent(chat(), call(&RunMacro, &ctx, json!({ "id": old }))).await;
+        assert!(ran.unwrap().contains("\"done\""));
+    }
+
     #[tokio::test]
     async fn macro_runs_saved_cli_command_only_when_it_is_a_read() {
         let ctx = with_tools();
@@ -936,7 +1057,7 @@ mod tests {
         ctx.state::<AskEveryTime>().set(true);
         let run = || call(&RunMacro, &ctx, json!({ "id": read }));
         let refused = Err(macro_run_refusal(0, "cli_run"));
-        // The agent with an API key names no process, the others do.
+        // A caller without a name is held to it as well.
         assert_eq!(run().await, refused);
         let chat = AgentId::own("pid:4242:7");
         assert_eq!(as_own_agent(chat, run()).await, refused);

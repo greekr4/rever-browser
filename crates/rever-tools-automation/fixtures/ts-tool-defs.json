@@ -27,7 +27,7 @@
   },
   {
     "name": "create_macro",
-    "description": "Save a new macro, which is what the user calls a workflow (it appears in the Workflows panel): a named sequence of tool calls replayed deterministically with no LLM in the loop. Use this to turn actions you just performed into a reusable macro — list the same tool calls, in order, with the arguments you used.",
+    "description": "Save a new macro, which is what the user calls a workflow (it appears in the Workflows panel): a named sequence of tool calls replayed deterministically with no LLM in the loop. Use this to turn actions you just performed into a reusable macro — list the same tool calls, in order, with the arguments you used, but name each element by a selector (browser_click_selector, browser_type_selector). A ref like r12 holds for one snapshot only, so a step with one is refused.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -93,7 +93,7 @@
   },
   {
     "name": "update_macro",
-    "description": "Overwrite fields of a saved macro. Passing `steps` replaces the whole list — call get_macro first, then send the edited sequence. To drop steps by position, prefer remove_macro_steps.",
+    "description": "Overwrite fields of a saved macro. Passing `steps` replaces the whole list — call get_macro first, then send the edited sequence. To drop steps by position, prefer remove_macro_steps. A step names an element by a selector and not by a ref, as in create_macro.",
     "inputSchema": {
       "type": "object",
       "properties": {

@@ -1,7 +1,8 @@
 //! Port of `src/renderer/src/components/JsonView.tsx` — body viewer for the
 //! traffic drawer and the repeater. JSON gets a collapsible, syntax-coloured tree
 //! with a Raw toggle; the raw text of either is shown in a text field, where a drag
-//! selects and Cmd+C copies.
+//! selects and Cmd+C copies. In the drawer an event stream has a tree of its events too,
+//! and a protobuf body one of its fields.
 //!
 //! The React tree keeps one `open` flag per mounted node; here the flags are a map
 //! from a node's path to its flag, and the visible tree is flattened into rows so
@@ -17,6 +18,8 @@ use gpui::{
     ListHorizontalSizingBehavior, ListState, Rgba, SharedString, Stateful, Subscription,
     UniformListScrollHandle, Window, div, list, prelude::*, px, rgba, uniform_list,
 };
+use rever_cli_spec::messages::stream_events;
+use rever_core::call_kind::is_event_stream;
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::scrollbar::Scroll;
 use rever_ui_kit::text_area::TextArea;
@@ -189,6 +192,25 @@ pub fn parse_json(text: &str, content_type: Option<&str>) -> Option<Json> {
         return None;
     }
     serde_json::from_str(trimmed).ok()
+}
+
+/// The events of an event stream as a list, or `None` when `text` has none. The data of an
+/// event is JSON when it looks like it and the text it is otherwise (`[DONE]`).
+fn parse_events(text: &str) -> Option<Json> {
+    let events: Vec<Json> = stream_events(text)
+        .map(|event| {
+            let data = |data: String| parse_json(&data, None).unwrap_or(Json::String(data));
+            let fields = [
+                ("event", event.name.map(Json::String)),
+                ("id", event.id.map(Json::String)),
+                ("data", event.data.map(data)),
+            ];
+            let fields = fields.into_iter();
+            let entries = fields.filter_map(|(name, value)| Some((name.to_owned(), value?)));
+            Json::Object(entries.collect())
+        })
+        .collect();
+    (!events.is_empty()).then_some(Json::Array(events))
 }
 
 /// The other shortest digit string for `value`, when `shortest` is the wrong one
@@ -385,6 +407,29 @@ pub fn set_open(flags: &mut OpenFlags, path: &[usize], open: bool) {
     flags.insert(path.to_vec(), open);
 }
 
+/// Opens the containers of `value` from the top, [`MAX_ROWS`] of them: a tree with
+/// thousands open takes a tenth of a second and more to draw up.
+fn open_all(value: &Json, path: &mut Vec<usize>, flags: &mut OpenFlags) {
+    if flags.len() == MAX_ROWS {
+        return;
+    }
+    let children: Vec<&Json> = match value {
+        Json::Array(items) => items.iter().take(MAX_ROWS).collect(),
+        Json::Object(entries) => entries
+            .iter()
+            .take(MAX_ROWS)
+            .map(|(_, item)| item)
+            .collect(),
+        _ => return,
+    };
+    flags.insert(path.clone(), true);
+    for (index, child) in children.into_iter().enumerate() {
+        path.push(index);
+        open_all(child, path, flags);
+        path.pop();
+    }
+}
+
 fn scalar(value: &Json) -> RowKind {
     let (kind, text) = match value {
         Json::String(value) => (ScalarKind::String, quote(value)),
@@ -573,6 +618,8 @@ pub struct JsonView {
     parsed: Option<Json>,
     /// Tree mode; false shows the text as it came.
     pretty: bool,
+    /// The tree has the fields of a protobuf body, which its text does not show.
+    decoded: bool,
     copied: bool,
     flags: OpenFlags,
     rows: Vec<Row>,
@@ -635,6 +682,7 @@ impl JsonView {
             text,
             parsed,
             pretty: !too_big,
+            decoded: false,
             copied: false,
             flags: OpenFlags::new(),
             rows: Vec::new(),
@@ -649,7 +697,7 @@ impl JsonView {
     }
 
     /// The viewer opened on its raw text, the field a drag selects. The tree of a
-    /// JSON body stays one click away.
+    /// JSON body or of the events of a stream stays one click away.
     pub fn raw(
         text: impl Into<String>,
         content_type: Option<&str>,
@@ -658,6 +706,28 @@ impl JsonView {
     ) -> Self {
         let mut view = Self::new(text, content_type, lang, theme_mode);
         view.pretty = false;
+        // The error of a stream can be JSON: that stays what it is.
+        if view.parsed.is_none() && is_event_stream(content_type) {
+            view.parsed = parse_events(&view.text);
+        }
+        view
+    }
+
+    /// The viewer of a protobuf body, opened on the tree of its `fields`. Raw is the body
+    /// as it is `stored`: its text, or the Base64 of a binary one.
+    pub fn decoded(
+        stored: impl Into<String>,
+        fields: Json,
+        lang: Lang,
+        theme_mode: ThemeMode,
+    ) -> Self {
+        let mut view = Self::new(stored, None, lang, theme_mode);
+        // The fields of a message are four levels down.
+        open_all(&fields, &mut Vec::new(), &mut view.flags);
+        view.parsed = Some(fields);
+        view.decoded = true;
+        view.pretty = true;
+        view.rebuild();
         view
     }
 
@@ -973,7 +1043,16 @@ impl Render for JsonView {
             .child(tree)
             .child(self.tree_scroll.x_bar(&t.theme))
             .child(self.tree_scroll.y_bar(&t.theme));
-        div().child(toolbar).child(tree)
+        // Under the buttons, which stay in their place when it goes.
+        let note = self.decoded.then(|| {
+            div()
+                .debug_selector(|| "json-decoded".into())
+                .mb(px(4.0))
+                .text_size(px(11.0))
+                .opacity(0.5)
+                .child(lang.t("drawer.protobuf"))
+        });
+        div().child(toolbar).children(note).child(tree)
     }
 }
 
@@ -1331,6 +1410,87 @@ mod tests {
         assert!(view.rows.is_empty());
         assert_eq!(view.raw.as_ref(), "<html></html>");
         assert!(view.raw_pieces.is_empty());
+    }
+
+    const EVENTS: &str = "retry: 3000\n\nevent: token\nid: 7\ndata: {\"text\":\"hi\"}\n\ndata:  two\ndata: lines\n\ndata: [DONE]\n\n";
+
+    #[test]
+    fn event_stream_has_a_tree_of_its_events_beside_its_text() {
+        let kinds = ["text/event-stream", "Text/Event-Stream; charset=utf-8"];
+        for kind in kinds {
+            let view = JsonView::raw(EVENTS, Some(kind), Lang::En, ThemeMode::Light);
+            assert_eq!(view.text, EVENTS);
+            assert!(!view.pretty);
+            let tree = view.parsed.expect("a tree of the events");
+            assert_eq!(
+                stringify_pretty(&tree),
+                stringify_pretty(&parse(
+                    r#"[{"event":"token","id":"7","data":{"text":"hi"}},{"data":" two\nlines"},{"data":"[DONE]"}]"#
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn stream_without_an_event_and_other_text_have_no_tree_of_events() {
+        let parsed = |text: &str, kind: &str| {
+            JsonView::raw(text, Some(kind), Lang::En, ThemeMode::Light).parsed
+        };
+        assert_eq!(parsed(": ping\n\nretry: 5\n\n", "text/event-stream"), None);
+        assert_eq!(parsed(EVENTS, "text/plain"), None);
+        // A stream that was refused answers with a JSON error.
+        assert_eq!(
+            parsed(r#"{"error":"no"}"#, "text/event-stream"),
+            Some(parse(r#"{"error":"no"}"#))
+        );
+    }
+
+    #[test]
+    fn protobuf_body_opens_on_all_its_fields_with_the_stored_text_as_raw() {
+        let fields = parse(
+            r##"{"frames":[{"fields":{"#1":{"kind":"message","fields":{"#2":{"kind":"varint","value":150}}}}}]}"##,
+        );
+        let mut view = JsonView::decoded("CgOQlgE=", fields, Lang::En, ThemeMode::Light);
+        assert!(view.pretty);
+        assert_eq!(view.raw.as_ref(), "CgOQlgE=");
+        let closed = |row: &Row| matches!(row.kind, RowKind::Closed { .. });
+        assert!(!view.rows.iter().any(closed));
+        assert!(
+            view.rows
+                .iter()
+                .any(|row| row_text(row, Lang::En) == "\"value\": 150")
+        );
+        // What the user closes stays closed.
+        set_open(&mut view.flags, &[0], false);
+        view.rebuild();
+        assert_eq!(view.rows.iter().filter(|row| closed(row)).count(), 1);
+    }
+
+    #[test]
+    fn large_protobuf_body_opens_only_its_first_containers() {
+        let field = r##"{"#1":{"kind":"varint","value":1}}"##;
+        let fields = parse(&format!("[{}]", vec![field; MAX_ROWS].join(",")));
+        let view = JsonView::decoded("", fields, Lang::En, ThemeMode::Light);
+        let of = |start: char| {
+            let texts = view.rows.iter().map(|row| row_text(row, Lang::En));
+            texts.filter(|text| text.starts_with(start)).count()
+        };
+        // The list, 250 messages and the fields of 249 of them. The other messages are open
+        // as in any tree, with their fields a click away.
+        assert_eq!((of('▾'), of('▸')), (1 + MAX_ROWS + 249, 251));
+    }
+
+    /// The repeater shows an answer in a text field of its own and asks this viewer only
+    /// for one that is too long for it.
+    #[test]
+    fn only_the_viewer_of_the_drawer_reads_events() {
+        let view = JsonView::new(
+            EVENTS,
+            Some("text/event-stream"),
+            Lang::En,
+            ThemeMode::Light,
+        );
+        assert!(view.parsed.is_none());
     }
 
     #[test]

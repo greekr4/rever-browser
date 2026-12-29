@@ -33,6 +33,7 @@ use wasmparser::{
     Name, Operator, Parser, Payload, TypeRef,
 };
 
+use crate::is_script;
 use crate::js::{JS_SPACE, node_base64_decode, utf16_len};
 use crate::js_regex::js_regex;
 
@@ -159,7 +160,8 @@ pub fn body_byte_length(r: &StoredRequest) -> usize {
     }
 }
 
-/// Decode a captured WASM body to bytes, or return the error text.
+/// Decode a captured WASM body to bytes, or return the error text. A caller outside the app
+/// gets the bytes of a module only: `get_request` shows it other answers, without their secrets.
 pub fn get_wasm_buffer(store: &TrafficStore, request_id: &str) -> Result<Vec<u8>, String> {
     let Some(entry) = store.get(request_id) else {
         return Err(format!("unknown requestId: {request_id}"));
@@ -170,12 +172,16 @@ pub fn get_wasm_buffer(store: &TrafficStore, request_id: &str) -> Result<Vec<u8>
                 .into(),
         );
     };
-    Ok(if entry.response_body_base64 == Some(true) {
+    let bytes: Vec<u8> = if entry.response_body_base64 == Some(true) {
         node_base64_decode(body)
     } else {
         // Buffer.from(body, 'binary'): the low byte of every UTF-16 unit.
         body.encode_utf16().map(|unit| unit as u8).collect()
-    })
+    };
+    if rever_tools_api::caller::is_external() && !bytes.starts_with(b"\0asm") {
+        return Err(format!("requestId {request_id} is no WebAssembly module"));
+    }
+    Ok(bytes)
 }
 
 // ── disassembly ──────────────────────────────────────────────────────────────
@@ -743,13 +749,15 @@ const XREF_HITS: usize = 5;
 pub fn xref_exports(store: &TrafficStore, request_id: &str) -> Result<Vec<ExportXref>, String> {
     let bytes = get_wasm_buffer(store, request_id)?;
     let wat = wasm_to_wat(&bytes)?;
-    let scripts = list_scripts(
+    let mut scripts = list_scripts(
         store,
         &ScriptFilter {
             show_held: !rever_tools_api::caller::is_external(),
             ..ScriptFilter::default()
         },
     );
+    // JSON behind a script tag calls no export, and what is secret in it is the user's.
+    scripts.retain(|script| is_script(script));
     let opts = GrepOptions {
         max: XREF_HITS + 1,
         before: 40,

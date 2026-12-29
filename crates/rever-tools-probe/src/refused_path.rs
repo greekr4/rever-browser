@@ -24,7 +24,9 @@ use rever_scope::scope::port_key;
 use rever_tools_api::sent::{SEEN_IN_PAGE, SentLog};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
-use rever_tools_http::{RawResponse, build_raw_request, parse_raw_response, send_raw_over_socket};
+use rever_tools_http::{
+    RawResponse, build_raw_request, parse_raw_response, send_raw_over_socket, turned_away,
+};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -43,15 +45,20 @@ fn regex(pattern: &str) -> Regex {
     Regex::new(pattern).expect("built-in pattern compiles")
 }
 
+/// Whether an address is one for signing in.
+pub(crate) fn is_sign_in(address: &str) -> bool {
+    static PLACE: LazyLock<Regex> =
+        LazyLock::new(|| regex(r"(?i)\b(?:log|sign)[-_]?in\b|/auth\b|/sso\b|/sessions?/new\b"));
+    PLACE.is_match(address)
+}
+
 /// Whether an answer asks for a login.
 fn is_login(answer: &RawResponse) -> bool {
     static PASSWORD: LazyLock<Regex> =
         LazyLock::new(|| regex(r#"(?i)<input[^>]*\btype\s*=\s*["']?password"#));
-    static PLACE: LazyLock<Regex> =
-        LazyLock::new(|| regex(r"(?i)\b(?:log|sign)[-_]?in\b|/auth\b|/sso\b|/sessions?/new\b"));
     let to = answer.headers.iter().find(|(name, _)| name == "location");
     match to.filter(|_| (300..400).contains(&answer.status)) {
-        Some((_, to)) => PLACE.is_match(to),
+        Some((_, to)) => is_sign_in(to),
         None => answer.status == 200 && PASSWORD.is_match(&answer.body),
     }
 }
@@ -202,7 +209,10 @@ impl User {
         let request = build_raw_request("GET", path, &headers, None, &to);
         let tls = origin.scheme() == "https";
         let raw = send_raw_over_socket(host, port, request.as_bytes(), tls, RAW_TIMEOUT).ok()?;
-        Some(parse_raw_response(&raw)).filter(|answer| answer.status != 0)
+        let silent = |answer: &RawResponse| {
+            answer.status == 0 || turned_away(answer.status, &answer.headers)
+        };
+        Some(parse_raw_response(&raw)).filter(|answer| !silent(answer))
     }
 }
 

@@ -3,11 +3,12 @@ use std::time::Duration;
 
 use futures::channel::oneshot;
 use gpui::{
-    App, AppContext, Bounds, Context, TitlebarOptions, WeakEntity, WindowBounds, WindowOptions, px,
-    size,
+    App, AppContext, AsyncApp, Bounds, Context, TitlebarOptions, WeakEntity, WindowBounds,
+    WindowOptions, px, size,
 };
 use rever_core::address::normalize_address;
 use rever_core::traffic::ListFilter;
+use rever_scope::site_pause::STEP;
 use rever_tools_api::tool::ToolContext;
 use rever_tools_browser::cdp_eval::everywhere;
 use rever_ui_chat::model_picker::ModelPickerProps;
@@ -828,9 +829,9 @@ impl Browser {
         read_own_requests(&self.tool_context, &mut scan);
         let (traffic, site) = (self.stores.traffic.clone(), target.clone());
         // On a real site nobody asks for what no page asks for.
-        let fields = scan
-            .disposable()
-            .then(|| crate::scan::fields::Fields::new(scan.stop_of_checks()));
+        let fields = scan.disposable().then(|| {
+            crate::scan::fields::Fields::new(scan.stop_of_checks(), scan.site_pause.clone())
+        });
         let context = self.tool_context.clone();
         scan.read_site_with(move || {
             let rows = {
@@ -1371,6 +1372,7 @@ impl Browser {
                     limit: Some(rever_core::traffic::MAX_ENTRIES),
                     ..Default::default()
                 });
+                scan.hear_answers(&rows, &capture.tabs);
                 if scan.purpose() == ScanPurpose::ApiScan && scan.report_endpoints.is_none() {
                     let target = scan.target().to_owned();
                     scope_changed = scan.site_calls.read(
@@ -1818,7 +1820,7 @@ impl Browser {
         let wake = self.wake.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(settle).await;
-            if scrolls {
+            if scrolls && may_ask_site(&this, cx).await {
                 // What only loads when somebody scrolls to it, links among it.
                 let (answer, _) = oneshot::channel();
                 let script = everywhere(SCROLL_THROUGH, "");
@@ -1872,8 +1874,9 @@ impl Browser {
                 }
                 None => Vec::new(),
             };
+            let asks = may_ask_site(&this, cx).await;
             for (script, urls) in [(ASK_FILES, &files), (READ_FILES, &pieces)] {
-                if urls.is_empty() {
+                if urls.is_empty() || !asks {
                     continue;
                 }
                 let (answer, _) = oneshot::channel();
@@ -1882,7 +1885,10 @@ impl Browser {
                 let _ = wake.unbounded_send(());
             }
             // And once the start page, as it is without a session.
-            let start = this.update(cx, |this, _| this.scan.as_mut()?.visitor_start());
+            let start = this.update(cx, |this, _| {
+                let scan = this.scan.as_mut().filter(|_| asks);
+                scan?.visitor_start()
+            });
             let start = start.ok().flatten();
             if let Some(start) = &start {
                 let (answer, _) = oneshot::channel();
@@ -2206,6 +2212,7 @@ impl Browser {
             masked: scan.masked.clone(),
             seats: scan.seats.clone(),
         };
+        let pause = scan.site_pause.clone();
         drop(snapshot);
         let (agents, lang, model) = (scan.agent_slots(), self.lang, self.text_model());
         let wake = self.wake.clone();
@@ -2213,7 +2220,7 @@ impl Browser {
             scan.since_ms,
             move |stop, answers| {
                 let originals = &scripts.calls.originals;
-                originals.read(&files, &scripts.calls, stop);
+                originals.read(&files, &scripts.calls, stop, &pause);
                 drop(files);
                 crate::scan_analysts::read_scripts(&scripts, agents, lang, &model, stop, answers);
             },
@@ -2546,6 +2553,9 @@ impl Browser {
                 return;
             };
             for url in fresh {
+                if !may_ask_site(&this, cx).await {
+                    return;
+                }
                 // Brief open-then-close: the handshake is all the tap needs.
                 let js = format!(
                     "(function(){{try{{var w=new WebSocket({});\
@@ -2559,6 +2569,18 @@ impl Browser {
             }
         })
         .detach();
+    }
+}
+
+/// Waits for the end of a pause that the site of the scan wants, with what a page asks for in the
+/// name of the scan. Says no when the scan was stopped or ended by then.
+async fn may_ask_site(browser: &WeakEntity<Browser>, cx: &mut AsyncApp) -> bool {
+    loop {
+        let may = browser.update(cx, |this, _| this.scan.as_ref()?.may_ask());
+        match may.ok().flatten() {
+            Some(false) => cx.background_executor().timer(STEP).await,
+            may => return may.is_some(),
+        }
     }
 }
 

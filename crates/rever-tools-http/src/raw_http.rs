@@ -179,21 +179,35 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
     }
 }
 
+/// What came back over a socket.
+struct Reply {
+    bytes: Vec<u8>,
+    /// The server closed the socket.
+    closed: bool,
+    /// The status of the last interim answer. Its head is not in `bytes`.
+    interim: Option<u16>,
+}
+
 /// Read `socket` until the reply is complete, the socket closes or its time is over,
-/// returning whatever arrived and whether the socket closed. A reply ends where its
+/// returning whatever arrived behind the interim answers. A reply ends where its
 /// `Content-Length` says; one with no length (or chunked) is read to the close, and a short
 /// response that never sends FIN comes back at the timeout. With `head_only` the
 /// read ends at the blank line after the headers: a server on keep-alive holds
 /// the socket for a next request and a 101 upgrade carries frames after it, so
 /// there a wait for the close only runs to the timeout.
-fn read_reply(socket: &mut impl Read, head_only: bool) -> (Vec<u8>, bool) {
+fn read_reply(socket: &mut impl Read, head_only: bool) -> Reply {
     let mut out = Vec::new();
+    let mut interim = None;
     let mut buffer = [0u8; 16 * 1024];
     let closed = loop {
         match socket.read(&mut buffer) {
             Ok(0) => break true,
             Ok(n) => {
                 out.extend_from_slice(&buffer[..n]);
+                while let Some((status, end)) = interim_head(&out) {
+                    interim = Some(status);
+                    out.drain(..end);
+                }
                 if reply_complete(&out, head_only) {
                     break false;
                 }
@@ -203,7 +217,19 @@ fn read_reply(socket: &mut impl Read, head_only: bool) -> (Vec<u8>, bool) {
             Err(error) => break error.kind() == io::ErrorKind::UnexpectedEof,
         }
     };
-    (out, closed)
+    Reply {
+        bytes: out,
+        closed,
+        interim,
+    }
+}
+
+/// The status of the interim answer that `reply` starts with, and where its head ends. The
+/// answer itself comes behind it. A 101 is one: from there on the socket has another protocol.
+fn interim_head(reply: &[u8]) -> Option<(u16, usize)> {
+    let (head, rest) = split_head(reply)?;
+    let status = status_in(&head).filter(|status| matches!(status, 100 | 102..=199))?;
+    Some((status, reply.len() - rest.len()))
 }
 
 /// Whether `reply` came to the end that its head says: its length, its last chunk, or with
@@ -252,6 +278,12 @@ fn split_head(reply: &[u8]) -> Option<(Cow<'_, str>, &[u8])> {
     Some((String::from_utf8_lossy(&reply[..end]), &reply[end + 4..]))
 }
 
+/// The status in the first line of `head`.
+fn status_in(head: &str) -> Option<u16> {
+    let line = head.split("\r\n").next()?;
+    line.split(' ').nth(1)?.parse().ok()
+}
+
 /// The value of the header `wanted` in `head`.
 fn header_in<'a>(head: &'a str, wanted: &str) -> Option<&'a str> {
     let mut named = head
@@ -278,12 +310,7 @@ fn reply_complete(reply: &[u8], head_only: bool) -> bool {
     if head_only {
         return true;
     }
-    let status = head
-        .split("\r\n")
-        .next()
-        .and_then(|line| line.split(' ').nth(1))
-        .and_then(|code| code.parse::<u16>().ok());
-    if status.is_none_or(|status| matches!(status, 204 | 304 | 100..=199)) {
+    if status_in(&head).is_none_or(|status| matches!(status, 101 | 204 | 304)) {
         return true;
     }
     // It never ends: its first events are enough.
@@ -349,13 +376,14 @@ pub fn send_raw_over_socket(
     tls: bool,
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
-    send_raw(host, port, payload, tls, timeout, false)
+    send_raw(host, port, payload, tls, timeout, false).map(|reply| reply.bytes)
 }
 
 /// [`send_raw_over_socket`] that stops at the end of the reply's headers. For a
 /// handshake that upgrades (the socket then carries frames) and for a timing
 /// measurement (the reply's arrival is the measurement): there a wait for the
-/// close only runs to the timeout.
+/// close only runs to the timeout. It does not wait for a pause of the site either:
+/// its caller does ([`crate::wait_for_site`]).
 pub fn send_raw_until_headers(
     host: &str,
     port: u16,
@@ -363,8 +391,11 @@ pub fn send_raw_until_headers(
     tls: bool,
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
-    send_raw(host, port, payload, tls, timeout, true)
+    send_raw(host, port, payload, tls, timeout, true).map(|reply| reply.bytes)
 }
+
+/// What is read of a reply for its Retry-After.
+const HEAD_READ: usize = 16 * 1024;
 
 fn send_raw(
     host: &str,
@@ -373,13 +404,16 @@ fn send_raw(
     tls: bool,
     timeout: Duration,
     head_only: bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<Reply, String> {
+    if !head_only {
+        crate::site_wait::wait_for_site();
+    }
     let started = Instant::now();
     let reply = admit_and_exchange(host, port, payload, tls, timeout, head_only);
     // The status line is at the start.
-    let (bytes, whole) = reply
-        .as_ref()
-        .map_or((&[][..], false), |(reply, whole)| (&reply[..], *whole));
+    let (bytes, whole) = reply.as_ref().map_or((&[][..], false), |(reply, whole)| {
+        (&reply.bytes[..], *whole)
+    });
     let start = &bytes[..bytes.len().min(64)];
     // Only its text is left of the error.
     let says = |word: &str| reply.as_ref().is_err_and(|error| error.contains(word));
@@ -391,6 +425,8 @@ fn send_raw(
         (says("lookup") || says("resolve")).then_some(NoAnswer::NoHost)
     };
     count_answer(parse_raw_response(start).status, whole, case);
+    let head = &bytes[..bytes.len().min(HEAD_READ)];
+    crate::site_wait::heard_raw(host, port, tls, started, head);
     reply.map(|(reply, _)| reply)
 }
 
@@ -402,7 +438,7 @@ fn admit_and_exchange(
     tls: bool,
     timeout: Duration,
     head_only: bool,
-) -> Result<(Vec<u8>, bool), String> {
+) -> Result<(Reply, bool), String> {
     // A raw socket asks for no scope otherwise: its callers ask for a host of the user.
     let allowed =
         not_stopped().and_then(|()| raw_block(host, port, tls, payload).map_or(Ok(()), Err));
@@ -414,10 +450,11 @@ fn admit_and_exchange(
         }
     });
     let admitted = admitted.inspect_err(|reason| note_held(reason))?;
-    let (reply, closed) = exchange(host, port, payload, tls, timeout, head_only)?;
-    admitted.answered(parse_raw_response(&reply).status);
+    let reply = exchange(host, port, payload, tls, timeout, head_only)?;
+    admitted.answered(parse_raw_response(&reply.bytes).status);
     // The answer to a HEAD names the length of a body that does not come.
-    let whole = is_whole(&reply, closed, head_only || payload.starts_with(b"HEAD "));
+    let no_body = head_only || payload.starts_with(b"HEAD ");
+    let whole = is_whole(&reply.bytes, reply.closed, no_body);
     Ok((reply, whole))
 }
 
@@ -428,7 +465,7 @@ fn exchange(
     tls: bool,
     timeout: Duration,
     head_only: bool,
-) -> Result<(Vec<u8>, bool), String> {
+) -> Result<Reply, String> {
     let address = (host, port)
         .to_socket_addrs()
         .map_err(|e| e.to_string())?
@@ -525,14 +562,19 @@ impl Tool for RawHttp {
             let head = &payload[..payload.len() - text.len()];
             let mut bytes: Vec<u8> = head.chars().map(|c| c as u8).collect();
             bytes.extend_from_slice(text.as_bytes());
-            let result = match send_raw_over_socket(&host, port, &bytes, tls, timeout) {
+            let result = match send_raw(&host, port, &bytes, tls, timeout, false) {
                 Ok(result) => result,
                 Err(error) => return err(error),
             };
-            if result.is_empty() {
-                return err("no response (connection made, nothing returned before timeout)");
+            if result.bytes.is_empty() {
+                let came = result.interim.map_or("nothing".to_owned(), |status| {
+                    format!("only an interim answer (HTTP {status})")
+                });
+                return err(format!(
+                    "no response (connection made, {came} returned before timeout)"
+                ));
             }
-            let parsed = parse_raw_response(&result);
+            let parsed = parse_raw_response(&result.bytes);
             // A line for each, in their order: an answer that signs in can set two cookies.
             let headers: Vec<String> = parsed
                 .headers
@@ -909,6 +951,50 @@ mod tests {
             within("a request", Box::new(sent));
             drop(hold);
         }
+    }
+
+    /// The real answer comes behind it, in the same write or in a later one.
+    #[test]
+    fn an_interim_answer_is_not_the_answer() {
+        const EARLY: &str = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n";
+        const FOUND: &str = "HTTP/1.1 302 Found\r\nLocation: /in\r\nContent-Length: 2\r\n\r\nok";
+        let go_on = "HTTP/1.1 100 Continue\r\n\r\n";
+        for (first, second, interim) in [
+            (EARLY.to_owned(), FOUND, 103),
+            (format!("{EARLY}{FOUND}"), "", 103),
+            (format!("{EARLY}{go_on}{}", &FOUND[..9]), &FOUND[9..], 100),
+        ] {
+            for head_only in [false, true] {
+                let mut socket = first.as_bytes().chain(second.as_bytes());
+                let reply = read_reply(&mut socket, head_only);
+                assert_eq!(String::from_utf8_lossy(&reply.bytes), FOUND);
+                assert_eq!((reply.interim, reply.closed), (Some(interim), false));
+            }
+        }
+        // It is there, and the socket goes on with frames.
+        let upgrade = "HTTP/1.1 101 Switching Protocols\r\n\r\nframe";
+        let reply = read_reply(&mut upgrade.as_bytes(), false);
+        assert_eq!((&*reply.bytes, reply.interim), (upgrade.as_bytes(), None));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn an_interim_answer_alone_is_no_answer_and_raw_http_names_it() {
+        let _serial = crate::send::tests::serial();
+        let (port, held) = holding_server("HTTP/1.1 103 Early Hints\r\n\r\n");
+        let args = json!({ "host": "127.0.0.1", "port": port, "timeoutMs": 300 });
+        let context = ToolContext::for_tests();
+        let (out, answers) = crate::with_answers(RawHttp.call(&context, args)).await;
+        held.join().unwrap();
+        assert!(out.is_error);
+        let [rever_tools_api::utils::Content::Text { text }] = out.content.as_slice() else {
+            panic!("{:?}", out.content);
+        };
+        assert!(text.contains("interim answer (HTTP 103)"), "{text}");
+        assert_eq!((answers.asked, answers.silent), (1, 1));
     }
 
     #[test]

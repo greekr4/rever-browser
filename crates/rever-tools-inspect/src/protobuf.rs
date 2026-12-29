@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use rever_core::secret_scan::{mask_binary_body, mask_body_secrets, masked_request_body};
 use rever_core::traffic::{Headers, TrafficStore};
-use rever_formats::protobuf_decode::{ProtobufDecodeOptions, decode_protobuf};
+use rever_formats::protobuf_decode::{ProtobufDecodeOptions, decode_protobuf, web_text_bytes};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde_json::{Value, json};
@@ -12,14 +12,6 @@ use serde_json::{Value, json};
 use crate::args::validate;
 use crate::js::{base64_bytes, hex_bytes, js_trim, json_stringify};
 use crate::traffic;
-
-/// The bytes of a grpc-web-text body. The server writes it in pieces, each base64 with a
-/// padding of its own, so the padding does not end it.
-fn web_text_bytes(text: &[u8]) -> Vec<u8> {
-    text.split(|byte| *byte == b'=')
-        .flat_map(|piece| base64_bytes(piece.iter().map(|byte| u16::from(*byte))))
-        .collect()
-}
 
 /// One body of a captured call.
 struct Body {

@@ -150,8 +150,9 @@ struct List {
 
 impl List {
     /// Insert or replace by id, keeping the list newest-first. A new one is refused when
-    /// the list is full: nobody asked to lose the oldest.
-    fn upsert(&mut self, mut workflow: Workflow) -> Result<(), String> {
+    /// the list is full: nobody asked to lose the oldest. `workflow` gets the time it was
+    /// saved at, so that an answer made of it says what the list says.
+    fn upsert(&mut self, workflow: &mut Workflow) -> Result<(), String> {
         let before = self.workflows.len();
         self.workflows.retain(|other| other.id != workflow.id);
         if self.workflows.len() == before && before >= MAX_WORKFLOWS {
@@ -160,7 +161,7 @@ impl List {
             ));
         }
         workflow.updated_at = now_ms();
-        self.workflows.insert(0, workflow);
+        self.workflows.insert(0, workflow.clone());
         self.changed = true;
         Ok(())
     }
@@ -460,7 +461,7 @@ fn handle_agent_request(list: &mut List, op: &str, p: &Value) -> Result<Value, S
         "macro:create" => {
             let now = now_ms();
             let truthy = |key: &str| p.get(key).filter(|value| js_truthy(value));
-            let workflow = Workflow {
+            let mut workflow = Workflow {
                 id: new_id('w', 6),
                 kind: "macro".to_owned(),
                 name: given("name").map_or_else(|| "Untitled macro".to_owned(), js_string),
@@ -473,7 +474,7 @@ fn handle_agent_request(list: &mut List, op: &str, p: &Value) -> Result<Value, S
                 updated_at: now,
                 extra: Map::new(),
             };
-            list.upsert(workflow.clone())?;
+            list.upsert(&mut workflow)?;
             Ok(detail(&workflow))
         }
 
@@ -500,7 +501,7 @@ fn handle_agent_request(list: &mut List, op: &str, p: &Value) -> Result<Value, S
                 data.insert("vars".to_owned(), vars);
             }
             next.data = Value::Object(data);
-            list.upsert(next.clone())?;
+            list.upsert(&mut next)?;
             Ok(detail(&next))
         }
 
@@ -523,7 +524,7 @@ fn handle_agent_request(list: &mut List, op: &str, p: &Value) -> Result<Value, S
                 }
                 other => *other = json!({ "steps": kept }),
             }
-            list.upsert(next.clone())?;
+            list.upsert(&mut next)?;
             Ok(detail(&next))
         }
 
@@ -590,7 +591,7 @@ fn handle_agent_request(list: &mut List, op: &str, p: &Value) -> Result<Value, S
             // A CLI is always saved with writes off; cli_writes turns them on.
             incoming.writes = false;
             set_fields(&mut data, saved_value(&incoming, &kept)?);
-            let workflow = Workflow {
+            let mut workflow = Workflow {
                 id,
                 kind: "cli".to_owned(),
                 name,
@@ -600,7 +601,7 @@ fn handle_agent_request(list: &mut List, op: &str, p: &Value) -> Result<Value, S
                 updated_at: now,
                 extra,
             };
-            list.upsert(workflow.clone())?;
+            list.upsert(&mut workflow)?;
             cli_summary(&workflow)
         }
 
@@ -609,7 +610,7 @@ fn handle_agent_request(list: &mut List, op: &str, p: &Value) -> Result<Value, S
             let (mut data, kept) = as_cli(&next.data);
             data.writes = p.get("writes") == Some(&Value::Bool(true));
             set_fields(&mut next.data, saved_value(&data, &kept)?);
-            list.upsert(next.clone())?;
+            list.upsert(&mut next)?;
             cli_summary(&next)
         }
 
@@ -623,7 +624,7 @@ fn handle_agent_request(list: &mut List, op: &str, p: &Value) -> Result<Value, S
             let command = command.ok_or_else(|| format!("unknown command: {name}"))?;
             command.extract = Some(extract);
             set_fields(&mut next.data, saved_value(&data, &kept)?);
-            list.upsert(next.clone())?;
+            list.upsert(&mut next)?;
             cli_summary(&next)
         }
 
@@ -867,6 +868,11 @@ mod tests {
         let id = made["id"].clone();
         let renamed = ask(&ctx, "macro:update", json!({ "id": id, "name": "new" })).unwrap();
         assert_eq!(renamed["name"], "new");
+        // The answer has the time of the saved one.
+        assert_eq!(
+            ask(&ctx, "macro:get", json!({ "id": id })),
+            Ok(renamed.clone())
+        );
         assert_eq!(renamed["description"], "d");
         assert_eq!(renamed["stepCount"], 2);
         assert_eq!(renamed["vars"], "{}");

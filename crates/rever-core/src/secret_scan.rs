@@ -10,7 +10,7 @@ use regex::{Captures, Regex};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::traffic::{StoredRequest, utf16_prefix_len};
+use crate::traffic::{Headers, StoredRequest, utf16_prefix_len};
 
 pub struct Pattern {
     pub kind: &'static str,
@@ -1606,42 +1606,117 @@ pub fn mask_body_secrets(body: &str) -> Cow<'_, str> {
     }
 }
 
-/// The base64 of a binary body or frame as a caller outside the app may see it: `****`
+/// Whether `bytes` start like gzip, zstd, zip or zlib.
+fn is_packed(bytes: &[u8]) -> bool {
+    let starts: [&[u8]; 3] = [b"\x1f\x8b\x08", b"\x28\xb5\x2f\xfd", b"PK\x03"];
+    // The first two bytes of zlib are a multiple of 31. Those of a message that starts with an `x`
+    // seldom are.
+    let zlib = matches!(bytes, [0x78, next, ..] if (0x7800 + u16::from(*next)) % 31 == 0);
+    zlib || starts.iter().any(|start| bytes.starts_with(start))
+}
+
+/// `bytes` read as UTF-16, when the mark at their start says that they are.
+fn utf16_text(bytes: &[u8]) -> Option<String> {
+    let unit: fn([u8; 2]) -> u16 = match bytes {
+        [0xff, 0xfe, ..] => u16::from_le_bytes,
+        [0xfe, 0xff, ..] => u16::from_be_bytes,
+        _ => return None,
+    };
+    let (units, _) = bytes[2..].as_chunks();
+    let units: Vec<u16> = units.iter().copied().map(unit).collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
+/// Whether a caller outside the app may not see `bytes`: read as text they hold a secret, or they
+/// are compressed and nobody can tell.
+fn hides(bytes: &[u8]) -> bool {
+    let holds_secret = |text: &str| matches!(mask_body_secrets(text), Cow::Owned(_));
+    is_packed(bytes)
+        || holds_secret(&String::from_utf8_lossy(bytes))
+        || utf16_text(bytes).is_some_and(|text| holds_secret(&text))
+}
+
+/// The bytes of a grpc-web-text body: base64 in pieces, each with a padding of its own. `None`
+/// when a piece is no base64. The last one may have been cut.
+fn web_text_bytes(text: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD_NO_PAD;
+    let mut bytes = Vec::new();
+    for piece in text.trim().split('=').map(str::as_bytes) {
+        let whole = || STANDARD_NO_PAD.decode(&piece[..piece.len() / 4 * 4]);
+        bytes.extend(STANDARD_NO_PAD.decode(piece).or_else(|_| whole()).ok()?);
+    }
+    Some(bytes)
+}
+
+/// How the base64 of a WebAssembly module starts.
+const WASM: &str = "AGFzbQ";
+
+/// The base64 of a binary body, field or frame as a caller outside the app may see it: `****`
 /// when its bytes, read as text, hold a secret. base64 would carry a password between the
-/// parts of an upload past [`mask_body_secrets`].
+/// parts of an upload past [`mask_body_secrets`]. Nobody can tell what is in compressed ones or
+/// in what does not decode, so those are hidden too. Other bytes that are no text go out as they
+/// are.
 pub fn mask_binary_body(base64: &str) -> Cow<'_, str> {
-    let text = crate::traffic::body_text(base64, true);
-    match mask_body_secrets(&text) {
-        Cow::Owned(_) => Cow::Owned("****".to_owned()),
-        Cow::Borrowed(_) => base64.into(),
+    // Four characters are three bytes. A copy that was cut can end between them.
+    let whole = base64.floor_char_boundary(base64.len() / 4 * 4);
+    match crate::traffic::body_bytes(&base64[..whole], true) {
+        Ok(bytes) if !hides(&bytes) => base64.into(),
+        _ => Cow::Owned("****".to_owned()),
     }
 }
 
-/// How the base64 of gzip, zlib, zstd and zip starts.
-const PACKED: [&str; 7] = ["H4sI", "eA", "eF", "eJ", "eN", "KLUv", "UEsD"];
-
 /// The request body of `entry` as a caller outside the app may see it, `Owned` when
-/// something in it is hidden. Nobody can tell what is in a compressed one, so all of it is.
-/// Any other binary one is judged as a frame of a socket is ([`mask_binary_body`]).
+/// something in it is hidden.
 pub fn masked_request_body(entry: &StoredRequest) -> Option<Cow<'_, str>> {
     let body = entry.request_post_data.as_deref()?;
-    if entry.request_post_data_base64 != Some(true) {
-        return Some(mask_body_secrets(body));
+    let binary = entry.request_post_data_base64 == Some(true);
+    // The bytes are the ones that went out, so they are packed as the header says.
+    let encoding = header_of(&entry.request_headers, "content-encoding");
+    if binary && !["", "identity"].contains(&encoding.as_str()) {
+        return Some(Cow::Owned("****".to_owned()));
     }
-    let header = |wanted: &str| {
-        let mut headers = entry.request_headers.iter().flatten();
-        let found = headers.find(|(name, _)| name.eq_ignore_ascii_case(wanted));
-        found.map_or(String::new(), |(_, value)| value.to_ascii_lowercase())
-    };
-    let packed = !["", "identity"].contains(&header("content-encoding").as_str())
-        || PACKED.iter().any(|start| body.starts_with(start))
-        // The first byte of a gRPC message says whether it is compressed.
-        || (header("content-type").contains("grpc") && body.starts_with("AQ"));
-    if packed {
-        Some(Cow::Owned("****".to_owned()))
+    Some(masked_body(body, binary, &entry.request_headers))
+}
+
+/// The same for the response body. What its `Content-Encoding` says is undone already. A
+/// WebAssembly module goes out as it is: one string in it that looks like a secret would hide
+/// all of it, and `grep_wasm` shows its strings.
+pub fn masked_response_body(entry: &StoredRequest) -> Option<Cow<'_, str>> {
+    let body = entry.response_body.as_deref()?;
+    let binary = entry.response_body_base64 == Some(true);
+    if binary && body.starts_with(WASM) {
+        return Some(body.into());
+    }
+    Some(masked_body(body, binary, &entry.response_headers))
+}
+
+fn masked_body<'a>(body: &'a str, binary: bool, headers: &Option<Headers>) -> Cow<'a, str> {
+    let kind = header_of(headers, "content-type");
+    // The first byte of a gRPC message says whether it is compressed.
+    let hides_message = |bytes: Vec<u8>| bytes.starts_with(&[1]) || hides(&bytes);
+    if kind.contains("grpc-web-text") {
+        // What the body is, as text or as bytes, is the base64 of the message.
+        let text = crate::traffic::body_text(body, binary);
+        if web_text_bytes(&text).is_none_or(hides_message) {
+            Cow::Owned("****".to_owned())
+        } else {
+            body.into()
+        }
+    } else if !binary {
+        mask_body_secrets(body)
+    } else if body.starts_with("AQ") && kind.contains("grpc") {
+        Cow::Owned("****".to_owned())
     } else {
-        Some(mask_binary_body(body))
+        mask_binary_body(body)
     }
+}
+
+/// The value of the header `wanted` in lower case, empty without one.
+fn header_of(headers: &Option<Headers>, wanted: &str) -> String {
+    let mut headers = headers.iter().flatten();
+    let found = headers.find(|(name, _)| name.eq_ignore_ascii_case(wanted));
+    found.map_or(String::new(), |(_, value)| value.to_ascii_lowercase())
 }
 
 /// Longest pair value starting with `/` that is still read as a relative URL.
@@ -3603,6 +3678,117 @@ mod tests {
         let masked = mask_body_secrets(&listed);
         assert!(masked.starts_with(r#"{"items":["****",""#), "{masked}");
         assert!(masked.contains(&plain), "{masked}");
+    }
+
+    #[test]
+    fn a_binary_answer_is_judged_by_its_bytes_and_not_by_its_transport() {
+        use base64::Engine as _;
+        // The engine has undone the encoding of the transport.
+        let gzip = Some(("Content-Encoding", "gzip"));
+        let grpc = Some(("content-type", "application/grpc-web+proto"));
+        for (bytes, header, shown) in [
+            (&b"\x08\x96\x01\x12\x03abc\xff"[..], gzip, true),
+            (b"\xff{\"password\":\"s3cr3t\"}", gzip, false),
+            (b"\x1f\x8b\x08\0\xff", None, false),
+            (b"\0\0\0\0\x02\x08\x96", grpc, true),
+            (b"\x01\0\0\0\x02\x08\x96", grpc, false),
+            (b"\x01\0\0\0\x02\x08\x96", None, true),
+            (b"\0asm\x01\0\0\0\xff{\"password\":\"s3cr3t\"}", None, true),
+            // zlib, and a message that starts with an `x` as well.
+            (b"\x78\x9c\xab\xff", None, false),
+            (b"\x78\x01\xab\xff", None, false),
+            (b"\x78\x05\x01\xff", None, true),
+        ] {
+            let body = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let headers = header.map(|(name, value)| (name.to_owned(), value.to_owned()));
+            let entry = StoredRequest {
+                response_body: Some(body.clone()),
+                response_body_base64: Some(true),
+                response_headers: Some(headers.into_iter().collect()),
+                ..StoredRequest::default()
+            };
+            let seen = masked_response_body(&entry).unwrap();
+            assert_eq!(seen, if shown { &body } else { "****" }, "{header:?}");
+        }
+        assert_eq!(masked_response_body(&StoredRequest::default()), None);
+    }
+
+    #[test]
+    fn what_is_marked_as_base64_and_does_not_decode_is_hidden() {
+        let secret = b64(r#"{"password":"s3cr3t"}"#);
+        let wrapped = format!("{}\r\n{}", &secret[..8], &secret[8..]);
+        let plain = b64(r#"{"theme":"dark"}"#);
+        for (body, shown) in [
+            (secret.as_str(), false),
+            (wrapped.as_str(), false),
+            (r#"{"password":"s3cr3t"}"#, false),
+            ("the password is s3cr3t", false),
+            (plain.as_str(), true),
+            // A copy that was cut inside of three bytes.
+            (&plain[..plain.len() - 3], true),
+            ("", true),
+        ] {
+            let seen = mask_binary_body(body);
+            assert_eq!(seen, if shown { body } else { "****" });
+        }
+    }
+
+    #[test]
+    fn a_body_in_utf_16_is_judged_by_its_text() {
+        use base64::Engine as _;
+        for (text, shown) in [
+            (r#"{"password":"s3cr3t"}"#, false),
+            (r#"{"theme":"dark"}"#, true),
+        ] {
+            let units = || std::iter::once('\u{feff}').chain(text.chars());
+            let units = || units().map(|letter| u16::try_from(u32::from(letter)).unwrap());
+            let little: Vec<u8> = units().flat_map(u16::to_le_bytes).collect();
+            let big: Vec<u8> = units().flat_map(u16::to_be_bytes).collect();
+            for bytes in [little, big] {
+                let body = base64::engine::general_purpose::STANDARD.encode(bytes);
+                let seen = mask_binary_body(&body);
+                assert_eq!(seen, if shown { &body } else { "****" });
+            }
+        }
+    }
+
+    /// The type says that the body is base64, and the store keeps an answer of a type that is no
+    /// text as base64 once more.
+    #[test]
+    fn a_grpc_web_text_body_is_judged_by_the_message_in_it() {
+        use base64::Engine as _;
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let kind = "application/grpc-web-text+proto".to_owned();
+        let headers: Headers = [("Content-Type".to_owned(), kind)].into();
+        let note = b"\0\0\0\0\x07\x0a\x05hello";
+        let secret = b"\0\0\0\0\x18\x0a\x15{\"password\":\"s3cr3t\"}\xff";
+        let pieces = |second: &[u8]| format!("{}{}", encode(note), encode(second));
+        for (text, shown) in [
+            (encode(note), true),
+            (pieces(note), true),
+            (encode(secret), false),
+            (pieces(secret), false),
+            // Its first byte says that it is compressed.
+            (encode(b"\x01\0\0\0\x02\x08\x96"), false),
+            ("no base64 at all!".to_owned(), false),
+        ] {
+            let sent = StoredRequest {
+                request_post_data: Some(text.clone()),
+                request_headers: Some(headers.clone()),
+                ..StoredRequest::default()
+            };
+            let seen = masked_request_body(&sent).unwrap();
+            assert_eq!(seen, if shown { &text } else { "****" });
+            let kept = encode(text.as_bytes());
+            let answered = StoredRequest {
+                response_body: Some(kept.clone()),
+                response_body_base64: Some(true),
+                response_headers: Some(headers.clone()),
+                ..StoredRequest::default()
+            };
+            let seen = masked_response_body(&answered).unwrap();
+            assert_eq!(seen, if shown { &kept } else { "****" }, "{text}");
+        }
     }
 
     #[test]

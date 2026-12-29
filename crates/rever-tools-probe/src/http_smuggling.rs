@@ -32,7 +32,10 @@ use rever_core::traffic::Headers;
 use rever_scope::fence::{is_lab_host, is_loopback_host};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
-use rever_tools_http::{build_spec_ignoring_body, restore_marker, send_raw_until_headers};
+use rever_tools_http::{
+    build_spec_ignoring_body, measured, parse_raw_response, restore_marker, send_raw_until_headers,
+    turned_away, wait_for_site,
+};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -282,12 +285,22 @@ struct ActiveRun {
 /// back end returns at the timeout; a healthy one well before. A back end on
 /// keep-alive never closes the socket, so a wait for that close would time a
 /// healthy request the same as a desynced one. `Err` for a request that did not
-/// go out: the time of a refusal says nothing about the back end.
+/// go out, or that the site had no time for: the time of a refusal says nothing about the back
+/// end.
 fn timed_send(host: &str, port: u16, payload: &str, tls: bool) -> Result<u64, String> {
     let bytes: Vec<u8> = payload.chars().map(|c| c as u8).collect();
+    wait_for_site();
     let start = Instant::now();
-    send_raw_until_headers(host, port, &bytes, tls, RAW_TIMEOUT)?;
-    Ok(u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX))
+    let head = send_raw_until_headers(host, port, &bytes, tls, RAW_TIMEOUT)?;
+    let took = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let answer = parse_raw_response(&head);
+    if turned_away(answer.status, &answer.headers) {
+        return Err(format!(
+            "The site had no time for a request (HTTP {}).",
+            answer.status
+        ));
+    }
+    Ok(took)
 }
 
 /// Run one technique: a control, then the discriminating request twice (a repeat
@@ -390,6 +403,8 @@ impl Tool for HttpSmugglingProbe {
             if want_active && signals.has_proxy_chain() {
                 if should_send_active(&base.url) {
                     for technique in [Technique::ClTe, Technique::TeCl] {
+                        // What is compared belongs to one moment.
+                        let _measured = measured().await;
                         match run_technique(technique, &host, port, &path_and_search, tls) {
                             Ok(run) => runs.push(run),
                             Err(why) => not_tested
@@ -661,6 +676,42 @@ mod tests {
         );
     }
 
+    /// Every check of a scan waits while the site wants a pause, and this one takes the time.
+    #[test]
+    fn a_pause_of_the_site_is_not_in_the_time_of_a_request() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::Arc;
+
+        use rever_scope::site_pause::{Answer, SitePause, now_ms};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = socket.read(&mut [0u8; 2048]);
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        });
+        let site = format!("http://127.0.0.1:{port}/");
+        let pause = Arc::new(SitePause::new(&site));
+        pause.answered(Answer {
+            url: &site,
+            sent_ms: now_ms(),
+            status: 429,
+            retry_after: Some("1"),
+            is_page: false,
+        });
+        let began = Instant::now();
+        // The pause holds for as long as the thread lives.
+        let timed = std::thread::spawn(move || {
+            rever_tools_http::pause_on(pause);
+            let request = build_control_request("127.0.0.1", "/x");
+            timed_send("127.0.0.1", port, &request, false)
+        });
+        let ms = timed.join().unwrap().unwrap();
+        assert!(began.elapsed().as_millis() >= 900, "it did not wait");
+        assert!(ms < 700, "the pause is in the time: {ms} ms");
+    }
+
     /// The answer of the probe for a captured `GET` of `url` behind a proxy.
     async fn probed(url: String) -> (bool, String) {
         let ctx = ToolContext::for_tests();
@@ -703,6 +754,25 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("CL.TE ran with ["), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_of_a_busy_site_is_no_measure_of_the_time() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let _ = socket.read(&mut [0u8; 2048]);
+                let _ = socket.write_all(b"HTTP/1.1 429 Busy\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        let (is_error, text) = probed(format!("http://127.0.0.1:{port}/x")).await;
+        assert!(is_error, "{text}");
+        for technique in ["CL.TE", "TE.CL"] {
+            let said = "was not tested. The site had no time for a request (HTTP 429).";
+            assert!(text.contains(&format!("{technique} {said}")), "{text}");
+        }
     }
 
     #[tokio::test]

@@ -12,13 +12,15 @@ use gpui::{
     AnyElement, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, SharedString,
     Subscription, Window, div, prelude::*, px,
 };
-use rever_core::traffic::{Headers, StoredRequest, TrafficStore};
+use rever_core::call_kind::{CallKind, call_kind};
+use rever_core::traffic::{Headers, StoredRequest, TrafficStore, body_bytes};
+use rever_formats::protobuf_decode::decode_body;
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::text_area::TextArea;
 use rever_ui_kit::theme::ThemeMode;
 use url::Url;
 
-use crate::json_view::JsonView;
+use crate::json_view::{JsonView, parse_json};
 use crate::traffic_list::status_suffix;
 use crate::ui::{MONO, Tokens, button, ghost_button, seg_button, tooltip};
 
@@ -160,6 +162,14 @@ pub fn response_body(data: &StoredRequest) -> ResponseBody<'_> {
     }
 }
 
+/// Whether this is an event stream that had not ended: the capture has its messages only
+/// after that.
+fn is_open_stream(data: &StoredRequest) -> bool {
+    data.status.is_none()
+        && data.completed_at.is_none()
+        && call_kind(data) == Some(CallKind::EventStream)
+}
+
 /// Whether the body tab has more than dashes to show.
 pub fn has_body(data: &StoredRequest) -> bool {
     data.request_post_data
@@ -167,6 +177,7 @@ pub fn has_body(data: &StoredRequest) -> bool {
         .is_some_and(|body| !body.is_empty())
         || data.request_post_data_truncated == Some(true)
         || data.response_body_truncated == Some(true)
+        || is_open_stream(data)
         || !matches!(
             response_body(data),
             ResponseBody::Text(None | Some("")) | ResponseBody::Base64 { chars: 0 }
@@ -196,6 +207,8 @@ pub struct TrafficDetailDrawer {
     /// resets their tree and mode as unmounting does in React.
     request_json: Option<Entity<JsonView>>,
     response_json: Option<Entity<JsonView>>,
+    /// The length of the Base64 the viewer of the request has as its raw text.
+    request_base64: Option<usize>,
     /// The tables of the overview and of the headers tab, made when their tab first
     /// shows them.
     tables: Tables,
@@ -241,6 +254,7 @@ impl TrafficDetailDrawer {
             wanted: Tab::Overview,
             request_json: None,
             response_json: None,
+            request_base64: None,
             tables: Tables::default(),
             note: None,
             lang,
@@ -293,17 +307,41 @@ impl TrafficDetailDrawer {
             && let LoadState::Loaded(data) = &self.state
         {
             let (lang, theme_mode) = (self.lang, self.theme_mode);
-            let mut viewer = |body: Option<&str>, headers: Option<&Headers>| {
-                let body = body.filter(|body| !body.is_empty())?;
-                let content_type = header_value(headers, "content-type");
-                let view = JsonView::raw(body, content_type, lang, theme_mode);
-                Some(cx.new(|_| view))
+            // The viewer of a protobuf body, and of any other with a text to show.
+            let decoded = |stored: Option<&str>, base64: bool, headers| {
+                let stored = stored?;
+                let content_type = header_value(headers, "content-type")?;
+                let bytes = |stored| body_bytes(stored, base64).ok();
+                let fields = decode_body(stored, content_type, bytes)?;
+                let fields = parse_json(&serde_json::to_string(&fields).ok()?, None)?;
+                Some(JsonView::decoded(stored, fields, lang, theme_mode))
             };
-            let sent = data.request_text();
-            self.request_json = viewer(sent.as_deref(), data.request_headers.as_ref());
-            if let ResponseBody::Text(body) = response_body(data) {
-                self.response_json = viewer(body, data.response_headers.as_ref());
-            }
+            let plain = |text: Option<&str>, headers| {
+                let text = text.filter(|text| !text.is_empty())?;
+                let content_type = header_value(headers, "content-type");
+                Some(JsonView::raw(text, content_type, lang, theme_mode))
+            };
+
+            let headers = data.request_headers.as_ref();
+            let stored = data.request_post_data.as_deref();
+            let binary = data.request_post_data_base64 == Some(true);
+            let view = decoded(stored, binary, headers);
+            self.request_base64 = stored.filter(|_| binary && view.is_some()).map(str::len);
+            self.request_json = view
+                .or_else(|| plain(data.request_text().as_deref(), headers))
+                .map(|view| cx.new(|_| view));
+
+            let headers = data.response_headers.as_ref();
+            let stored = data.response_body.as_deref();
+            let view = match response_body(data) {
+                // What stands beside an error is not shown.
+                ResponseBody::Error(_) => None,
+                ResponseBody::Base64 { .. } => decoded(stored, true, headers),
+                ResponseBody::Text(text) => {
+                    decoded(text, false, headers).or_else(|| plain(text, headers))
+                }
+            };
+            self.response_json = view.map(|view| cx.new(|_| view));
         }
         cx.notify();
     }
@@ -426,12 +464,23 @@ impl TrafficDetailDrawer {
         };
         let request_cut = || cut(data.request_post_data_truncated, "detail-request-cut");
         let response_cut = || cut(data.response_body_truncated, "detail-response-cut");
+        // Says over a viewer that a binary body is stored as Base64.
+        let base64 = |chars: usize, selector: &'static str| {
+            let size = self.lang.t("drawer.base64");
+            note_line(size.replace("{n}", &chars.to_string()))
+                .debug_selector(move || selector.into())
+                .mb(px(6.0))
+        };
         // `<BodyBlock>`: the viewer, or a dash when there is no body.
-        let block = |label: &'static str, viewer: &Option<Entity<JsonView>>, cut: Option<Div>| {
+        let block = |label: &'static str,
+                     size: Option<Div>,
+                     viewer: &Option<Entity<JsonView>>,
+                     cut: Option<Div>| {
             let dash = viewer.is_none() && cut.is_none();
             div()
                 .mb(px(14.0))
                 .child(heading(label))
+                .children(size)
                 .children(viewer.clone())
                 .children(cut)
                 .when(dash, |block| block.child(div().opacity(0.5).child("—")))
@@ -445,20 +494,17 @@ impl TrafficDetailDrawer {
                     .text_color(t.theme.status_error)
                     .child(self.lang.t("drawer.error").replace("{error}", error)),
             ),
-            ResponseBody::Base64 { chars } => div().child(response_heading()).child(
-                div()
-                    .mt(px(5.0))
-                    .text_size(px(11.0))
-                    .opacity(0.5)
-                    .child(
-                        self.lang
-                            .t("drawer.base64")
-                            .replace("{n}", &chars.to_string()),
-                    )
-                    .children(response_cut()),
+            ResponseBody::Base64 { chars } => div()
+                .child(response_heading())
+                .child(base64(chars, "detail-base64").children(response_cut()))
+                .children(self.response_json.clone()),
+            ResponseBody::Text(_) if is_open_stream(data) => div().child(response_heading()).child(
+                note_line(self.lang.t("apiScan.messages.open"))
+                    .debug_selector(|| "detail-open-stream".into()),
             ),
             ResponseBody::Text(_) => block(
                 self.lang.t("drawer.responseBody"),
+                None,
                 &self.response_json,
                 response_cut(),
             ),
@@ -466,12 +512,23 @@ impl TrafficDetailDrawer {
         div()
             .child(block(
                 self.lang.t("drawer.requestBody"),
+                self.request_base64
+                    .map(|chars| base64(chars, "detail-request-base64")),
                 &self.request_json,
                 request_cut(),
             ))
             .child(response)
             .into_any_element()
     }
+}
+
+/// A line under the title of a body that says something of it.
+fn note_line(text: impl Into<SharedString>) -> Div {
+    div()
+        .mt(px(5.0))
+        .text_size(px(11.0))
+        .opacity(0.5)
+        .child(text.into())
 }
 
 /// An `<h4>` of the drawer: bold, 12px, 6px above what it titles.
@@ -1039,6 +1096,184 @@ mod tests {
             assert!(drawer.response_json.is_none());
         });
         assert!(cx.debug_bounds("json-pretty").is_none());
+    }
+
+    /// Field 1 with the value 150, and the same in a gRPC frame with its trailer.
+    const MESSAGE: &str = "CJYB";
+    const FRAMED: &str = "AAAAAAMIlgGAAAAAD2dycGMtc3RhdHVzOjANCg==";
+
+    /// What the Copy button of the last viewer on screen gives.
+    fn copied(cx: &mut VisualTestContext) -> String {
+        click("json-copy", cx);
+        let item = cx.read_from_clipboard().expect("a copy");
+        item.text().expect("a text")
+    }
+
+    #[gpui::test]
+    fn protobuf_answer_is_decoded_under_the_line_of_its_size(cx: &mut TestAppContext) {
+        let patch = RequestPatch {
+            request_post_data: None,
+            response_headers: Some(headers(&[("content-type", "application/grpc-web+proto")])),
+            response_body: Some(FRAMED.into()),
+            response_body_base64: Some(true),
+            ..json_exchange()
+        };
+        let (_drawer, _, cx) = open(Some(patch), cx);
+        click("body", cx);
+        let tree = cx.debug_bounds("json-tree").expect("the tree is open");
+        let size = cx.debug_bounds("detail-base64").expect("its size");
+        let buttons = cx.debug_bounds("json-copy").expect("the buttons");
+        let note = cx.debug_bounds("json-decoded").expect("the note");
+        assert!(size.bottom() <= buttons.top() && buttons.bottom() <= note.top());
+        assert!(note.bottom() <= tree.top());
+        let copy: serde_json::Value = serde_json::from_str(&copied(cx)).unwrap();
+        assert_eq!(copy["frames"][0]["fields"]["#1"]["value"], 150);
+        assert_eq!(copy["frames"][1]["trailerText"], "grpc-status:0\r\n");
+        // Raw is what is stored, the Base64 of which the line speaks.
+        click("json-raw-toggle", cx);
+        assert_eq!(copied(cx), FRAMED);
+        assert!(cx.debug_bounds("detail-base64").is_some());
+        assert!(cx.debug_bounds("json-decoded").is_none());
+        // The buttons did not move when the note went.
+        let after = cx.debug_bounds("json-copy").expect("the buttons");
+        assert_eq!(after.origin, buttons.origin);
+    }
+
+    #[gpui::test]
+    fn other_binary_answer_has_only_the_line_of_its_size(cx: &mut TestAppContext) {
+        let patch = RequestPatch {
+            request_post_data: None,
+            response_headers: Some(headers(&[("content-type", "application/pdf")])),
+            response_body: Some(MESSAGE.into()),
+            response_body_base64: Some(true),
+            ..json_exchange()
+        };
+        let (_drawer, _, cx) = open(Some(patch), cx);
+        click("body", cx);
+        assert!(cx.debug_bounds("detail-base64").is_some());
+        assert!(cx.debug_bounds("json-raw").is_none());
+        assert!(cx.debug_bounds("json-tree").is_none());
+    }
+
+    #[gpui::test]
+    fn protobuf_request_shows_its_fields(cx: &mut TestAppContext) {
+        // Bytes that are text are stored as text and all others as base64.
+        for (body, base64, value) in [("\u{8}\u{1}", None, 1), (MESSAGE, Some(true), 150)] {
+            let patch = RequestPatch {
+                request_headers: Some(headers(&[("Content-Type", "application/x-protobuf")])),
+                request_post_data: Some(body.into()),
+                request_post_data_base64: base64,
+                response_body: None,
+                ..json_exchange()
+            };
+            let (_drawer, _, cx) = open(Some(patch), cx);
+            click("body", cx);
+            let copy: serde_json::Value = serde_json::from_str(&copied(cx)).unwrap();
+            assert_eq!(copy["frames"][0]["fields"]["#1"]["value"], value);
+            click("json-raw-toggle", cx);
+            assert_eq!(copied(cx), body);
+            let size = cx.debug_bounds("detail-request-base64");
+            assert_eq!(size.is_some(), base64.is_some());
+        }
+    }
+
+    #[gpui::test]
+    fn short_text_that_is_a_message_by_chance_can_still_be_read(cx: &mut TestAppContext) {
+        let protobuf = || Some(headers(&[("content-type", "application/x-protobuf")]));
+        for text in ["error", "hi", "00"] {
+            let empty = || RequestPatch {
+                request_post_data: None,
+                response_body: None,
+                ..json_exchange()
+            };
+            let request = RequestPatch {
+                request_headers: protobuf(),
+                request_post_data: Some(text.into()),
+                ..empty()
+            };
+            let response = RequestPatch {
+                response_headers: protobuf(),
+                response_body: Some(text.into()),
+                ..empty()
+            };
+            for patch in [request, response] {
+                let (_drawer, _, cx) = open(Some(patch), cx);
+                click("body", cx);
+                assert!(copied(cx).contains("\"frames\""));
+                click("json-raw-toggle", cx);
+                assert_eq!(copied(cx), text);
+                assert!(cx.debug_bounds("json-raw").is_some());
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn request_that_only_says_it_is_protobuf_shows_its_text(cx: &mut TestAppContext) {
+        // The second one is a byte that is no text: it shows as before, and not as Base64.
+        for (body, base64) in [("no message", None), ("/w==", Some(true))] {
+            let patch = RequestPatch {
+                request_headers: Some(headers(&[("Content-Type", "application/x-protobuf")])),
+                request_post_data: Some(body.into()),
+                request_post_data_base64: base64,
+                response_body: None,
+                ..json_exchange()
+            };
+            let (_drawer, _, cx) = open(Some(patch), cx);
+            click("body", cx);
+            assert!(cx.debug_bounds("json-raw").is_some());
+            assert!(cx.debug_bounds("json-pretty").is_none());
+            assert!(cx.debug_bounds("detail-request-base64").is_none());
+        }
+    }
+
+    /// An `EventSource` whose answer has not ended, as the capture has it.
+    fn open_stream(accept: &str) -> RequestPatch {
+        RequestPatch {
+            method: Some("GET".into()),
+            resource_type: Some("XHR".into()),
+            status: None,
+            request_headers: Some(headers(&[("Accept", accept)])),
+            request_post_data: None,
+            response_headers: None,
+            response_body: None,
+            ..json_exchange()
+        }
+    }
+
+    #[gpui::test]
+    fn open_event_stream_says_when_its_messages_can_be_read(cx: &mut TestAppContext) {
+        let (drawer, _, cx) = open(Some(open_stream("text/event-stream")), cx);
+        // It has something to say, so the tab stays when the user opens it from another row.
+        drawer.update(cx, |drawer, cx| drawer.keep_tab(Tab::Body, cx));
+        cx.run_until_parked();
+        assert_eq!(drawer.read_with(cx, |drawer, _| drawer.tab), Tab::Body);
+        assert!(cx.debug_bounds("detail-open-stream").is_some());
+    }
+
+    #[gpui::test]
+    fn other_request_on_its_way_shows_a_dash(cx: &mut TestAppContext) {
+        let (_drawer, _, cx) = open(Some(open_stream("*/*")), cx);
+        click("body", cx);
+        assert!(cx.debug_bounds("detail-open-stream").is_none());
+    }
+
+    #[gpui::test]
+    fn ended_event_stream_opens_as_text_with_a_tree_a_click_away(cx: &mut TestAppContext) {
+        let patch = RequestPatch {
+            response_headers: Some(headers(&[("content-type", "text/event-stream")])),
+            response_body: Some("data: {\"n\":1}\n\ndata: [DONE]\n\n".into()),
+            ..open_stream("text/event-stream")
+        };
+        let patch = RequestPatch {
+            status: Some(200),
+            ..patch
+        };
+        let (_drawer, _, cx) = open(Some(patch), cx);
+        click("body", cx);
+        assert!(cx.debug_bounds("detail-open-stream").is_none());
+        assert_eq!(copied(cx), "data: {\"n\":1}\n\ndata: [DONE]\n\n");
+        click("json-pretty", cx);
+        assert!(cx.debug_bounds("json-tree").is_some());
     }
 
     #[gpui::test]

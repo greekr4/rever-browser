@@ -501,8 +501,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn only_the_agent_that_opened_the_tab_and_says_who_it_is_gets_a_part() {
         let tab = OneTab::new().await;
-        tab.look(AgentId::LEGACY, json!({})).await;
-        let click = json!({ "ref": "r1" });
+        let seen = tab.look(AgentId::LEGACY, json!({})).await;
+        let (_, lamp) = seen.split_once("\"Desk lamp\" [ref=").unwrap();
+        let click = json!({ "ref": lamp.split(']').next() });
         let answer = tab.by(AgentId::LEGACY, &BrowserClick, click.clone()).await;
         assert!(!is_part(&answer));
         tab.look("one", json!({})).await;
