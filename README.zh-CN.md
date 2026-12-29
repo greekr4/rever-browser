@@ -24,7 +24,7 @@
 Rever 是一款桌面浏览器，会记录标签页发出的每个请求。它提供两种扫描。
 
 - **API Scan**：代替你操作网站，把访问到的每个 API 整理成地图，包括点击或输入后才会发出的调用。对不属于你的网站，会修改数据的请求只记录，从不发送。扫描结束后会打开报告，找到的 API 可以导出为命令行工具。
-- **安全检查（Red Team）**：检查网站有没有安全漏洞，并把发现的问题写成报告。强度较高的检测只针对本机（loopback）和靶场主机。对于已验证归你所有的主机，每次扫描开始前应用都会先询问，你同意后才会运行。
+- **安全检查（Red Team）**：检查网站有没有安全漏洞，并把发现的问题写成报告。强度较高的检测只针对本机（loopback）和靶场主机。对于已验证归你所有的主机，每次扫描开始前应用都会先询问，你同意后才会运行。每条发现旁都有一个按钮，可把它复制成交给编程智能体的修复任务。
 
 API 地图（API Map）列出网站调用的所有接口。在 Repeater 中可以修改请求并发送，再查看响应。
 
@@ -68,10 +68,17 @@ Rever 会在新标签页中打开一份 HTML 报告。报告分别统计读取�
 Scan 面板中的 **Export CLI** 会保存 `api.json`，其中每个接口对应一条命令，由应用自带的可执行文件 `rever` 运行。也可以让你的 AI 智能体根据 `api.json` 编写一个命令行工具。同时还会保存 `openapi.json`，以 OpenAPI 3.1 格式描述同一套 API。
 
 ```bash
+alias rever='"/Applications/Rever Browser.app/Contents/MacOS/rever"'
 rever api call api.json get-w-restphp-v1-search-title --q Rust --limit 3
 ```
 
-`rever api diff <旧> <新>` 会显示两次导出之间的变化。
+不扫描也可以。在 Chrome 的网络面板中把请求保存为 HAR 文件，一条命令就能生成同样的命令行工具：
+
+```bash
+rever api export capture.har
+```
+
+`rever api check api.json` 只调用读取类命令，并告诉你哪些命令的响应和以前不一样了。`rever api diff <旧> <新>` 会显示两次导出之间的变化。`rever api diff openapi.json api.json` 会列出导出结果中没有写进该网站 OpenAPI 文件的调用。
 
 ### 翻译一句话时，Google 翻译会发送什么？
 
