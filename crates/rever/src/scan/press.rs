@@ -11,8 +11,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rever_control_server::as_tool_call;
+use rever_scope::site_pause::SitePause;
 use rever_tools_api::caller::{AgentId, as_own_agent};
 use rever_tools_api::tool::{ToolContext, ToolRegistry};
+use rever_tools_browser::browser::{OUTDATED, TICKS};
 use rever_tools_browser::explore_ledger::{
     self, Unsent, is_cross, page_key, takes_away, takes_back, uncounted, without_count,
 };
@@ -89,12 +91,16 @@ pub(crate) struct PressJob {
     pub(super) walks: bool,
     /// A presser was on the page before.
     pub(super) again: bool,
+    /// What takes something back waits: the scan still walks through its other pages.
+    pub(super) first_round: bool,
     /// What it writes into a field for a text.
     pub(super) text: String,
     /// It presses what changes the language of the site, which is this one.
     pub(super) language: Option<String>,
     /// It only looks at the page.
     pub(super) glance: bool,
+    /// It does nothing with the page while the site wants a pause.
+    pub(super) pause: Arc<SitePause>,
 }
 
 /// The tab a presser works in.
@@ -103,6 +109,8 @@ pub(super) trait Hands {
     fn call(&self, tool: &str, args: Value) -> Result<String, String>;
     /// The ref of a control in the last snapshot of the tab.
     fn find(&self, label: &str) -> Option<String>;
+    /// The control that a ref stands for in that snapshot.
+    fn label(&self, r: &str) -> Option<String>;
     /// Whether that snapshot was of the page the presser is there for.
     fn on_page(&self) -> bool;
     /// The controls of the page that nobody pressed and nobody was sent for.
@@ -220,6 +228,10 @@ impl Hands for ScanTab {
 
     fn find(&self, label: &str) -> Option<String> {
         self.share.ref_shown(self.tab, label)
+    }
+
+    fn label(&self, r: &str) -> Option<String> {
+        self.share.label_shown(self.tab, r)
     }
 
     fn on_page(&self) -> bool {
@@ -433,7 +445,7 @@ impl Presser {
             tab: job.tab,
             page: page_key(&job.url),
             own_site: job.own_site,
-            first: job.walks && !job.again,
+            first: job.walks && job.first_round,
             context,
         };
         Self::with_hands(job, hands, wake)
@@ -1022,8 +1034,47 @@ impl Worker<'_> {
         }
     }
 
-    /// Call a tool of the scan on the tab, and tell the scan as a model's session does.
-    fn call(&self, tool: &str, mut args: Value) -> Result<String, String> {
+    /// Call a tool of the scan on the tab.
+    fn call(&self, tool: &str, args: Value) -> Result<String, String> {
+        match args["ref"].as_str() {
+            None => self.tell_and_call(tool, args),
+            Some(r) => self.on_ref(r, |r| {
+                let mut args = args.clone();
+                args["ref"] = json!(r);
+                self.tell_and_call(tool, args)
+            }),
+        }
+    }
+
+    /// `call` with the ref `r`. The page can change after the snapshot that `r` is of: then it
+    /// is called once more, with what has the same name in a new one.
+    fn on_ref(
+        &self,
+        r: &str,
+        call: impl Fn(&str) -> Result<String, String>,
+    ) -> Result<String, String> {
+        let label = self.hands.label(r);
+        let mut said = call(r);
+        // A clock does not count any more, and in the next snapshot it has another name.
+        if said.as_ref().is_err_and(|error| error.contains(TICKS)) {
+            said = call(r);
+        }
+        if !said.as_ref().is_err_and(|error| error.contains(OUTDATED)) {
+            return said;
+        }
+        self.look();
+        match label.and_then(|label| self.hands.find(&label)) {
+            Some(r) => call(&r),
+            None => said,
+        }
+    }
+
+    /// Call the tool, and tell the scan as a model's session does.
+    fn tell_and_call(&self, tool: &str, mut args: Value) -> Result<String, String> {
+        // A look at the page asks the site for nothing.
+        if tool != "browser_snapshot" {
+            self.job.pause.wait(|| self.stopped());
+        }
         if self.stopped() {
             return Err("the scan was stopped".to_owned());
         }
@@ -1287,6 +1338,7 @@ impl Worker<'_> {
     /// Do one of the [`GESTURES`] and see what came of it. False when the page has nothing for
     /// it.
     fn gesture(&mut self, label: &str) -> bool {
+        self.job.pause.wait(|| self.stopped());
         if self.stopped() {
             return false;
         }
@@ -1583,13 +1635,16 @@ impl Worker<'_> {
     /// The options of the list `r`. None for a control that is no list of the browser's own.
     fn options(&self, r: &str) -> Vec<String> {
         // No option has this name, and the answer names those there are.
-        let args = json!({
-            "tab": format!("t{}", self.job.tab), "ref": r, "values": ["\u{1}"],
-        });
+        let ask = |r: &str| {
+            let args = json!({
+                "tab": format!("t{}", self.job.tab), "ref": r, "values": ["\u{1}"],
+            });
+            self.hands.call("browser_select_option", args)
+        };
         if self.stopped() {
             return Vec::new();
         }
-        let said = self.hands.call("browser_select_option", args).err();
+        let said = self.on_ref(r, ask).err();
         let said = said.unwrap_or_default();
         let options = said
             .split_once("options: ")
@@ -1602,7 +1657,7 @@ impl Worker<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use super::*;
 
@@ -1650,6 +1705,12 @@ mod tests {
         layer: Option<(&'static str, Option<&'static str>)>,
         /// The controls after which it speaks another language, and the one that puts that back.
         languages: Option<(&'static str, &'static str)>,
+        /// How many calls its page changes before, so that their refs are refused.
+        moves: Cell<usize>,
+        /// What changes there is a clock in the names. The same ref works from then on, and no
+        /// later snapshot has the names of the first one.
+        ticks: bool,
+        pause: Arc<SitePause>,
     }
 
     #[derive(Default)]
@@ -1685,26 +1746,34 @@ mod tests {
                 suggests: false,
                 languages: None,
                 layer: None,
+                moves: Cell::new(0),
+                ticks: false,
+                pause: Arc::new(SitePause::new("https://b.test/")),
             }
         }
 
-        fn work(&self, open: &[(&str, Option<&str>)]) -> (Vec<String>, Vec<String>) {
+        fn job(&self, open: &[(&str, Option<&str>)]) -> PressJob {
             let open = open.iter().map(|(label, after)| Open {
                 label: (*label).to_owned(),
                 after: after.map(str::to_owned),
             });
-            let job = PressJob {
+            PressJob {
                 tab: 3,
                 url: "https://b.test/list".to_owned(),
                 open: open.collect(),
                 own_site: self.opens.is_some(),
                 walks: self.walks,
                 again: false,
+                first_round: true,
                 text: "rever test".to_owned(),
                 language: None,
                 glance: false,
-            };
-            let missed = press(self, &job, &self.stop, &|_| ());
+                pause: self.pause.clone(),
+            }
+        }
+
+        fn work(&self, open: &[(&str, Option<&str>)]) -> (Vec<String>, Vec<String>) {
+            let missed = press(self, &self.job(open), &self.stop, &|_| ());
             (std::mem::take(&mut self.state.borrow_mut().done), missed)
         }
     }
@@ -1715,6 +1784,12 @@ mod tests {
             assert_eq!(args["tab"], "t3");
             let name = args["ref"].as_str().and_then(|r| r[1..].parse().ok());
             let name = name.map(|at: usize| self.controls[at]);
+            if name.is_some() && self.moves.get() > 0 {
+                self.moves.set(self.moves.get() - 1);
+                state.done.push("refused".to_owned());
+                let clock = if self.ticks { TICKS } else { "" };
+                return Err(format!("ref \"r0\" {OUTDATED}: its row changed. {clock}"));
+            }
             match tool {
                 "browser_snapshot" => {
                     let shown = self.controls.iter().filter(|(label, after, _)| {
@@ -1726,7 +1801,8 @@ mod tests {
                     if !shown.is_empty() || state.away {
                         state.shown = shown;
                     }
-                    if state.away {
+                    let ticked = self.ticks && state.done.iter().any(|did| did == "refused");
+                    if state.away || ticked {
                         state.shown.clear();
                     }
                 }
@@ -1758,9 +1834,20 @@ mod tests {
         }
 
         fn find(&self, label: &str) -> Option<String> {
-            let shown = self.state.borrow().shown.contains(&label);
-            let at = self.controls.iter().position(|control| control.0 == label);
+            let state = self.state.borrow();
+            let mut named = (0..self.controls.len()).filter(|&at| self.controls[at].0 == label);
+            // Where its page changed, the last one of a name took the place of the first.
+            let at = match state.done.iter().any(|did| did == "refused") {
+                true => named.last(),
+                false => named.next(),
+            };
+            let shown = state.shown.contains(&label);
             at.filter(|_| shown).map(|at| format!("r{at}"))
+        }
+
+        fn label(&self, r: &str) -> Option<String> {
+            let at: usize = r[1..].parse().ok()?;
+            Some(self.controls[at].0.to_owned())
         }
 
         fn on_page(&self) -> bool {
@@ -1945,6 +2032,33 @@ mod tests {
     const EXPORT: &str = "menuitem \"Export\"";
     const AS_FILE: &str = "button \"As a file\"";
     const OTHER: &str = "button \"Other\"";
+
+    #[test]
+    fn a_press_that_the_page_was_ahead_of_is_done_once_more_and_not_a_third_time() {
+        for (moves, did) in [(1, &["refused", OTHER][..]), (2, &["refused", "refused"])] {
+            let site = Site::of(&[(OTHER, None, false)]);
+            site.moves.set(moves);
+            let (done, _) = site.work(&[(OTHER, None)]);
+            assert_eq!(done, did);
+        }
+    }
+
+    #[test]
+    fn a_control_with_a_clock_in_its_name_is_pressed_by_the_same_ref() {
+        let mut site = Site::of(&[(OTHER, None, false)]);
+        site.moves.set(1);
+        site.ticks = true;
+        assert_eq!(site.work(&[(OTHER, None)]).0, ["refused", OTHER]);
+    }
+
+    #[test]
+    fn the_options_of_a_list_are_asked_for_once_more_when_the_page_changed() {
+        const LIST: &str = "combobox \"State\"";
+        let site = Site::of(&[(LIST, None, false)]);
+        site.moves.set(1);
+        let (done, _) = site.work(&[(LIST, None)]);
+        assert_eq!(done, ["refused", "combobox \"State\" with [\"Open\"]"]);
+    }
 
     #[test]
     fn one_that_walks_finds_the_controls_itself_and_ends_on_its_page() {
@@ -2559,13 +2673,114 @@ mod tests {
                 own_site: false,
                 walks: true,
                 again: false,
+                first_round: true,
                 text: String::new(),
                 language: None,
                 glance,
+                pause: site.pause.clone(),
             };
             press(&site, &job, &site.stop, &|_| ());
             let did = std::mem::take(&mut site.state.borrow_mut().done);
             assert_eq!(did.iter().filter(|did| *did == MENU).count(), presses);
+        }
+    }
+
+    /// Lets the site of `pause` want one of `secs`.
+    fn begin(pause: &SitePause, secs: &str) {
+        pause.answered(rever_scope::site_pause::Answer {
+            url: "https://b.test/list",
+            sent_ms: rever_scope::site_pause::now_ms(),
+            status: 429,
+            retry_after: Some(secs),
+            is_page: false,
+        });
+        assert!(pause.is_on());
+    }
+
+    #[test]
+    fn nothing_is_pressed_while_the_site_wants_a_pause() {
+        let open = [(MENU, None)];
+        let site = Site::of(&[(MENU, None, false)]);
+        begin(&site.pause, "1");
+        let since = std::time::Instant::now();
+        assert_eq!(site.work(&open).0, [MENU]);
+        assert!(since.elapsed() > Duration::from_millis(900));
+
+        // Nor a gesture, and a stop ends the wait at once.
+        let mut site = Site::of(&[(OTHER, Some(GESTURES[0]), false)]);
+        site.walks = true;
+        begin(&site.pause, "60");
+        let since = std::time::Instant::now();
+        std::thread::scope(|threads| {
+            let stop = &site.stop;
+            threads.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                stop.store(true, Ordering::Relaxed);
+            });
+            let job = PressJob {
+                tab: 3,
+                url: "https://b.test/list".to_owned(),
+                open: Vec::new(),
+                own_site: false,
+                walks: true,
+                again: false,
+                first_round: true,
+                text: String::new(),
+                language: None,
+                glance: false,
+                pause: site.pause.clone(),
+            };
+            press(&site, &job, stop, &|_| ());
+        });
+        assert!(since.elapsed() < Duration::from_secs(9));
+        assert_eq!(site.state.borrow().done, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_press_held_by_a_pause_goes_once_to_what_has_its_name_afterwards() {
+        let site = Site::of(&[(OTHER, None, false), (OTHER, None, false)]);
+        site.moves.set(1);
+        begin(&site.pause, "1");
+        let clicks = RefCell::new(Vec::new());
+        let job = site.job(&[(OTHER, None)]);
+        press(&site, &job, &site.stop, &|event| match event {
+            AgentEvent::ToolCall(_, input) => {
+                let command = input["command"].as_str().unwrap_or_default();
+                if command.contains("browser_click") {
+                    let r = ["r0", "r1"].into_iter().find(|r| command.contains(r));
+                    clicks.borrow_mut().push((r, site.pause.is_on()));
+                }
+            }
+            // The site wants another pause before the second try.
+            AgentEvent::ToolResult(_, text) if text.contains(OUTDATED) => begin(&site.pause, "1"),
+            _ => (),
+        });
+        assert_eq!(clicks.take(), [(Some("r0"), false), (Some("r1"), false)]);
+        assert_eq!(site.state.borrow().done, ["refused", OTHER]);
+    }
+
+    #[test]
+    fn a_presser_that_comes_back_makes_no_gestures() {
+        for (again, makes) in [(false, true), (true, false)] {
+            let mut site = Site::of(&[(OTHER, Some(GESTURES[0]), false)]);
+            site.walks = true;
+            let job = PressJob {
+                tab: 3,
+                url: "https://b.test/list".to_owned(),
+                open: Vec::new(),
+                own_site: false,
+                walks: true,
+                again,
+                first_round: true,
+                text: String::new(),
+                language: None,
+                glance: false,
+                pause: site.pause.clone(),
+            };
+            press(&site, &job, &site.stop, &|_| ());
+            let did = std::mem::take(&mut site.state.borrow_mut().done);
+            let made = did.iter().any(|did| GESTURES.contains(&did.as_str()));
+            assert_eq!(made, makes, "{did:?}");
         }
     }
 
@@ -2584,9 +2799,11 @@ mod tests {
             own_site: false,
             walks: false,
             again: false,
+            first_round: true,
             text: String::new(),
             language: None,
             glance: false,
+            pause: site.pause.clone(),
         };
         press(&site, &job, &AtomicBool::new(false), &|event| {
             told.borrow_mut().push(event);

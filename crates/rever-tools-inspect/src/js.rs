@@ -2,6 +2,7 @@
 //! what the TypeScript printed: UTF-16 lengths, `JSON.stringify` number
 //! formatting, truthiness, `String(value)`, and Node's lenient `Buffer.from`.
 
+pub(crate) use rever_formats::protobuf_decode::base64_bytes;
 use serde_json::{Map, Value};
 
 /// JavaScript's `\s` as a regex class: Rust's differs by U+FEFF (JS only) and
@@ -209,34 +210,6 @@ pub(crate) fn js_join<'a>(
         })
         .collect();
     parts.join(separator)
-}
-
-/// `Buffer.from(text, 'base64')` (and `'base64url'`, which Node decodes the
-/// same way): both alphabets, characters outside them skipped, decoding
-/// stopped at the first `=`. It never fails. Node reads only the low byte of
-/// each code unit, so a non-ASCII character counts as whatever that byte is.
-pub(crate) fn base64_bytes(units: impl IntoIterator<Item = u16>) -> Vec<u8> {
-    let mut out = Vec::new();
-    let (mut bits, mut pending) = (0u32, 0u32);
-    for unit in units {
-        let c = unit as u8;
-        let sextet = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' => break,
-            _ => continue,
-        };
-        bits = (bits << 6) | u32::from(sextet);
-        pending += 6;
-        if pending >= 8 {
-            pending -= 8;
-            out.push((bits >> pending) as u8);
-        }
-    }
-    out
 }
 
 /// `Buffer.from(text, 'hex')`: whole pairs up to the first one that is not

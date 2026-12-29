@@ -10,6 +10,7 @@ tokio::task_local! {
     static EXTERNAL: bool;
     static AGENT: AgentId;
     static ACTING: ();
+    static SAVED_STEPS: ();
 }
 
 /// Which outside agent made a call, as revb derived it for its agent session (see
@@ -79,6 +80,33 @@ pub async fn as_own_agent<T>(agent: AgentId, call: impl Future<Output = T>) -> T
 /// `None` for the app itself (a macro, a workflow).
 pub fn sender() -> Option<AgentId> {
     agent().or_else(|| AGENT.try_with(Clone::clone).ok())
+}
+
+/// Run `call` as the steps of a saved macro. The refs they name were counted from r1 on each
+/// page, whoever runs them ([`holder`]).
+pub async fn as_saved_steps<T>(call: impl Future<Output = T>) -> T {
+    SAVED_STEPS.scope((), call).await
+}
+
+/// Whose refs the running call gives and uses: those of its [`sender`]. The steps of a macro
+/// that an agent of the user runs have the app's own, so that they never pass for refs the
+/// agent got itself.
+pub fn holder() -> Option<AgentId> {
+    let saved = SAVED_STEPS.try_with(|_| ()).is_ok();
+    sender().filter(|who| !saved || works_for_scan(Some(who)))
+}
+
+/// Whether the running call is a step of a saved macro with the refs of the app itself.
+pub fn in_saved_steps() -> bool {
+    SAVED_STEPS.try_with(|_| ()).is_ok() && holder().is_none()
+}
+
+/// Whether the refs that the running call gets go on from page to page, and are judged when it uses
+/// them. That is so for an outside agent and for the agent of the app's chat: the user works in the
+/// same page between two of their calls. The refs of the app itself and of a scan start at r1 on
+/// each page.
+pub fn keeps_refs() -> bool {
+    !works_for_scan(holder().as_ref())
 }
 
 /// The outside agent the running call came from; `None` for the app's own callers.
@@ -242,6 +270,36 @@ mod tests {
         let forged = AgentId::from_wire(Some("pid:900001:7"));
         assert!(!as_external_agent(forged, async { is_scans() }).await);
         assert!(works_for_scan(Some(&AgentId::own("?"))));
+    }
+
+    #[tokio::test]
+    async fn the_steps_of_a_macro_have_the_refs_of_the_app_and_not_of_the_agent_that_runs_it() {
+        add_scan_session(900_011, Some(7));
+        let [chat, session] = ["pid:900012:7", "pid:900011:7"].map(AgentId::own);
+        let holders = async { (holder(), as_saved_steps(async { holder() }).await) };
+        let outside = AgentId::from_wire(Some("pid:42:7"));
+        let seen = as_external_agent(outside.clone(), holders).await;
+        assert_eq!(seen, (Some(outside), None));
+        for (who, in_steps) in [(chat, None), (session.clone(), Some(session))] {
+            let holders = async { (holder(), as_saved_steps(async { holder() }).await) };
+            let seen = as_own_agent(who.clone(), holders).await;
+            assert_eq!(seen, (Some(who), in_steps));
+        }
+        assert_eq!(holder(), None);
+    }
+
+    #[tokio::test]
+    async fn only_the_refs_an_agent_of_the_user_got_itself_are_kept() {
+        add_scan_session(900_021, Some(7));
+        let seen = || async { (keeps_refs(), in_saved_steps()) };
+        let both = || async { [seen().await, as_saved_steps(seen()).await] };
+        let outside = AgentId::from_wire(Some("pid:42:7"));
+        let agent = [(true, false), (false, true)];
+        assert_eq!(as_external_agent(outside, both()).await, agent);
+        let [chat, session] = ["pid:900022:7", "pid:900021:7"].map(AgentId::own);
+        assert_eq!(as_own_agent(chat, both()).await, agent);
+        assert_eq!(as_own_agent(session, both()).await, [(false, false); 2]);
+        assert_eq!(both().await, [(false, false), (false, true)]);
     }
 
     #[tokio::test]

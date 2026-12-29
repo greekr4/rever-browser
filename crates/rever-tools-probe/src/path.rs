@@ -36,12 +36,12 @@ const LFI_TEMPLATES: &[&str] = &[
 /// A probed path is interesting when its response differs from the app's
 /// "absent" baseline (a random nonexistent path) — surfacing an authed 400 or a
 /// proxy 403 on an unlinked endpoint, not just 2xx. Falls back to the plain
-/// 2xx/3xx heuristic when the baseline probe itself failed.
+/// 2xx/3xx heuristic when the baseline probe itself failed. A 429 is no answer about a path.
 pub fn is_interesting_status(status: u64, baseline_status: u64) -> bool {
-    if status == 0 {
+    if matches!(status, 0 | 429) {
         return false;
     }
-    if baseline_status > 0 {
+    if !matches!(baseline_status, 0 | 429) {
         return status != baseline_status;
     }
     (200..400).contains(&status) && status != 301 && status != 302
@@ -310,8 +310,15 @@ mod tests {
 
     /// The sweep also asks the base for a path that is not there, to compare the others with.
     #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide rules; a test runtime has one thread, so nothing else waits on it"
+    )]
     async fn a_base_that_is_kept_out_is_not_asked_for_the_measure_either() {
         use rever_scope::scope_rules::{ScopeRules, clear_rules, set_rules};
+        let _rules = crate::evidence::RULES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // A host no other test of this process sends to.
         set_rules(ScopeRules {
             include: Vec::new(),
@@ -356,6 +363,13 @@ mod tests {
         assert!(is_interesting_status(400, 404));
         assert!(!is_interesting_status(404, 404));
         assert!(!is_interesting_status(0, 404));
+    }
+
+    #[test]
+    fn a_site_that_is_busy_says_nothing_about_a_path() {
+        assert!(!is_interesting_status(429, 404));
+        assert!(!is_interesting_status(404, 429));
+        assert!(is_interesting_status(200, 429));
     }
 
     #[test]

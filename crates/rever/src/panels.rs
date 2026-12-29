@@ -10,6 +10,7 @@ use gpui::{App, ClipboardItem, Context, Entity, Task, prelude::*};
 use rever_core::address::address_or_search;
 use rever_core::traffic::{StoredRequest, TrafficStore};
 use rever_formats::console_format::EvalReply;
+use rever_tools_api::caller::as_saved_steps;
 use rever_tools_api::tool::{TabInfo, TabOwner};
 use rever_ui_apimap::api_map_panel::{ApiMapEvent, ApiMapPanel, MapView};
 use rever_ui_client::{ClientHost, ClientPanel, ClientStore, ShelfFiles};
@@ -760,7 +761,8 @@ impl WorkflowHost for WorkflowTools {
                 cwd: Some(cwd.to_string_lossy().into_owned()),
                 ..RunOptions::default()
             };
-            runtime.block_on(run_workflow(&context, &steps, &mut report, &options))
+            let run = run_workflow(&context, &steps, &mut report, &options);
+            runtime.block_on(as_saved_steps(run))
         });
         cx.spawn(async move |cx| {
             while let Some(step) = seen.next().await {
@@ -791,7 +793,8 @@ impl WorkflowHost for WorkflowTools {
             let mut report = |node| {
                 let _ = progress.unbounded_send(node);
             };
-            runtime.block_on(executor::run_pipeline(&context, &nodes, &mut report));
+            let run = executor::run_pipeline(&context, &nodes, &mut report);
+            runtime.block_on(as_saved_steps(run));
         });
         cx.spawn(async move |cx| {
             while let Some(node) = seen.next().await {

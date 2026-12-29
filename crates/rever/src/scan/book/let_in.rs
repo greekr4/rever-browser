@@ -164,6 +164,25 @@ fn says_no(answer: &Value) -> bool {
     has_error(fields) || fields.iter().any(no)
 }
 
+/// Whether an answer with errors lists something else beside them, so a part was done all the
+/// same: `{"invited":[{"id":5}],"errors":[{"message":"no"}]}`.
+fn did_a_part(answer: &Value) -> bool {
+    let Value::Object(fields) = answer else {
+        return false;
+    };
+    let mut rest = fields.clone();
+    let errors = rest.remove("errors");
+    // `"fields":["email"]` says where the error is.
+    let is_done = |(name, value): (&String, &Value)| {
+        let mut items = value.as_array().into_iter().flatten();
+        items.any(|item| item.is_object() || item.is_number() || kind_of_id(name).0)
+    };
+    let errors = errors.as_ref().and_then(Value::as_array);
+    errors.is_some_and(|errors| !errors.is_empty())
+        && rest.iter().any(is_done)
+        && !says_no(&Value::Object(rest))
+}
+
 fn scalar(value: &Value) -> Option<String> {
     match value {
         Value::String(text) if !text.is_empty() => Some(text.clone()),
@@ -257,8 +276,7 @@ impl Sharing {
     /// for it in the address (`/groups/7/invitations`), or the only id of a thing in its body or
     /// in its answer.
     fn thing(&self) -> Option<Thing> {
-        let before = self.parts.iter().position(|(part, _)| lets_in(part));
-        let before = &self.parts[..before.unwrap_or(0)];
+        let before = self.start();
         for (at, (id, is_id)) in before.iter().enumerate().rev() {
             if !is_id {
                 continue;
@@ -280,6 +298,20 @@ impl Sharing {
         })
     }
 
+    /// Every thing that its texts name by an id.
+    fn named(&self) -> impl Iterator<Item = Thing> {
+        let texts = [&self.body, &self.query, &self.answer];
+        let texts = texts.into_iter().flatten();
+        texts.flat_map(|text| things_in(text))
+    }
+
+    /// Its address up to the first word that says that it lets somebody in, where the thing
+    /// stands.
+    fn start(&self) -> &[(String, bool)] {
+        let first = self.parts.iter().position(|(part, _)| lets_in(part));
+        &self.parts[..first.unwrap_or(0)]
+    }
+
     /// Its address from the last word on that says that it lets somebody in: what stands before
     /// that word can be the thing.
     fn end(&self) -> &[(String, bool)] {
@@ -296,9 +328,12 @@ impl Sharing {
         };
         // A sign-up asks first whether a name is free: `/member/check-id`, `/member/idcheck`.
         let checks = |part: &str| words_of(part).iter().any(|word| word.ends_with("check"));
-        let mut parts = self.parts.iter();
+        // `/register/7/members`: one with an id in front of what lets somebody in is a thing.
+        // `/members/signup/7/join` is a step of a sign-up.
+        let is_thing = |at: usize| self.start().get(at + 1).is_some_and(|(_, is_id)| *is_id);
+        let mut parts = self.parts.iter().enumerate();
         let mut end = self.end().iter();
-        if parts.any(|(part, is_id)| !is_id && says(part))
+        if parts.any(|(at, (part, is_id))| !is_id && says(part) && !is_thing(at))
             || end.any(|(part, is_id)| !is_id && checks(part))
         {
             return true;
@@ -376,11 +411,20 @@ impl LetIn {
         let mut open = Vec::new();
         for call in calls.iter().filter(|call| !call.signs_in()) {
             let answer = call.answer.as_deref().and_then(read);
-            if answer.as_ref().is_some_and(says_no) {
+            let in_part = answer.as_ref().is_some_and(did_a_part);
+            if !in_part && answer.as_ref().is_some_and(says_no) {
                 continue;
             }
             let Some(thing) = call.thing() else {
-                open.push(call);
+                // What nobody knows to be done says nothing about the rest of the site, but
+                // somebody can be in what it names now.
+                if in_part {
+                    for thing in call.named() {
+                        found.things.entry(thing).or_default();
+                    }
+                } else {
+                    open.push(call);
+                }
                 continue;
             };
             if let Some(answer) = answer {
@@ -388,7 +432,8 @@ impl LetIn {
                 marks_in(&answer, "", &mut marks);
                 made.push((marks, thing.clone()));
             }
-            *found.things.entry(thing).or_default() |= call.theirs || call.names_them;
+            // Somebody was let in, and the errors can be about the second user.
+            *found.things.entry(thing).or_default() |= !in_part && (call.theirs || call.names_them);
         }
         for call in open {
             match made.iter().find(|(marks, _)| call.takes_up(marks)) {
@@ -398,8 +443,7 @@ impl LetIn {
                 }
                 // Who sends something gives themselves no right, but can say what they are in.
                 None if call.theirs => {
-                    let texts = [&call.body, &call.query, &call.answer];
-                    for thing in texts.into_iter().flatten().flat_map(|text| things_in(text)) {
+                    for thing in call.named() {
                         found.things.entry(thing).or_default();
                     }
                     found.untold |= call.takes_up_any();
@@ -882,6 +926,23 @@ mod tests {
     }
 
     #[test]
+    fn a_cash_register_is_a_thing_and_no_sign_up() {
+        for (path, body, signs_in) in [
+            ("api/register/7/members", "", false),
+            ("api/cash-registers/7/settings/members", "", false),
+            ("api/register/7/members", r#"{"password":"x"}"#, true),
+            ("api/members/register", "", true),
+            ("api/members/register/7", "", true),
+            ("api/members/signup/7/join", "", true),
+            ("api/register/invitations/7", "", true),
+        ] {
+            assert_eq!(call(path, body, "").signs_in(), signs_in, "{path} {body}");
+        }
+        assert!(lets_in_with("api/register/7/members", 200, "", ""));
+        assert!(!lets_in_with("api/register/members", 200, "", ""));
+    }
+
+    #[test]
     fn a_number_is_the_same_thing_only_for_its_kind() {
         for id in ["10000007", "00000000-0000-0000-0000-000000000007"] {
             let let_in = LetIn::of(&[call(&format!("api/groups/{id}/invitations"), "", "")]);
@@ -976,6 +1037,42 @@ mod tests {
             let said = lets_in_with(path, status, to, answer);
             assert_eq!(said, lets_in, "{status} {to} {answer}");
         }
+    }
+
+    #[test]
+    fn a_call_that_was_done_in_part_leaves_it_open_who_was_let_in() {
+        let of_group = "api/groups/7/invitations";
+        let with_errors = |rest: &str| format!(r#"{{"errors":[{{"message":"no"}}],{rest}}}"#);
+        for (path, rest, foreign) in [
+            (of_group, r#""invited":[{"id":5}]"#, Foreign::Unknown),
+            (of_group, r#""invited":[5]"#, Foreign::Unknown),
+            (of_group, r#""member_ids":["k5"]"#, Foreign::Unknown),
+            // It says nowhere that something was done, or that it was not.
+            (of_group, r#""invited":[]"#, Foreign::Yes),
+            (of_group, r#""fields":["email"]"#, Foreign::Yes),
+            (of_group, r#""ok":false,"rows":[{"id":5}]"#, Foreign::Yes),
+            (of_group, r#""error":"no","rows":[{"id":5}]"#, Foreign::Yes),
+            // Nobody knows what somebody was let into.
+            ("api/invite", r#""invited":[{"name":"bo"}]"#, Foreign::Yes),
+            // It names the group beside the invitation, and says nothing about the others.
+            (
+                "api/invite",
+                r#""invited":[{"id":31,"group_id":7}]"#,
+                Foreign::Unknown,
+            ),
+        ] {
+            let said = of_groups(&[call(path, "", &with_errors(rest))]);
+            assert_eq!(said, [foreign, Foreign::Yes], "{path} {rest}");
+        }
+        let refused = call(of_group, "", r#"{"error":"no","fields":["email"]}"#);
+        assert_eq!(of_groups(&[refused]), [Foreign::Yes; 2]);
+        // The second user takes up what came to them all the same.
+        let invited = with_errors(r#""invitations":[{"id":31}]"#);
+        let taken_up = [
+            call(of_group, "", &invited),
+            call("api/invitations/31/accept", "", ""),
+        ];
+        assert_eq!(of_groups(&taken_up), [Foreign::No, Foreign::Yes]);
     }
 
     #[test]

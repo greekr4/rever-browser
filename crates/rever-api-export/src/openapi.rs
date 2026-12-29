@@ -14,7 +14,7 @@ use crate::bundle::{ApiBundle, ApiEndpoint, JsonType, SentWith};
 /// The version of the standard the document follows.
 const OPENAPI: &str = "3.1.0";
 /// The methods a path of the standard has a place for.
-const METHODS: [&str; 8] = [
+pub(crate) const METHODS: [&str; 8] = [
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
 ];
 

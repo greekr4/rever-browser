@@ -10,6 +10,11 @@ pub fn fix_hint(id: &str) -> Option<&'static str> {
         "access_control" => {
             "Ask who may come in at the place that answers, and not by the text of the path in front of it. When a rule has to look at the path, let it look at the one that the router found: in one case, decoded and without extra slashes and dots. Refuse what no rule knows. Send the same address in the other spelling again: it must be refused like the first one."
         }
+        // No check of its own: what a session means by `access_control`. The check of that name
+        // asks for a refused address in other spellings.
+        "missing_right" => {
+            "Check the role or the right of the signed-in user on the server, in the handler that reads or changes the data. A button that is hidden in the page is no check. Send the same call as a user without that right again: it must get a 403 and change nothing."
+        }
         "idor" => {
             "Compare the owner of the object with the signed-in user on the server, in the query that loads it. An id that is hard to guess is no check. Ask for the same object with the session of another user again: it must get a 403 or a 404."
         }

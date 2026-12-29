@@ -17,10 +17,11 @@ use rever_analysis::triggered_requests::{ActionWindows, MAX_TRIGGERED, format_tr
 use rever_core::traffic::StoredRequest;
 use rever_scope::fence::{OwnSiteScan, own_site_scan};
 use rever_scope::scope::scope_block_for_url;
+pub use rever_snapshot::snapshot::{OUTDATED, TICKS};
 use rever_snapshot::snapshot::{
     PageError, RefEntry, SnapshotOptions, SnapshotResult, SnapshotStats, selector_secret,
 };
-use rever_tools_api::caller::{AgentId, is_external};
+use rever_tools_api::caller::{self, AgentId, is_external};
 use rever_tools_api::handoff::ControlState;
 use rever_tools_api::tool::{
     BoxFuture, Browser, LoadState, OUTSIDE_URL_REFUSAL, TabInfo, TabOwner, TabRef, Tool,
@@ -35,7 +36,7 @@ use crate::explore_ledger::{ActionClaim, Called, Outcome, refusal};
 use crate::explore_share::{ExploreShare, Held};
 use crate::gestures::{
     Settle, click_ref, click_ref_in, click_ref_with, click_selector, described, drag_ref,
-    draw_on_ref, hold_ref, hover_ref, hover_selector, navigate_history_in, press_ref_in,
+    draw_on_ref, entry, hold_ref, hover_ref, hover_selector, navigate_history_in, press_ref_in,
     ref_element, refuse_secret_focus, scroll_in, snapshotter, snapshotter_for, type_ref,
     type_ref_in, type_selector, upload_to_ref, wait_for_settle_in,
 };
@@ -171,6 +172,17 @@ pub(crate) async fn snapshot_after_in(
     Ok(snapshot_reporting(ctx, tab, action_result, after).await?.0)
 }
 
+/// Whether the running caller gets refs that are judged when it uses them
+/// ([`SnapshotOptions::kept`]). An outside agent and the agent of the app's chat do
+/// ([`caller::keeps_refs`]), with a tab and without one. The app itself does not: the steps of a
+/// macro count the refs of each page from r1.
+/// shortcut: the sessions of a scan do not either. In its tabs a ref is refused when it is used
+/// and does not say any more what it said ([`SnapshotOptions::steady`]). The sessions of a Red
+/// Team scan have r1 again in each snapshot, and nothing judges those.
+fn keeps_refs(worker: bool) -> bool {
+    !worker && caller::keeps_refs()
+}
+
 /// Why there is no snapshot of a page that did not come. An action that went on to a slow
 /// page was done: a macro then goes on to its next step, which may wait for that page.
 fn no_page(action_result: &str, missing: Missing) -> Result<String, String> {
@@ -258,7 +270,7 @@ async fn snapshot_reporting(
             unrolled: worker
                 && tab.is_some_and(|tab| ctx.state::<ExploreShare>().looks_below(tab.number)),
             steady: worker,
-            kept: reader.is_some(),
+            kept: keeps_refs(worker),
             ..SnapshotOptions::default()
         };
         // Before the page is read: what ends in between may be missing in the snapshot.
@@ -460,7 +472,9 @@ async fn marked_tree(
     })
 }
 
-/// What an exploring scan said about pressing a ref of a tab.
+/// What an exploring scan said about pressing a ref of a tab. It goes by the last outline, as the
+/// words of [`NEVER_PRESSED`] and [`scan_refusal`] do. The press itself is refused when the
+/// element says something else by then ([`SnapshotOptions::steady`]).
 enum Gate {
     /// No scan shares, or it does not track this press: go ahead.
     Free,
@@ -741,7 +755,7 @@ tool!(
             unrolled: args.opt_bool("belowFold").unwrap_or(false),
             settled: state.as_ref().is_some_and(settled),
             steady: worker,
-            kept: reader.is_some(),
+            kept: keeps_refs(worker),
         };
         let snap = snapshotter_for(ctx, tab.as_ref().map(|tab| tab.number))
             .take_snapshot(browser.as_ref(), opts)
@@ -1090,7 +1104,7 @@ gesture_tool!(
     BrowserClick,
     ToolDef::new(
         "browser_click",
-        "Click the element of a ref from the latest browser_snapshot: scrolls it into view, then sends a real mouse press at its center. With `tab` the press is sent from script. Pass human=true on a site that blocks robots. Returns a fresh snapshot of the page the click led to — DO NOT call browser_snapshot afterwards; older refs are stale. Refs are per tab: pass the `tab` of the snapshot.",
+        "Click the element of a ref from the latest browser_snapshot: scrolls it into view, then sends a real mouse press at its center. With `tab` the press is sent from script. Pass human=true on a site that blocks robots. Returns a fresh snapshot of the page the click led to — DO NOT call browser_snapshot afterwards; the answer says which older refs still work. Refs are per tab: pass the `tab` of the snapshot.",
         schema(
             json!({
                 "ref": req("string", "Element ref from browser_snapshot, e.g. \"r12\""),
@@ -1181,7 +1195,7 @@ gesture_tool!(
     BrowserHover,
     ToolDef::new(
         "browser_hover",
-        "Move the real pointer onto the element of a ref from the latest browser_snapshot WITHOUT clicking, to open menus and tooltips that show on hover. Scrolls it into view first. With `tab` the move is sent from script, and what only a CSS :hover rule shows stays closed: select the tab and leave out `tab` for that. Returns a fresh snapshot with what the hover revealed; older refs are stale. Refs are per tab: pass the `tab` of the snapshot.",
+        "Move the real pointer onto the element of a ref from the latest browser_snapshot WITHOUT clicking, to open menus and tooltips that show on hover. Scrolls it into view first. With `tab` the move is sent from script, and what only a CSS :hover rule shows stays closed: select the tab and leave out `tab` for that. Returns a fresh snapshot with what the hover revealed; the answer says which older refs still work. Refs are per tab: pass the `tab` of the snapshot.",
         schema(
             json!({
                 "ref": req("string", "Element ref from browser_snapshot, e.g. \"r12\""),
@@ -1213,7 +1227,7 @@ gesture_tool!(
     BrowserType,
     ToolDef::new(
         "browser_type",
-        "Click the field of a ref from the latest browser_snapshot and type the text key by key, as a person does. submit=true presses Enter after it. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards; older refs are stale. Refs are per tab: pass the `tab` of the snapshot. There the text is set in one step and replaces what the field holds; without `tab` it is typed beside it.",
+        "Click the field of a ref from the latest browser_snapshot and type the text key by key, as a person does. submit=true presses Enter after it. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards; the answer says which older refs still work. Refs are per tab: pass the `tab` of the snapshot. There the text is set in one step and replaces what the field holds; without `tab` it is typed beside it.",
         schema(
             json!({
                 "ref": req("string", "Element ref from browser_snapshot, e.g. \"r7\""),
@@ -1331,6 +1345,7 @@ gesture_tool!(
         let r = args.str("ref");
         let delta_y = args.opt_number("deltaY").unwrap_or(0.0);
         let held = crate::gestures::hold_tab(ctx, None).await?;
+        // Not judged: nothing is pressed, and what a list shows changes as it scrolls.
         let top = snapshotter(ctx)
             .scroll_ref_by(ctx.browser.as_ref(), r, delta_y)
             .await?;
@@ -1913,6 +1928,7 @@ gesture_tool!(
         }
         let held = crate::gestures::hold_tab(ctx, tab.as_ref().map(|tab| tab.key)).await?;
         let Some(tab) = tab else {
+            entry(ctx, r).await?;
             let picked = snapshotter(ctx)
                 .select_ref(ctx.browser.as_ref(), r, &values)
                 .await?;
@@ -2741,7 +2757,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn triggered_requests_leave_out_a_held_tab_for_outside_callers_only() {
         let (browser, ctx) = context(FakeBrowser::new());
-        snapshot(&browser, &ctx).await;
+        rever_tools_api::caller::as_external(snapshot(&browser, &ctx)).await;
         let xhr = |id: &str, url: &str, held: bool| RequestPatch {
             request_id: id.to_owned(),
             url: Some(url.to_owned()),
@@ -4120,13 +4136,17 @@ mod tests {
                 tabs[at].agent = Some(agent_tag("claude", false, mine));
             }
         }
+        let look = call(&BrowserSnapshot, &ctx, json!({ "tab": "t12" }));
+        let outline = rever_tools_api::caller::as_external(look).await.unwrap();
+        let (_, r) = outline.split_once("[ref=").unwrap();
+        let r = r.split(']').next().unwrap();
         browser.close_after_lists(1, 1);
-        let args = json!({ "tab": "t12", "ref": "r1" });
+        let args = json!({ "tab": "t12", "ref": r });
         let pressed = rever_tools_api::caller::as_external(call(&BrowserClick, &ctx, args)).await;
         assert!(
             pressed
                 .as_ref()
-                .is_ok_and(|text| text.starts_with("clicked r1")),
+                .is_ok_and(|text| text.starts_with(&format!("clicked {r}"))),
             "{pressed:?}"
         );
         assert_eq!(browser.tabs.lock().unwrap().len(), 2);
@@ -4728,7 +4748,7 @@ mod tests {
 
         // A text field: both checks run and the text goes in.
         let (browser, ctx) = context(FakeBrowser::new());
-        snapshot(&browser, &ctx).await;
+        as_external(snapshot(&browser, &ctx)).await;
         let args = json!({ "ref": "r1", "text": "red shoes" });
         let text = as_external(call(&BrowserType, &ctx, args)).await.unwrap();
         assert_eq!(parts(&text).0, "typed into r1");
@@ -4737,7 +4757,7 @@ mod tests {
 
         // The named element is a password field: refused before the pointer moves.
         let (browser, ctx) = context(FakeBrowser::new());
-        snapshot(&browser, &ctx).await;
+        as_external(snapshot(&browser, &ctx)).await;
         queue(&browser, vec![json!({ "ok": "password" })]);
         let args = json!({ "ref": "r1", "text": "hunter22" });
         let refused = as_external(call(&BrowserType, &ctx, args.clone())).await;
@@ -4761,7 +4781,7 @@ mod tests {
 
         // The same through a ref: named element, its point, the focus, then the check.
         let (browser, ctx) = context(FakeBrowser::new());
-        snapshot(&browser, &ctx).await;
+        as_external(snapshot(&browser, &ctx)).await;
         queue(
             &browser,
             vec![
@@ -4800,7 +4820,7 @@ mod tests {
 
         // A background tab sets the named element's value: that element is checked.
         let (_, [one, _], ctx) = background_tabs();
-        call(&BrowserSnapshot, &ctx, json!({ "tab": 1 }))
+        as_external(call(&BrowserSnapshot, &ctx, json!({ "tab": 1 })))
             .await
             .unwrap();
         queue(&one, vec![json!({ "ok": "password" })]);

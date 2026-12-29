@@ -620,12 +620,12 @@ fn asks_to_sign_in(site: &str, endpoint: &ApiEndpoint, answer: &Answer) -> bool 
             .any(|kind| body.contains(&format!("type={kind}")))
 }
 
-/// Whether `address` reads as a place to sign in at, by a word of its host or its path that
-/// the `own` address of the call does not have. The query often names the page to go back to.
+/// Whether `address` reads as a place to sign in or up at, by a word of its host or its path
+/// that the `own` address of the call does not have. Its query often names the way back.
 fn is_sign_in_address(address: &str, own: &str) -> bool {
     let words = |address: &str| -> Vec<String> {
         let place = address.split(['?', '#']).next().unwrap_or_default();
-        place.split(['/', '.', ':']).map(reads_as).collect()
+        place.split(['/', '.', ':', ';']).map(reads_as).collect()
     };
     let own = words(own);
     words(address).iter().any(|word| {
@@ -633,7 +633,16 @@ fn is_sign_in_address(address: &str, own: &str) -> bool {
             || word.contains("signin")
             || matches!(
                 word.as_str(),
-                "logon" | "sso" | "auth" | "oauth" | "oauth2" | "authorize" | "authenticate"
+                "logon"
+                    | "signup"
+                    | "register"
+                    | "registration"
+                    | "sso"
+                    | "auth"
+                    | "oauth"
+                    | "oauth2"
+                    | "authorize"
+                    | "authenticate"
             );
         signs_in && !own.contains(word)
     })
@@ -835,9 +844,11 @@ mod tests {
             "HTTP 200. The answer is no JSON, and the export has no names of it, so only its status was compared"
         );
         assert_eq!(judged("<input type=password>").result, Found::SignedOut);
-        let page = only(read("get-login", "/login", &[]));
-        let judged = judge(SITE, &page, &answer(200, "<input type=password>"), &[], &[]);
-        assert_eq!(judged.result, Found::SameStatus);
+        for path in ["/login", "/register"] {
+            let page = only(read("get-page", path, &[]));
+            let judged = judge(SITE, &page, &answer(200, "<input type=password>"), &[], &[]);
+            assert_eq!(judged.result, Found::SameStatus, "{path}");
+        }
         // Only the start of a very long answer is read, and that is no JSON.
         let long = Answer {
             cut: true,
@@ -880,6 +891,12 @@ mod tests {
     )]
     #[case::to_another_host(302, "", Some("https://login.sso.test/start"), true)]
     #[case::by_a_path(302, "", Some("/users/sign_in"), true)]
+    #[case::to_sign_up(302, "", Some("https://a.test/signup?next=/items"), true)]
+    #[case::to_sign_up_in_two_words(200, "<p>Join us</p>", Some("/users/sign-up"), true)]
+    #[case::to_sign_up_with_a_session(302, "", Some("/signup;jsessionid=AB12"), true)]
+    #[case::to_register(302, "", Some("https://a.test/register"), true)]
+    #[case::to_a_registration(200, "<p>Join us</p>", Some("/registration"), true)]
+    #[case::a_word_that_begins_like_it(302, "", Some("https://a.test/registers/7"), false)]
     #[case::a_page_with_a_password(200, "\n<!DOCTYPE html><input TYPE='password'>", None, true)]
     #[case::another_page(200, "<p>Welcome</p>", None, false)]
     #[case::a_redirect_to_another_page(200, "<p>Moved</p>", Some("https://a.test/v2/items"), false)]
@@ -907,15 +924,18 @@ mod tests {
 
     #[test]
     fn an_address_that_always_named_a_sign_in_says_nothing_of_one() {
-        let endpoint = only(read("get-auth-me", "/auth/me", &["id"]));
-        let answer = Answer {
-            led_to: Some("https://a.test/auth/me/".to_owned()),
-            ..answer(200, "<p>gone</p>")
-        };
-        assert_eq!(
-            judge(SITE, &endpoint, &answer, &[], &[]).result,
-            Found::NamesMissing
-        );
+        for path in ["/auth/me", "/register"] {
+            let endpoint = only(read("get-it", path, &["id"]));
+            let answer = Answer {
+                led_to: Some(format!("{SITE}{path}/")),
+                ..answer(200, "<p>gone</p>")
+            };
+            assert_eq!(
+                judge(SITE, &endpoint, &answer, &[], &[]).result,
+                Found::NamesMissing,
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -1157,9 +1177,11 @@ mod tests {
                 "/items",
             ]
         );
-        let doubt = "it may write (GET): its address or an input has a word of a write, such as delete. --only asks it";
+        let clear =
+            "it may write (GET): its address or an input has a word of a write, such as delete";
+        let doubt = &*format!("{clear}. --only asks it");
         let why: Vec<&str> = report.commands.iter().map(|it| it.why.as_str()).collect();
-        assert_eq!(why[..6], [doubt; 6]);
+        assert_eq!(why[..6], [doubt, doubt, doubt, clear, doubt, doubt]);
         assert_eq!(
             why[6..10],
             [
@@ -1189,8 +1211,13 @@ mod tests {
     #[rstest]
     #[case::a_page_with_a_form("/portfolio/create", true)]
     #[case::a_word_of_the_second_list("/items/archive", true)]
-    #[case::a_joined_word("/orders/cancelled", true)]
+    #[case::a_state("/orders/cancelled", true)]
+    #[case::a_state("/removed", true)]
+    #[case::a_state_in_spanish("/pedidos/cancelados", true)]
     #[case::a_write("/account/delete", false)]
+    #[case::a_write_that_begins_a_word("/deleteuser", false)]
+    #[case::a_write_that_ends_a_word("/userdelete", false)]
+    #[case::a_write_in_the_middle_of_a_word("/userdeleteall", false)]
     #[tokio::test]
     async fn a_command_that_the_user_names_is_asked_in_doubt(
         #[case] path: &str,
@@ -1209,12 +1236,17 @@ mod tests {
     async fn a_redirect_of_a_command_that_the_user_names_is_judged_strictly() {
         let (address, asked) = site(&[
             ("/inbox", "302 Found\r\nLocation: /inbox/clear\r\n\r\n"),
+            ("/me", "302 Found\r\nLocation: /userdeleteall\r\n\r\n"),
             ("/old", "301 Moved\r\nLocation: /items\r\n\r\n"),
             ("/items", "200 OK\r\n\r\n[]"),
         ])
         .await;
         let mut lines = Vec::new();
-        for (only, path) in [("get-inbox", "/inbox"), ("get-old", "/old")] {
+        for (only, path) in [
+            ("get-inbox", "/inbox"),
+            ("get-me", "/me"),
+            ("get-old", "/old"),
+        ] {
             let bundle = bundle_with(&address, vec![endpoint(only, "GET", path)]);
             let runner = Runner::new(bundle, Credentials::None, Arc::new(Verified));
             let report = check(runner, &Record::new(), Some(only), |_| {}).await;
@@ -1222,11 +1254,14 @@ mod tests {
         }
         assert_eq!(
             *asked.lock().expect("not poisoned"),
-            ["/inbox", "/old", "/items"]
+            ["/inbox", "/me", "/old", "/items"]
         );
         assert_eq!(
-            lines[0],
-            "cannot tell     get-inbox  HTTP 302, was 200. It leads to /inbox/clear, which may write, so the check stopped there"
+            lines[..2],
+            [
+                "cannot tell     get-inbox  HTTP 302, was 200. It leads to /inbox/clear, which may write, so the check stopped there",
+                "cannot tell     get-me  HTTP 302, was 200. It leads to /userdeleteall, which may write, so the check stopped there",
+            ]
         );
     }
 

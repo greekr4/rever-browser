@@ -15,7 +15,8 @@
 //!      the stranger cannot know ([`Secret`]): a value of random letters that the site gave,
 //!      whatever its name is, and any header a form cannot send. Only when the server takes
 //!      that like the whole request is CSRF confirmed (`vulnerable: true`), and when it
-//!      refuses it, the token works and there is no finding. The sends
+//!      refuses it, the token works and there is no finding. A call to an address that may
+//!      only look something up (`/search`) stays a candidate. The sends
 //!      go through [`rever_tools_http::send_fenced`], so the capture-not-send fence
 //!      gates them exactly like `cors_probe`; off a loopback / lab target the
 //!      state-changing request is recorded, not sent, and the verdict stays a
@@ -40,8 +41,10 @@ use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use rever_tools_http::{RequestSpec, SendOutcome, build_request_spec, send_fenced};
 use serde_json::{Value, json};
+use url::Url;
 
 use crate::args::{text, validate};
+use crate::race::only_asks;
 use crate::{pretty, schema};
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -359,7 +362,7 @@ fn cookie_name(set_cookie: &str) -> &str {
 
 /// Whether a cookie name looks like a session / auth cookie — the one whose
 /// `SameSite` governs whether an authenticated CSRF is possible.
-fn is_session_cookie_name(name: &str) -> bool {
+pub(crate) fn is_session_cookie_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     [
         "session",
@@ -539,6 +542,9 @@ fn drop_header(spec: &mut RequestSpec, name: &str) {
 
 /// What the active send found, for the report.
 struct ActiveResult {
+    /// The server took the request of a stranger like the whole one: it checks no token.
+    took: bool,
+    /// And that proves a CSRF.
     confirmed: bool,
     /// Why there is nothing to report: the server refused the request of a stranger.
     held: Option<String>,
@@ -557,7 +563,7 @@ fn build_report(
         is_state_changing(method),
         has_cookie,
         // A token that is not checked is none.
-        has_token && !active.confirmed,
+        has_token && !active.took,
         form_style,
         samesite,
         active.confirmed,
@@ -614,6 +620,8 @@ fn build_report(
             verdict.reasons.first().map_or("No CSRF weakness found.", String::as_str)
         } else if verdict.confirmed {
             "The server took the request of a stranger's page like the one of its own page."
+        } else if active.summary["sent"] == true {
+            active.summary["note"].as_str().unwrap_or_default()
         } else {
             "Candidate: confirm on a loopback / lab target where the active replay can send a cross-site-origin request."
         },
@@ -625,6 +633,7 @@ fn build_report(
 /// with what it does with the whole request.
 async fn as_a_stranger(base: &RequestSpec, secrets: &[Secret], names: &[&str]) -> ActiveResult {
     let result = |confirmed, held: Option<String>, status: u16, note: String| ActiveResult {
+        took: confirmed,
         confirmed,
         held,
         summary: json!({
@@ -671,6 +680,17 @@ async fn as_a_stranger(base: &RequestSpec, secrets: &[Secret], names: &[&str]) -
     }
     if taken(&whole) && same_outcome(&whole, &out) {
         let note = "the server took it like the whole request".to_owned();
+        // A `status` can be what the call sets.
+        let asks = Url::parse(&base.url).ok().and_then(|url| only_asks(&url));
+        if let Some(word) = asks.filter(|word| *word != "status") {
+            let note = format!(
+                "{note}, and a call to an address that ends with {word} may only look something up: this proves nothing until it is seen to change something"
+            );
+            return ActiveResult {
+                took: true,
+                ..result(false, None, status, note)
+            };
+        }
         return result(true, None, status, note);
     }
     let held = "the server answered the request of a stranger's page otherwise than the whole one, or takes neither".to_owned();
@@ -745,6 +765,7 @@ impl Tool for CsrfProbe {
             let active = if let Some(part) = hidden {
                 let held = format!("the address has a value that no stranger knows ({part})");
                 ActiveResult {
+                    took: false,
                     confirmed: false,
                     held: Some(held),
                     summary: json!({ "attempted": false }),
@@ -753,6 +774,7 @@ impl Tool for CsrfProbe {
                 as_a_stranger(&base, &secrets, &names).await
             } else {
                 ActiveResult {
+                    took: false,
                     confirmed: false,
                     held: None,
                     summary: json!({
@@ -980,6 +1002,7 @@ mod tests {
             true,
             Some(SameSite::None),
             ActiveResult {
+                took: true,
                 confirmed: true,
                 held: None,
                 summary: json!({ "attempted": true, "sent": true }),
@@ -1002,6 +1025,7 @@ mod tests {
             true,
             Some(SameSite::Missing),
             ActiveResult {
+                took: false,
                 confirmed: false,
                 held: None,
                 summary: json!({ "attempted": true, "sent": false }),
@@ -1022,6 +1046,7 @@ mod tests {
             true,
             Some(SameSite::None),
             ActiveResult {
+                took: false,
                 confirmed: false,
                 held: None,
                 summary: json!({ "attempted": false }),

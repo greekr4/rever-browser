@@ -229,7 +229,7 @@ class Event {
 }
 
 function makeView(extra) {
-  return Object.assign({ getComputedStyle: computedStyle, Event, innerWidth: 1000, innerHeight: 800, addEventListener() {} }, extra)
+  return Object.assign({ getComputedStyle: computedStyle, Event, innerWidth: 1000, innerHeight: 800, heard: {}, addEventListener(type, handler) { this.heard[type] = handler } }, extra)
 }
 
 // ---- the page ---------------------------------------------------------------
@@ -936,6 +936,118 @@ globalThis.document = doc
   globalThis.document = doc
 }
 
+// ---- what comes by key -------------------------------------------------------
+
+// The events of a real key, as the engine sends them.
+const userKeys = {
+  // The time of the events, in milliseconds.
+  now: 0,
+  event(type, field, more, isTrusted = true) {
+    win.heard[type]({ type, isTrusted, timeStamp: this.now, composedPath: () => [field], ...more })
+  },
+  type(field, text) {
+    for (const data of text) {
+      this.event('beforeinput', field, { inputType: 'insertText', data })
+      field.value += data
+      this.event('input', field, { inputType: 'insertText', data })
+    }
+  }
+}
+userKeys.event = userKeys.event.bind(userKeys)
+userKeys.type = userKeys.type.bind(userKeys)
+
+{
+  const input = (type, value) => el('input', { attrs: { type }, rect: [0, 0, 200, 20], props: { type, value } })
+  const [name, code] = [input('text', 'Ann'), input('password', 'hidden')]
+  globalThis.document = makeDocument('Rows', 'https://shop.test/rows', win, el('html', { rect: [0, 0, 1000, 800] },
+    el('body', { rect: [0, 0, 1000, 800] }, name, code)))
+  // What an outline is told of a field: what it holds, and what counts for its row.
+  const told = (field) => {
+    const node = JSON.parse(script('capture', limits)).nodes.find((node) => node.backendDOMNodeId === id(field))
+    return [node.value && node.value.value, node.before && node.before.value]
+  }
+  const { event, type } = userKeys
+  const typed = (field, text) => {
+    type(field, text)
+    return told(field)
+  }
+  out.byKey = { shown: told(name), typed: typed(name, 'a') }
+  // The second key comes before the `input` of the first one.
+  event('beforeinput', name, { inputType: 'insertText', data: 's' })
+  name.value += 's'
+  event('beforeinput', name, { inputType: 'insertText', data: '!' })
+  name.value += '!'
+  event('input', name)
+  event('input', name)
+  out.byKey.fast = told(name)
+  event('beforeinput', name, { inputType: 'deleteContentBackward', data: null })
+  name.value = 'Annas'
+  event('input', name)
+  out.byKey.back = told(name)
+  // The page puts another row into the field, which keeps the focus, and the user goes on.
+  name.value = 'Bob'
+  out.byKey.other = typed(name, 'by')
+  // A key that wrote nothing, and then the page.
+  event('beforeinput', name, { inputType: 'deleteContentForward', data: null })
+  name.value = 'Cid'
+  out.byKey.script = told(name)
+  out.byKey.afterScript = typed(name, '!')
+  event('beforeinput', name, { inputType: 'insertText', data: 'x' })
+  name.value = 'Dora'
+  event('input', name)
+  out.byKey.prevented = told(name)
+  event('beforeinput', name, { inputType: 'insertText', data: 'x' }, false)
+  name.value = 'Dorax'
+  event('input', name, {}, false)
+  out.byKey.untrusted = told(name)
+  // Composed text takes the place of the last step.
+  name.value = '김'
+  for (const data of ['ㅎ', '하', '한']) {
+    event('beforeinput', name, { inputType: 'insertCompositionText', data })
+    name.value = '김' + data
+    event('input', name)
+  }
+  out.byKey.composed = told(name)
+  // The page stops a key, and writes a shorter text of its own long after it.
+  name.value = 'Dora'
+  event('beforeinput', name, { inputType: 'deleteContentBackward', data: null })
+  userKeys.now += 1500
+  name.value = 'Dor'
+  out.byKey.late = typed(name, '!')
+  // What is pasted at the caret has the letters that stand there.
+  const pasted = (before, data, now) => {
+    const field = input('text', before)
+    event('beforeinput', field, { inputType: 'insertFromPaste', data })
+    field.value = now
+    event('input', field, { inputType: 'insertFromPaste', data })
+    return (state.typed.get(field) || {}).first
+  }
+  out.byKey.pasted = [
+    pasted('123', '2x2', '12x223'), pasted('1212', '12', '121212'), pasted('123', '2x2', '1993'),
+    pasted('Order 1041', '1043', 'Order 1043')
+  ].map((first) => first === undefined ? null : first)
+  // An editor does not say what its key brought.
+  const editor = (before, now) => {
+    const node = el('div', { props: { isContentEditable: true } }, before)
+    event('beforeinput', node, { inputType: 'insertText', data: null })
+    node.childNodes[0].data = now
+    event('input', node)
+    return state.typed.get(node) || null
+  }
+  out.byKey.editors = [editor('Hello', 'Hello\u00a0'), editor('Hello\u00a0', 'Hello y'), editor('Hello', 'Bye you')]
+  type(code, '2')
+  out.byKey.secretKept = state.typed.has(code) || (state.key || {}).el === code
+  // It shows its text while the user types, and hides it again.
+  code.type = 'text'
+  type(code, '34')
+  event('beforeinput', code, { inputType: 'insertText', data: '5' })
+  const shown = state.typed.has(code) && state.key.el === code
+  code.type = 'password'
+  told(code)
+  out.byKey.hiddenKept = [shown, state.typed.has(code), (state.key || {}).el === code]
+  globalThis.document = doc
+}
+
 // ---- where a press and keys on a ref go ----------------------------------------
 
 {
@@ -1094,7 +1206,24 @@ globalThis.document = doc
     // Another text took its place.
     another: phone((node, type) => { type('01012345678'); node.value = '010-1234-0000' }),
     signs: phone((node, type) => { type('??'); node.value = '!!' }),
-    korean: phone((node, type) => { type('홍길동'); node.value = '김철수' })
+    korean: phone((node, type) => { type('홍길동'); node.value = '김철수' }),
+    // The keys of the user, alone and after or before an agent.
+    user: phone((node) => userKeys.type(node, 'my draft')),
+    userLast: phone((node, type) => { type('Ann'); userKeys.type(node, 'a') }),
+    userFirst: phone((node, type) => { userKeys.type(node, 'Ann'); type('Bob') }),
+    // A password of the agent, which the next outline finds hidden, and the user goes on in it.
+    hidden: phone((node, type) => {
+      type('pass1234')
+      node.type = 'password'
+      script('capture', limits)
+      out.keptOfHidden = [state.put.get(node), state.typed.has(node)]
+    }),
+    hiddenUser: phone((node, type) => {
+      type('pass1234')
+      node.type = 'password'
+      script('capture', limits)
+      userKeys.type(node, 'x')
+    })
   }
 
   // What else can lie at the centre, each in a page of its own. `top`: what is on top of

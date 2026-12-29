@@ -32,7 +32,7 @@ use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use rever_tools_http::{
     RequestSpec, build_raw_request, build_spec_ignoring_body, parse_raw_response,
-    send_raw_until_headers,
+    send_raw_until_headers, unanswered_on_this_thread, wait_for_site,
 };
 use serde_json::{Value, json};
 use url::Url;
@@ -40,6 +40,7 @@ use url::Url;
 use crate::args::{text, validate};
 use crate::common::random_nonce;
 use crate::foreign::lookalikes;
+use crate::unanswered::untold_in;
 use crate::{pretty, schema};
 
 const RAW_TIMEOUT: Duration = Duration::from_secs(8);
@@ -275,9 +276,12 @@ fn offline_issues(
 /// What the active upgrade found, for the report.
 struct ActiveResult {
     issue: Option<Issue>,
-    /// The server turned the crafted cross-site `Origin` away: it checks the header,
-    /// and no CSWSH candidate is left of the capture.
-    refused: bool,
+    /// The status with which the server turned the crafted cross-site `Origin` away: it
+    /// checks the header, and no CSWSH candidate is left of the capture.
+    refused: Option<u16>,
+    /// Why nobody can tell what the server does with a foreign `Origin`: the captured one
+    /// opened no socket either.
+    untold: Option<String>,
     summary: Value,
 }
 
@@ -296,7 +300,7 @@ fn report(
 ) -> Value {
     let mut all = offline;
     all.extend(active.issue);
-    if active.refused {
+    if active.refused.is_some() {
         all.retain(|issue| issue.id != "cswsh");
     }
     let issues = dedup_issues(all);
@@ -315,7 +319,7 @@ fn report(
         })
         .collect();
 
-    json!({
+    let mut said = json!({
         // Top-level boolean so the scan's `probe_fired` records this machine probe
         // as fired when it proved something; a candidate leaves it false.
         "vulnerable": issues.iter().any(|issue| !issue.candidate),
@@ -332,15 +336,23 @@ fn report(
             "tokenInUrl": token_param,
         },
         "active": active.summary,
-        "held": active.refused.then_some("the server refused the upgrade with a foreign Origin"),
+        "held": active.refused.map(|status| {
+            format!("the server refused the upgrade with a foreign Origin (HTTP {status})")
+        }),
         "findings": findings,
         "findingsCount": findings.len(),
-        "note": if findings.is_empty() {
+        "note": if active.untold.is_some() && findings.is_empty() {
+            "That is no finding and no all-clear. Open the page again for a new handshake and ask then."
+        } else if findings.is_empty() {
             "No WebSocket issue found. The handshake is wss://, carries no URL token, and showed no cookie-authed cross-origin acceptance."
         } else {
             "A `candidate` CSWSH leaves `vulnerable` false until the active upgrade (loopback / lab only) proves it. A URL token is read straight from the capture, and cleartext is a note about the transport that proves nothing."
         },
-    })
+    });
+    if let (Some(why), Some(fields)) = (active.untold, said.as_object_mut()) {
+        untold_in(fields, &why);
+    }
+    said
 }
 
 /// Set one request header, replacing any existing value case-insensitively.
@@ -412,7 +424,7 @@ impl Tool for WebsocketProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "websocket_probe",
-            "Check a captured WebSocket handshake for security issues, mostly OFFLINE. It reads the captured handshake (ws:// or wss:// URL, request headers, and the 101 status) and flags: Cross-Site WebSocket Hijacking (CSWSH) when a cookie-authenticated handshake completed with a cross-site or absent Origin and no Origin check is evident (high candidate); a cleartext ws:// handshake that carries auth or sensitive data, when the page is https or the host is not this computer (a note, low); and an auth token in the handshake URL query, which leaks via logs and Referer (medium). It then sends ONE active upgrade (loopback / lab only, through the same capture-not-send raw-socket path as cors_probe / host_header_probe) with a cross-site Origin and the captured Cookie: if the server completes the upgrade with 101 it confirms CSWSH and vulnerable becomes true, and after a 403 it sends the captured Origin once, to tell a refusal from an ended session. Dedupes by endpoint and returns a top-level `vulnerable` boolean. Use on a captured WebSocket handshake (resource type WebSocket, a ws(s):// endpoint). Methodology adapted from Claude-BugHunter (CC-BY-4.0).",
+            "Check a captured WebSocket handshake for security issues, mostly OFFLINE. It reads the captured handshake (ws:// or wss:// URL, request headers, and the 101 status) and flags: Cross-Site WebSocket Hijacking (CSWSH) when a cookie-authenticated handshake completed with a cross-site or absent Origin and no Origin check is evident (high candidate); a cleartext ws:// handshake that carries auth or sensitive data, when the page is https or the host is not this computer (a note, low); and an auth token in the handshake URL query, which leaks via logs and Referer (medium). It then sends ONE active upgrade (loopback / lab only, through the same capture-not-send raw-socket path as cors_probe / host_header_probe) with a cross-site Origin and the captured Cookie: if the server completes the upgrade with 101 it confirms CSWSH and vulnerable becomes true, and without a 101 it sends the captured Origin once, to tell a refusal from an ended session: when that opens no socket either, `unanswered` says that nobody can tell. Dedupes by endpoint and returns a top-level `vulnerable` boolean. Use on a captured WebSocket handshake (resource type WebSocket, a ws(s):// endpoint). Methodology adapted from Claude-BugHunter (CC-BY-4.0).",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured WebSocket handshake (resource type WebSocket, a ws:// or wss:// endpoint)" },
@@ -477,7 +489,8 @@ impl Tool for WebsocketProbe {
             } else {
                 ActiveResult {
                     issue: None,
-                    refused: false,
+                    refused: None,
+                    untold: None,
                     summary: json!({
                         "attempted": false,
                         "note": if !active_confirm {
@@ -513,14 +526,16 @@ fn run_active_confirm(
     let Ok(u) = Url::parse(&base.url) else {
         return ActiveResult {
             issue: None,
-            refused: false,
+            refused: None,
+            untold: None,
             summary: json!({ "attempted": false, "note": "captured handshake has no valid URL" }),
         };
     };
     if !(is_loopback_host(&base.url) || is_lab_host(&base.url)) {
         return ActiveResult {
             issue: None,
-            refused: false,
+            refused: None,
+            untold: None,
             summary: json!({
                 "attempted": false,
                 "note": format!(
@@ -537,17 +552,24 @@ fn run_active_confirm(
     // The reply ends at its headers: a 101 keeps the socket open for frames.
     let upgrade = |origin: Option<&str>| {
         let bytes = build_upgrade(base, &u, origin);
+        wait_for_site();
         send_raw_until_headers(host, port, &bytes, tls, RAW_TIMEOUT)
             .map(|raw| parse_raw_response(&raw).status)
     };
     let mut answer = upgrade(Some(&attacker));
     // One that looks like the own name gets in where a wholly foreign one does not.
     if answer.as_ref().is_ok_and(|status| *status != 101) {
-        let other = lookalikes(&base.url, rows)
-            .into_iter()
-            .find(|other| upgrade(Some(other)) == Ok(101));
-        if let Some(other) = other {
-            (attacker, answer) = (other, Ok(101));
+        for other in lookalikes(&base.url, rows) {
+            let before = unanswered_on_this_thread();
+            let got = upgrade(Some(&other));
+            let opened = got == Ok(101);
+            // One that got no answer may still get in: the 403 of the others is not the last word.
+            if opened || unanswered_on_this_thread() > before {
+                (attacker, answer) = (other, got);
+            }
+            if opened {
+                break;
+            }
         }
     }
     match answer {
@@ -560,10 +582,20 @@ fn run_active_confirm(
             } else {
                 None
             };
+            // An ended session is turned away too, so the captured Origin has to pass.
+            let own = (!completed).then(|| upgrade(header_ci(&base.headers, "origin")));
+            let untold = own.as_ref().filter(|own| **own != Ok(101)).map(|own| {
+                let got = own
+                    .as_ref()
+                    .map_or("no answer".to_owned(), |status| format!("HTTP {status}"));
+                format!("Could not tell: the captured Origin opens no socket now either ({got}).")
+            });
+            // A server that had no time for the foreign one did not judge it.
+            let judged = !matches!(status, 0 | 429 | 502..=504);
             ActiveResult {
                 issue,
-                // An ended session gets a 403 too, so the captured Origin has to pass.
-                refused: status == 403 && upgrade(header_ci(&base.headers, "origin")) == Ok(101),
+                refused: (judged && own == Some(Ok(101))).then_some(status),
+                untold,
                 summary: json!({
                     "attempted": true,
                     "sent": true,
@@ -585,7 +617,8 @@ fn run_active_confirm(
         }
         Err(error) => ActiveResult {
             issue: None,
-            refused: false,
+            refused: None,
+            untold: None,
             summary: json!({
                 "attempted": true,
                 "sent": false,
@@ -733,15 +766,17 @@ mod tests {
         let offline = offline_issues(url, true, true, same, true, None, page);
         let active = ActiveResult {
             issue: None,
-            refused: true,
-            summary: json!({ "attempted": true, "status": 403, "completed": false }),
+            refused: Some(401),
+            untold: None,
+            summary: json!({ "attempted": true, "status": 401, "completed": false }),
         };
         let out = report(url, false, true, same, true, None, offline, active);
         assert_eq!(
             (&out["vulnerable"], &out["findingsCount"]),
             (&json!(false), &json!(0))
         );
-        assert!(out["held"].as_str().unwrap().contains("foreign Origin"));
+        let held = "the server refused the upgrade with a foreign Origin (HTTP 401)";
+        assert_eq!(out["held"], held);
     }
 
     #[test]
@@ -785,7 +820,8 @@ mod tests {
         );
         let active = ActiveResult {
             issue: None,
-            refused: false,
+            refused: None,
+            untold: None,
             summary: json!({ "attempted": false }),
         };
         let out = report(
@@ -810,12 +846,13 @@ mod tests {
     /// and nothing at all once the server turned a crafted Origin away.
     #[test]
     fn an_unproven_cswsh_is_a_candidate_until_the_server_refuses_the_origin() {
-        for (refused, rows) in [(false, 1), (true, 0)] {
+        for (refused, rows) in [(None, 1), (Some(403), 0)] {
             let offline = offline_issues(WSS, true, true, OriginCheck::CrossSite, true, None, None);
             let active = ActiveResult {
                 issue: None,
                 refused,
-                summary: json!({ "attempted": refused }),
+                untold: None,
+                summary: json!({ "attempted": refused.is_some() }),
             };
             let out = report(
                 WSS,
@@ -841,7 +878,8 @@ mod tests {
         let offline = offline_issues(WSS, true, true, OriginCheck::SameSite, true, None, None);
         let active = ActiveResult {
             issue: None,
-            refused: false,
+            refused: None,
+            untold: None,
             summary: json!({ "attempted": true, "sent": true }),
         };
         let out = report(

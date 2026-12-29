@@ -25,7 +25,7 @@ use std::time::Duration;
 use rever_scope::fence::{is_lab_host, is_loopback_host};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
-use rever_tools_http::{RequestSpec, build_request_spec, build_spec_ignoring_body, send};
+use rever_tools_http::{RequestSpec, build_request_spec, build_spec_ignoring_body, measured, send};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -330,6 +330,9 @@ impl Tool for CachePoisonProbe {
                     let mut poison_spec = base.clone();
                     poison_spec.url = url.clone();
                     set_header(&mut poison_spec, &header, &marker);
+                    // A cache keeps it for a while only, so no pause of the site comes between
+                    // the two.
+                    let _measured = measured().await;
                     let p = send(&poison_spec, SEND_TIMEOUT).await;
                     let p_sent = p.status != 204 && p.answered();
                     let p_cacheable = cache_signals(&p.headers).cacheable();

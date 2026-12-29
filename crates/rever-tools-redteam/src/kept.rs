@@ -471,7 +471,7 @@ pub struct Checked {
 
 impl Checked {
     /// `not found this time (2026-12-24 10:12 UTC)`
-    pub(crate) fn line(self) -> String {
+    pub fn line(self) -> String {
         let at = rever_core::time::to_iso_string(self.at).unwrap_or_default();
         let minute = at.get(..16).unwrap_or(&at).replace('T', " ");
         format!("{} ({minute} UTC)", self.result.words())

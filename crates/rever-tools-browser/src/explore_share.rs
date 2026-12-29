@@ -769,6 +769,13 @@ impl ExploreShare {
         refs.iter().filter_map(fits).min().map(|(.., r)| r)
     }
 
+    /// The label of the control `r` in the last snapshot of the tab.
+    pub fn label_shown(&self, tab: usize, r: &str) -> Option<String> {
+        let guard = self.lock();
+        let (label, _) = guard.as_ref()?.seen.get(&tab)?.refs.get(r)?;
+        Some(label.clone())
+    }
+
     /// The claim decisions since the last call, oldest first. Empty while stopped.
     pub fn take_events(&self) -> Vec<ClaimEvent> {
         self.lock()

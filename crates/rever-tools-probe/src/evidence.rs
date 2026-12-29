@@ -5,7 +5,8 @@
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use rever_core::traffic::{RequestPatch, TrafficStore};
@@ -270,6 +271,39 @@ async fn a_filter_that_takes_the_operator_is_a_nosql_injection_and_one_that_name
     let result = strict.check("nosqli_probe", args).await;
     assert_eq!(result["nosqli"], false, "{result}");
     assert_eq!(strict.sent(), 3);
+}
+
+/// The payload goes where the parameter is. A page that got none of it is no page that
+/// evaluates nothing, and neither is one that has no such parameter.
+#[tokio::test]
+async fn a_template_in_a_parameter_of_the_address_is_found() {
+    use rever_tools_api::tool::Tool as _;
+
+    static PRODUCT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\{\{(\d+)\*(\d+)\}\}").unwrap());
+    let site = Site::new(|asked| {
+        let address = url::Url::parse(&format!("http://a.test{}", asked.path)).unwrap();
+        let name = address.query_pairs().find(|(key, _)| key == "name");
+        let name = name.map_or_else(String::new, |(_, value)| value.into_owned());
+        let page = PRODUCT.replace_all(&name, |found: &regex::Captures| {
+            let number = |at: usize| found[at].parse::<u64>().unwrap();
+            (number(1) * number(2)).to_string()
+        });
+        (200, format!("<p>Hello {page}</p>"))
+    });
+    site.captured("r", "GET /hello?name=kim&page=2", None, "<p>Hello kim</p>");
+    let args = json!({ "requestId": "r", "param": "name" });
+    let result = site.check("ssti_probe", args).await;
+    assert_eq!(result["engines"], json!(["jinja2/twig"]), "{result}");
+    let all_sent = std::mem::take(&mut *site.seen.lock().unwrap());
+    for asked in &all_sent {
+        assert!(!asked.path.contains("name=kim"), "{}", asked.path);
+        assert!(asked.path.ends_with("&page=2") && asked.body.is_empty());
+    }
+
+    let args = json!({ "requestId": "r", "param": "other" });
+    let refused = crate::ssti::SstiProbe.call(&site.ctx, args).await;
+    assert!(refused.is_error && site.sent() == 0, "{refused:?}");
 }
 
 // ── injection: an error has to be one of a database, and come with the quote ─
@@ -731,7 +765,13 @@ async fn an_outside_address_that_failed_once_does_not_make_the_inside_one_a_fetc
     let (field, said) = out.as_object().unwrap().iter().next_back().unwrap();
     assert_eq!((field.as_str(), said), ("unanswered", &json!(count)));
 
-    let quiet: [fn(usize, &str) -> u16; 2] = [
+    let quiet: [fn(usize, &str) -> u16; 3] = [
+        // Too busy when it is asked for the outside address again.
+        |nth, _| match nth {
+            1 => 502,
+            2 | 3 => 200,
+            _ => 429,
+        },
         // Down for the first call, or for every other one.
         |nth, _| if nth == 1 { 503 } else { 200 },
         |nth, _| if nth % 2 == 1 { 503 } else { 200 },
@@ -748,10 +788,13 @@ async fn an_outside_address_that_failed_once_does_not_make_the_inside_one_a_fetc
 
 const PARTNER: &str = "https://partner.test";
 
+/// The requests that a site has no time for.
+type Busy = fn(&Asked) -> bool;
+
 /// A page with a reset link and a socket that let an origin in. A `strict` site lets in its
 /// partner alone and links to its own host, the other one takes the origin and the host it
 /// is sent. Without a session (`alive`) nobody gets anything.
-fn granting_site(alive: bool, strict: bool) -> Site {
+fn granting_site(alive: bool, strict: bool, busy: Busy) -> Site {
     let link = |host: &str| format!("<a href=\"http://{host}/reset?token=a1b2c3\">reset</a>");
     let port = Arc::new(AtomicUsize::new(0));
     let own_port = port.clone();
@@ -771,6 +814,9 @@ fn granting_site(alive: bool, strict: bool) -> Site {
             true => link(&format!("127.0.0.1:{}", own_port.load(Ordering::SeqCst))),
             false => link(host),
         };
+        if busy(asked) {
+            return (429, page);
+        }
         let origin = asked.all("origin").concat();
         if strict && origin != PARTNER {
             return (if upgrade { 403 } else { 200 }, page);
@@ -811,7 +857,7 @@ async fn an_ended_session_is_no_refusal_of_an_origin_or_a_host() {
             ("websocket_probe", "socket"),
             ("host_header_probe", "page"),
         ] {
-            let site = granting_site(alive, strict);
+            let site = granting_site(alive, strict, |_| false);
             let out = site.check(tool, json!({ "requestId": id })).await;
             let rows = out["findings"].as_array().unwrap();
             // The page of the partner is https, so the plain socket is noted too.
@@ -819,6 +865,29 @@ async fn an_ended_session_is_no_refusal_of_an_origin_or_a_host() {
             let found: Vec<&str> = rows.filter_map(|row| row["status"].as_str()).collect();
             assert_eq!(found, expected.as_slice(), "{tool} {alive} {strict}: {out}");
         }
+    }
+}
+
+/// The captured origin gets its grant after the pause. That the others got none before it says
+/// nothing.
+#[tokio::test]
+async fn a_busy_site_refuses_no_origin_and_no_host() {
+    fn origin(asked: &Asked) -> String {
+        asked.all("origin").concat()
+    }
+    let busy: [(&str, &str, Busy); 4] = [
+        ("cors_probe", "page", |asked| origin(asked) != PARTNER),
+        ("cors_probe", "page", |asked| origin(asked) == "null"),
+        ("websocket_probe", "socket", |asked| origin(asked) == "null"),
+        ("host_header_probe", "page", |_| true),
+    ];
+    for (tool, id, busy) in busy {
+        let site = granting_site(true, true, busy);
+        let out = site.check(tool, json!({ "requestId": id })).await;
+        let rows = out["findings"].as_array().unwrap();
+        let rows = rows.iter().filter(|row| row["tag"] != "ws_cleartext");
+        let found: Vec<&str> = rows.filter_map(|row| row["status"].as_str()).collect();
+        assert_eq!(found, ["candidate"], "{tool}: {out}");
     }
 }
 
@@ -900,6 +969,7 @@ fn leaving_site(status: u16, to: String) -> Site {
 fn with_calls(site: Site) -> Site {
     let form = "application/x-www-form-urlencoded";
     let upload = "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\nx\r\n--B--\r\n";
+    let page = format!("GET {PAGE}");
     for (id, call, kind, body) in [
         (
             "json",
@@ -921,12 +991,7 @@ fn with_calls(site: Site) -> Site {
             "application/json",
             Some(r#"{"query":"{ me { id } }"}"#),
         ),
-        (
-            "page",
-            "GET /page?q=a&next=%2Fhome&url=http%3A%2F%2Ffiles.example%2Fa.png",
-            "text/html",
-            None,
-        ),
+        ("page", page.as_str(), "text/html", None),
     ] {
         site.captured(id, call, body, "ok");
         let headers = |all: &[(&str, &str)]| {
@@ -1379,6 +1444,38 @@ async fn a_token_that_nobody_checks_is_a_csrf() {
     assert_eq!(out["verdict"], "confirmed", "{out}");
 }
 
+/// A search that is sent as a form gives everybody the same page.
+#[tokio::test]
+async fn a_form_that_may_only_look_something_up_is_no_proven_csrf() {
+    for (path, verdict) in [
+        ("/search", "candidate"),
+        ("/tasks/7/check/", "candidate"),
+        ("/pay", "confirmed"),
+        ("/orders/7/status", "confirmed"),
+    ] {
+        let site = form_site(|_| None);
+        let there = RequestPatch {
+            request_id: "r".to_owned(),
+            url: Some(format!("http://127.0.0.1:{}{path}", site.port)),
+            ..RequestPatch::default()
+        };
+        site.ctx.traffic.lock().unwrap().upsert(there, 9);
+        let out = site.check("csrf_probe", json!({ "requestId": "r" })).await;
+        assert_eq!(out["verdict"], verdict, "{path}: {out}");
+        assert_eq!(out["findingsCount"], json!(1), "{path}: {out}");
+        // It is asked all the same: such a call can change something too.
+        assert!(
+            site.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|asked| asked.path == path)
+        );
+        let says_why = out["note"].as_str().unwrap().contains("look something up");
+        assert_eq!(says_why, verdict == "candidate", "{path}: {out}");
+    }
+}
+
 // ── refused_path: a rule that looks at the path as it was typed ──────────────
 
 /// A desk that is not for this user. `rule` says which typed paths are refused, and the router
@@ -1579,6 +1676,8 @@ enum Away {
     AfterOne,
     /// It has no time for anybody.
     Busy,
+    /// A firewall in front of it has a 403 for everybody, and a new number on each page.
+    Blocks,
 }
 
 /// A page whose `fetch` gets what such a site gives it.
@@ -1591,6 +1690,7 @@ impl Browser for FetchingPage {
             Away::AfterOne if first => json!(404),
             Away::Busy if script.contains("length:") => json!({ "status": 503, "length": 4 }),
             Away::Busy => json!(503),
+            Away::Blocks => json!(403),
             _ => Value::Null,
         };
         Box::pin(async move { Ok(status) })
@@ -1600,8 +1700,17 @@ impl Browser for FetchingPage {
 fn away_site(away: Away) -> Site {
     let calls = AtomicUsize::new(0);
     let open = Listening::new(move |mut socket| {
-        let first =
-            read_request(&mut socket).is_some() && calls.fetch_add(1, Ordering::SeqCst) == 0;
+        let asked = read_request(&mut socket).is_some();
+        let before = calls.fetch_add(usize::from(asked), Ordering::SeqCst);
+        let first = asked && before == 0;
+        if away == Away::Blocks {
+            let page = format!("<h1>Blocked</h1>Request {before:05}");
+            let _ = write!(
+                socket,
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len()
+            );
+        }
         if first && away == Away::AfterOne {
             let _ = write!(
                 socket,
@@ -1743,30 +1852,39 @@ async fn a_page_whose_body_never_came_keeps_nobody_out() {
     }
 }
 
-/// The server says with a 503 that a command failed, and shows what it printed.
+/// The server says with a 503 or a 403 that a command failed, and shows what it printed.
 #[tokio::test]
 async fn what_a_page_shows_counts_whatever_its_status_is() {
     static SUM: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\$\(\( (\d+) \* (\d+) \)\)").unwrap());
-    let site = Site::new(|asked| {
-        let text = field(asked, "q");
-        let printed = SUM.replace(text.as_str().unwrap(), |sum: &regex::Captures| {
-            let number = |at: usize| sum[at].parse::<u64>().unwrap();
-            (number(1) * number(2)).to_string()
-        });
-        (503, format!("failed: {printed}"))
-    });
-    site.captured("r", "POST /convert", Some(r#"{"q":"a"}"#), "{}");
-    let args = json!({ "requestId": "r", "param": "q" });
-    let result = site.check("cmd_probe", args).await;
-    assert_eq!(result["cmdi"], true, "{result}");
-    // Its proof is what it starts with.
-    let mut fields = result.as_object().unwrap().keys();
-    assert_eq!(fields.next().unwrap(), "cmdi");
-    assert_eq!(fields.next_back().unwrap(), "unanswered");
+    let failing_site = |status| {
+        with_calls(Site::new(move |asked| {
+            let sent = serde_json::from_str::<Value>(&asked.body).unwrap_or_default();
+            let text = sent["q"].as_str().unwrap_or_default();
+            let printed = SUM.replace(text, |sum: &regex::Captures| {
+                let number = |at: usize| sum[at].parse::<u64>().unwrap();
+                (number(1) * number(2)).to_string()
+            });
+            (status, format!("failed: {printed}"))
+        }))
+    };
+    for (status, last) in [(503, "unanswered"), (403, "results")] {
+        let site = failing_site(status);
+        let args = json!({ "requestId": "json", "param": "q" });
+        let result = site.check("cmd_probe", args).await;
+        assert_eq!(result["cmdi"], true, "{result}");
+        // Its proof is what it starts with.
+        let mut fields = result.as_object().unwrap().keys();
+        assert_eq!(fields.next().unwrap(), "cmdi");
+        assert_eq!(fields.next_back().unwrap(), last);
+        // No page is asked for beside a hit.
+        let seen = site.seen.lock().unwrap();
+        assert!(seen.iter().all(|asked| asked.method == "POST"));
+    }
 
     // Those leave it to their reader what the rows mean.
-    let args = json!({ "requestId": "r", "param": "q", "payloads": ["<b>zq</b>", "zq2"] });
+    let site = failing_site(503);
+    let args = json!({ "requestId": "json", "param": "q", "payloads": ["<b>zq</b>", "zq2"] });
     let result = site.check("payload_probe", args.clone()).await;
     assert_eq!(result["reflections"][0]["reflectedRaw"], true, "{result}");
     let result = site.check("lfi_probe", args).await;
@@ -1812,7 +1930,17 @@ async fn no_check_says_that_a_site_is_safe_that_did_not_answer() {
             "jwt_probe" | "pickle_gadget" | "redteam_alt_session_set" => continue,
             _ => panic!("how is {tool} asked? What does it say when the site is away?"),
         };
-        for away in [Away::Refuses, Away::Breaks, Away::AfterOne, Away::Busy] {
+        for away in [
+            Away::Refuses,
+            Away::Breaks,
+            Away::AfterOne,
+            Away::Busy,
+            Away::Blocks,
+        ] {
+            // Its page asks, which a firewall may let in while it stops this program.
+            if tool == "path_probe" && away == Away::Blocks {
+                continue;
+            }
             let site = away_site(away);
             let mut args = args.clone();
             if args["baseUrl"].is_string() {
@@ -1833,7 +1961,12 @@ async fn no_check_says_that_a_site_is_safe_that_did_not_answer() {
             } else {
                 // What the captured answer shows is there all the same.
                 let shown = said["findings"][0]["status"] == "candidate";
-                shown && said["vulnerable"] == false && super::unanswered_in(text).is_some()
+                // Nobody is asked about a refusal beside that, but a socket is its own question.
+                let quiet = away == Away::Blocks && tool != "websocket_probe";
+                let counted = super::unanswered_in(text).is_some() != quiet;
+                shown && said["vulnerable"] == false && counted
+                    // The numbers make each page another one, and its reader decides.
+                    || tool == "lfi_probe" && away == Away::Blocks
             };
             if !honest {
                 wrong.push(format!("{tool} {away:?}: {text}"));
@@ -1841,4 +1974,484 @@ async fn no_check_says_that_a_site_is_safe_that_did_not_answer() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// ── a pause of the site comes before what is compared ────────────────────────
+
+/// What the check `tool` says of a site where a pause begins with the first of its calls: the
+/// thread of another check heard a refusal then. `answer` gets the call and how long ago that was.
+fn in_a_pause(
+    tool: &str,
+    calls: usize,
+    args: Value,
+    answer: impl Fn(&Asked, Duration) -> (u16, String) + Send + Sync + 'static,
+) -> Value {
+    use rever_scope::site_pause::{Answer, SitePause, now_ms};
+    const OTHER: &str = "http://127.0.0.1:1/";
+
+    let pause = Arc::new(SitePause::new(OTHER));
+    let (own, came) = (pause.clone(), Mutex::new((0, Instant::now())));
+    let site = Site::new(move |asked| {
+        let mut came = came.lock().unwrap();
+        if came.0 % calls == 0 {
+            came.1 = Instant::now();
+            pause.answered(Answer {
+                url: OTHER,
+                sent_ms: now_ms(),
+                status: 429,
+                retry_after: Some("2"),
+                is_page: false,
+            });
+        }
+        came.0 += 1;
+        answer(asked, came.1.elapsed())
+    });
+    site.captured("r", "GET /orders/7", None, "{}");
+    // The pause holds for as long as the thread lives.
+    std::thread::scope(|threads| {
+        let check = threads.spawn(|| {
+            rever_tools_http::pause_on(own);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(site.check(tool, args))
+        });
+        check.join().unwrap()
+    })
+}
+
+/// How long something stands on a page, or in a cache.
+const STANDS: Duration = Duration::from_millis(1500);
+
+#[test]
+fn the_newest_order_does_not_change_between_the_calls_that_are_compared() {
+    for (tool, hit) in [("noauth_probe", "brokenAuth"), ("idor_probe", "bola")] {
+        let open = tool == "noauth_probe";
+        let mut args = json!({ "requestId": "r", "ownerCookie": "sid=ann" });
+        if !open {
+            args["altCookie"] = json!("sid=bob");
+        }
+        let result = in_a_pause(tool, 3, args, move |asked, since| {
+            let newest = if since < STANDS { "mug" } else { "lamp" };
+            match asked.cookie.as_str() {
+                "sid=ann" | "sid=bob" => {}
+                "" if open => {}
+                _ => return (401, "{}".to_owned()),
+            }
+            let page = json!({ "newest": newest, "owner": "ann", "email": "ann@example.test" });
+            (200, page.to_string())
+        });
+        assert_eq!(result[hit], true, "{result}");
+    }
+}
+
+#[test]
+fn a_poisoned_page_is_asked_for_while_the_cache_has_it() {
+    let kept = Mutex::new(None::<String>);
+    let result = in_a_pause("cache_poison_probe", 2, json!({ "requestId": "r" }), {
+        move |asked, since| {
+            let host = asked.all("x-forwarded-host").concat();
+            let mut kept = kept.lock().unwrap();
+            if !host.is_empty() || since >= STANDS {
+                *kept = Some(host);
+            }
+            let host = kept.clone().unwrap_or_default();
+            let page =
+                format!("Cache-Control: public, max-age=1\r\n\r\n<a href=\"http://{host}/\">");
+            (200, page)
+        }
+    });
+    assert_eq!(result["vulnerable"], true, "{result}");
+}
+
+// ── a 403 for everything ─────────────────────────────────────────────────────
+
+const PAGE: &str = "/page?q=a&next=%2Fhome&url=http%3A%2F%2Ffiles.example%2Fa.png";
+const SIGN_IN: &str = "/oauth/authorize?response_type=code&client_id=a&state=f3a9c1d2e4b5a6978812&redirect_uri=https%3A%2F%2Fapp.example%2Fcb";
+
+/// Held by a test that sets the rules of the Scope editor: the whole process has them.
+pub(crate) static RULES: Mutex<()> = Mutex::new(());
+
+/// Whether the app captured `asked` like this.
+fn is_plain(asked: &Asked) -> bool {
+    let head = asked.head.to_lowercase();
+    asked.method == "GET"
+        && [PAGE, SIGN_IN].contains(&asked.path.as_str())
+        && asked.all("origin").iter().all(|from| *from == PARTNER)
+        && !["evil", "forwarded"].iter().any(|word| head.contains(word))
+}
+
+/// A site with a 403 for all but what `lets` pass.
+fn refusing_site(lets: fn(&Asked) -> bool) -> Site {
+    let site = with_calls(Site::new(move |asked| match lets(asked) {
+        true => (200, "ok".to_owned()),
+        false => (403, "no".to_owned()),
+    }));
+    site.captured("oauth", &format!("GET {SIGN_IN}"), None, "ok");
+    site
+}
+
+/// The refusal is the answer of the site to the attack when others still get their page.
+#[tokio::test]
+async fn a_site_that_refuses_only_the_attack_keeps_its_good_result() {
+    for (tool, args) in [
+        ("csrf_probe", json!({ "requestId": "form" })),
+        (
+            "open_redirect_probe",
+            json!({ "requestId": "page", "param": "next" }),
+        ),
+        ("oauth_probe", json!({ "requestId": "oauth" })),
+        ("cors_probe", json!({ "requestId": "page" })),
+        ("host_header_probe", json!({ "requestId": "page" })),
+        ("file_upload_probe", json!({ "requestId": "upload" })),
+        ("sqli_probe", json!({ "requestId": "page", "param": "q" })),
+        ("cmd_probe", json!({ "requestId": "json", "param": "q" })),
+    ] {
+        let site = refusing_site(is_plain);
+        let out = site.check(tool, args).await;
+        assert!(out.get("unanswered").is_none(), "{tool}: {out}");
+        if ["csrf_probe", "open_redirect_probe"].contains(&tool) {
+            assert_eq!(out["verdict"], "not_vulnerable", "{tool}: {out}");
+        }
+        // Somebody asked for the plain page, unless the captured call shows something itself.
+        let asked = site.seen.lock().unwrap().iter().any(is_plain);
+        assert!(asked || !out["findings"][0].is_null(), "{tool}: {out}");
+    }
+}
+
+/// A call that never worked says nothing new when it does not work now.
+#[tokio::test]
+async fn only_a_call_that_worked_before_shows_that_all_are_refused_now() {
+    for (status, asked_again) in [(200, 1), (302, 1), (401, 0), (403, 0), (404, 0), (500, 0)] {
+        let site = refusing_site(|_| false);
+        let seen = RequestPatch {
+            request_id: "page".to_owned(),
+            status: Some(status),
+            ..RequestPatch::default()
+        };
+        site.ctx.traffic.lock().unwrap().upsert(seen, 9);
+        let mut registry = ToolRegistry::default();
+        super::register(&mut registry);
+        let args = json!({ "requestId": "page", "param": "q" });
+        let probe = registry.find("crlf_test").unwrap();
+        let result = probe.call(&site.ctx, args).await;
+        assert_eq!(result.is_error, asked_again == 1, "{status}: {result:?}");
+        let seen = site.seen.lock().unwrap();
+        let plain = seen.iter().filter(|asked| is_plain(asked)).count();
+        assert_eq!(plain, asked_again, "{status}");
+    }
+}
+
+/// The site may have taken the write all the same, so a page is asked for in its place.
+#[tokio::test]
+async fn a_call_that_writes_is_not_sent_once_more_to_see_who_is_refused() {
+    let text = |result: &rever_tools_api::utils::ToolResult| format!("{:?}", result.content);
+    let mut registry = ToolRegistry::default();
+    super::register(&mut registry);
+    let site = refusing_site(|_| false);
+    let probe = registry.find("csrf_probe").unwrap();
+    let args = json!({ "requestId": "form" });
+    let result = probe.call(&site.ctx, args.clone()).await;
+    assert!(
+        text(&result).contains("HTTP 403 to everything"),
+        "{result:?}"
+    );
+    let blocked: Vec<Asked> = site.seen.lock().unwrap().clone();
+    // The same check at a site that lets the page pass sends the same calls.
+    let site = refusing_site(is_plain);
+    probe.call(&site.ctx, args).await;
+    let shown = site.seen.lock().unwrap();
+    let methods =
+        |all: &[Asked]| -> Vec<String> { all.iter().map(|asked| asked.method.clone()).collect() };
+    assert_eq!(methods(&blocked), methods(&shown));
+    let reads = blocked.iter().filter(|asked| asked.method == "GET");
+    assert_eq!(reads.count(), 1);
+    assert!(is_plain(blocked.last().unwrap()), "{blocked:?}");
+}
+
+/// A site that refuses every write, and answers a GET as `get` says. The app captured a form
+/// sent with `sid=1`, and after it each of `pages` with its cookie.
+fn writing_site(
+    get: impl Fn(&Asked) -> (u16, String) + Send + Sync + 'static,
+    pages: &[(&str, &str)],
+) -> Site {
+    let site = Site::new(move |asked| match asked.method.as_str() {
+        "GET" => get(asked),
+        _ => (403, "no".to_owned()),
+    });
+    let form = ("form", "POST /account", Some("name=a&content=b"), "sid=1");
+    let pages = pages
+        .iter()
+        .map(|(call, cookie)| (*call, *call, None, *cookie));
+    for (id, call, body, cookie) in std::iter::once(form).chain(pages) {
+        site.captured(id, call, body, "ok");
+        let headers = [
+            ("Content-Type", "application/x-www-form-urlencoded"),
+            ("Cookie", cookie),
+        ];
+        let headers = headers.iter().filter(|(_, value)| !value.is_empty());
+        let headers = headers.map(|(name, value)| ((*name).to_owned(), (*value).to_owned()));
+        let patch = RequestPatch {
+            request_id: id.to_owned(),
+            request_headers: Some(headers.collect()),
+            ..RequestPatch::default()
+        };
+        site.ctx.traffic.lock().unwrap().upsert(patch, 9);
+    }
+    site
+}
+
+/// What sqli_probe says about the form of `site`, and the GETs that went out for it.
+async fn told_of_the_form(site: &Site) -> (bool, Vec<(String, String)>) {
+    let mut registry = ToolRegistry::default();
+    super::register(&mut registry);
+    let args = json!({ "requestId": "form", "param": "name" });
+    let result = registry
+        .find("sqli_probe")
+        .unwrap()
+        .call(&site.ctx, args)
+        .await;
+    let [Content::Text { text }] = result.content.as_slice() else {
+        panic!("{:?}", result.content);
+    };
+    assert_eq!(result.is_error, super::is_unanswered(text), "{text}");
+    let seen = site.seen.lock().unwrap();
+    let reads = seen.iter().filter(|asked| asked.method == "GET");
+    let reads = reads.map(|asked| (asked.path.clone(), asked.cookie.clone()));
+    (!result.is_error, reads.collect())
+}
+
+/// The newest page that was captured with the login of a write says whether the site still takes
+/// it. That page is asked for once and with this login, and without one nobody is asked.
+#[tokio::test]
+async fn a_write_that_is_refused_counts_unless_its_login_is_turned_away() {
+    type Get = fn(&Asked) -> (u16, String);
+    let to = |place: &str| (302, format!("Location: {place}\r\n\r\n"));
+    let (me, home) = (("GET /me", "sid=1"), ("GET /home", "sid=1"));
+    let newer = ("GET /home", "sid=2");
+    let page = |path: &str| (path.to_owned(), "sid=1".to_owned());
+    let rows: [(&str, Get, bool); 4] = [
+        ("holds", |_| (200, "ok".into()), true),
+        ("a firewall", |_| (403, "no".into()), false),
+        ("ended", |_| (401, "who?".into()), false),
+        ("gone", |_| (404, "gone".into()), true),
+    ];
+    for (what, get, tells) in rows {
+        let site = writing_site(get, &[me]);
+        let expected = (tells, vec![page("/me")]);
+        assert_eq!(told_of_the_form(&site).await, expected, "{what}");
+    }
+    let refuses = |_: &Asked| (403, "no".to_owned());
+    let site = writing_site(refuses, &[me, home]);
+    assert_eq!(told_of_the_form(&site).await, (false, vec![page("/home")]));
+
+    // The way to a form for signing in is followed up to that form.
+    let site = writing_site(
+        move |asked| match asked.path.as_str() {
+            "/me" => to("/home"),
+            _ => to("/login?next=%2Fme"),
+        },
+        &[me],
+    );
+    let (tells, reads) = told_of_the_form(&site).await;
+    let paths: Vec<&str> = reads.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!((tells, paths), (false, vec!["/me", "/home"]));
+
+    // A page of a newer sign-in opens with its own login and says nothing about this one.
+    for pages in [&[newer][..], &[("GET /about", "")]] {
+        let site = writing_site(refuses, pages);
+        assert_eq!(
+            told_of_the_form(&site).await,
+            (true, Vec::new()),
+            "{pages:?}"
+        );
+    }
+    let site = writing_site(refuses, &[me, newer]);
+    assert_eq!(told_of_the_form(&site).await, (false, vec![page("/me")]));
+    // Another cookie can change with each call. The write says which one goes out.
+    let site = writing_site(refuses, &[("GET /me", "sid=1; n=2")]);
+    assert_eq!(told_of_the_form(&site).await, (false, vec![page("/me")]));
+
+    // The same server under another name is another origin.
+    let site = writing_site(refuses, &[me]);
+    let elsewhere = RequestPatch {
+        request_id: me.0.to_owned(),
+        url: Some(format!("http://localhost:{}/me", site.port)),
+        ..RequestPatch::default()
+    };
+    site.ctx.traffic.lock().unwrap().upsert(elsewhere, 9);
+    assert_eq!(told_of_the_form(&site).await, (true, Vec::new()));
+}
+
+/// A link that puts something into the cart would do so once for each check that is refused, and
+/// one that signs out would end the login.
+#[tokio::test]
+async fn a_page_that_does_something_is_not_asked_to_see_who_is_refused() {
+    let does = [
+        ("GET /cart/add?item=5", "sid=1"),
+        ("GET /wallet/transfer?to=bob", "sid=1"),
+    ];
+    let get = |_: &Asked| (403, "no".to_owned());
+    let site = writing_site(get, &does);
+    assert_eq!(told_of_the_form(&site).await, (true, Vec::new()));
+    let page = ("/me".to_owned(), "sid=1".to_owned());
+    let site = writing_site(get, &[("GET /me", "sid=1"), does[0], does[1]]);
+    assert_eq!(told_of_the_form(&site).await, (false, vec![page.clone()]));
+
+    // Nor is it when another page leads to it.
+    for away in ["/logout", "/cart/add?item=5"] {
+        let get = move |_: &Asked| (302, format!("Location: {away}\r\n\r\n"));
+        let site = writing_site(get, &[("GET /me", "sid=1")]);
+        assert_eq!(told_of_the_form(&site).await, (true, vec![page.clone()]));
+    }
+}
+
+/// `start` in the address of a list starts nothing, and the check has sent it several times.
+#[tokio::test]
+async fn the_captured_page_itself_is_asked_whatever_its_words_are() {
+    let list = "/orders?start=0";
+    for (blocks, tells) in [(true, false), (false, true)] {
+        let site = Site::new(move |asked| match !blocks && asked.path == list {
+            true => (200, "ok".to_owned()),
+            false => (403, "no".to_owned()),
+        });
+        site.captured("list", &format!("GET {list}"), None, "ok");
+        let mut registry = ToolRegistry::default();
+        super::register(&mut registry);
+        let args = json!({ "requestId": "list", "param": "start" });
+        let probe = registry.find("crlf_test").unwrap();
+        let result = probe.call(&site.ctx, args).await;
+        assert_eq!(!result.is_error, tells, "{result:?}");
+        let seen = site.seen.lock().unwrap();
+        assert_eq!(seen.last().unwrap().path, list);
+    }
+}
+
+/// The check goes along with a redirect on the site, so the plain call has to as well.
+#[tokio::test]
+async fn a_site_that_sends_everybody_to_a_refusal_refuses_all() {
+    let site = with_calls(Site::new(|asked| match asked.path.as_str() {
+        "/blocked" => (403, "no".to_owned()),
+        _ => (302, "Location: /blocked\r\n\r\n".to_owned()),
+    }));
+    let mut registry = ToolRegistry::default();
+    super::register(&mut registry);
+    for (id, param) in [("page", "q"), ("form", "name")] {
+        let args = json!({ "requestId": id, "param": param });
+        let probe = registry.find("sqli_probe").unwrap();
+        let result = probe.call(&site.ctx, args).await;
+        let said = format!("{:?}", result.content);
+        assert!(
+            result.is_error && said.contains("HTTP 403 to everything"),
+            "{id}: {said}"
+        );
+    }
+}
+
+/// A server that opens no socket for the captured page either did not judge the foreign one.
+/// What it has for a plain GET at that address says nothing, so none goes out.
+#[tokio::test]
+async fn a_socket_that_opens_for_nobody_is_no_refusal_of_an_origin() {
+    // One of the usual libraries refuses with a 401. A server without time has judged nobody.
+    for (opens, status) in [
+        (true, 403),
+        (true, 401),
+        (true, 429),
+        (true, 503),
+        (false, 403),
+        (false, 401),
+        (false, 404),
+    ] {
+        let site = Site::new(move |asked| {
+            let here = format!("http://{}", asked.all("host").concat());
+            let own = asked.all("origin").concat() == here;
+            match (asked.all("upgrade").is_empty(), opens && own) {
+                (true, _) => (426, "a socket".to_owned()),
+                (false, true) => (101, String::new()),
+                (false, false) => (status, "no".to_owned()),
+            }
+        });
+        let own = format!("127.0.0.1:{}", site.port);
+        let headers = [
+            ("Cookie", "sid=1".to_owned()),
+            ("Origin", format!("http://{own}")),
+        ];
+        let patch = RequestPatch {
+            request_id: "socket".to_owned(),
+            url: Some(format!("ws://{own}/live")),
+            method: Some("GET".to_owned()),
+            status: Some(101),
+            request_headers: Some(headers.map(|(name, value)| (name.to_owned(), value)).into()),
+            ..RequestPatch::default()
+        };
+        site.ctx.traffic.lock().unwrap().upsert(patch, 9);
+        let out = site
+            .check("websocket_probe", json!({ "requestId": "socket" }))
+            .await;
+        assert_eq!(out["findingsCount"], 0, "{out}");
+        let judged = opens && !matches!(status, 429 | 503);
+        let held = format!("a foreign Origin (HTTP {status})");
+        let says = out["held"].as_str().is_some_and(|why| why.ends_with(&held));
+        assert_eq!(says, judged, "{out}");
+        let untold = super::unanswered_in(&out.to_string());
+        assert_eq!(untold.is_some(), !judged, "{out}");
+        let note = out["note"].as_str().unwrap();
+        assert_eq!(note.contains("No WebSocket issue found"), opens, "{out}");
+        let seen = site.seen.lock().unwrap();
+        assert!(seen.iter().all(|asked| !asked.all("upgrade").is_empty()));
+    }
+}
+
+/// What the user keeps from the checks is kept from the plain call too, and then nobody knows
+/// more than before.
+#[tokio::test]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the guard keeps tests off the process-wide rules; a test runtime has one thread, so nothing else waits on it"
+)]
+async fn a_plain_call_that_the_user_keeps_out_is_not_sent_and_changes_nothing() {
+    use rever_scope::scope_rules::{ScopeRules, clear_rules, set_rules};
+    let _rules = RULES.lock().unwrap_or_else(PoisonError::into_inner);
+    for (kept, asked) in [(&["oauth"][..], Some(PAGE)), (&["oauth", "page"][..], None)] {
+        let site = refusing_site(|_| false);
+        let rule = |path: &&str| format!("localhost:{}/{path}*", site.port);
+        set_rules(ScopeRules {
+            include: Vec::new(),
+            exclude: kept.iter().map(rule).collect(),
+        });
+        rever_tools_http::take_held();
+        let mut registry = ToolRegistry::default();
+        super::register(&mut registry);
+        let probe = registry.find("csrf_probe").unwrap();
+        let args = json!({ "requestId": "form" });
+        let result = probe.call(&site.ctx, args).await;
+        clear_rules();
+        assert_eq!(result.is_error, asked.is_some(), "{kept:?}: {result:?}");
+        assert_eq!(rever_tools_http::take_held(), None);
+        let seen = site.seen.lock().unwrap();
+        let read = seen.iter().find(|asked| asked.method == "GET");
+        assert_eq!(read.map(|asked| asked.path.as_str()), asked, "{kept:?}");
+    }
+}
+
+/// Its pages worked before, but the one of another item was never asked for.
+#[tokio::test]
+async fn a_page_of_another_item_that_is_refused_is_no_site_that_refuses_all() {
+    for (item, tells) in [(None, false), (Some("8"), true)] {
+        let site = refusing_site(|_| false);
+        site.captured("note", "POST /notes", Some(r#"{"note":"zebra-mark"}"#), "");
+        let mut args = json!({ "values": ["zebra-mark"] });
+        if let Some(item) = item {
+            args["item"] = json!(item);
+        }
+        let mut registry = ToolRegistry::default();
+        super::register(&mut registry);
+        let tool = registry.find("shown_where").unwrap();
+        let before = site.sent();
+        let result = tool.call(&site.ctx, args).await;
+        assert_eq!(!result.is_error, tells, "{item:?}: {result:?}");
+        // Its own requests are the proof, so there is none beside them.
+        assert_eq!(site.sent() - before, 2, "{item:?}");
+    }
 }

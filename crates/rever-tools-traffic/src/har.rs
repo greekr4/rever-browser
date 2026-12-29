@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rever_analysis::har_build::to_headers;
 use rever_core::har_import::{CUT_BODY, MAX_HAR_BYTES, har_text, har_to_entries};
-use rever_core::secret_scan::masked_request_body;
+use rever_core::secret_scan::{masked_request_body, masked_response_body};
 use rever_core::traffic::{ListFilter, MAX_IMPORTED_BODY_BYTES, StoredRequest};
 use rever_tools_api::tool::{ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, ok};
@@ -55,6 +55,27 @@ fn cut_bodies(entry: &mut Value, units: usize) {
             part.insert("text".to_owned(), kept.into());
             part.entry("comment")
                 .or_insert_with(|| format!("{CUT_BODY} (original {whole} bytes)").into());
+        }
+    }
+}
+
+/// Hides the bodies of `full` in its `entry` of which a caller outside the app may see nothing:
+/// those that are no text. `mask_urls_in` reads the other ones.
+fn hide_binary_bodies(full: &StoredRequest, entry: &mut Value) {
+    type Shown = fn(&StoredRequest) -> Option<Cow<'_, str>>;
+    let answer = full.response_body_base64 == Some(true);
+    for (at, judged, shown) in [
+        // The base64 of a grpc-web-text call is kept as the text that it is.
+        ("/request/postData", true, masked_request_body as Shown),
+        ("/response/content", answer, masked_response_body),
+    ] {
+        if judged
+            && let Some(part) = entry.pointer_mut(at)
+            && part.get("text").is_some()
+            && shown(full).as_deref() == Some("****")
+        {
+            set(part, "text", "****");
+            set(part, "comment", cut_note());
         }
     }
 }
@@ -243,11 +264,11 @@ fn har_export(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let before = args.number("before")?;
     let before_id = args.str("beforeId")?;
 
-    let store = store(ctx);
+    // The rows are read and masked with the store unlocked.
     let entries = match before {
         // Every startedAt is newer than a negative boundary.
         Some(before) if before < 0.0 => Vec::new(),
-        _ => store.list(&ListFilter {
+        _ => store(ctx).snapshot(&ListFilter {
             host: host.map(str::to_owned),
             limit: Some(limit),
             before: before.map(|before| before.floor() as u64),
@@ -263,9 +284,9 @@ fn har_export(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     // An inline script of a page is a store entry of its own for the script tools, but
     // it never went over the network, so a HAR file does not carry it.
     let entries: Vec<_> = entries
-        .into_iter()
+        .iter()
         .filter(|full| !full.url.contains("#inline-script-"))
-        .map(held::for_caller)
+        .map(|full| held::for_caller(full))
         .collect();
     let mut har_entries: Vec<Value> = Vec::new();
     // Boundary candidates for the next page — pushed only for entries that
@@ -277,14 +298,8 @@ fn har_export(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     for full in entries.iter().map(|full| &**full) {
         match har_entry(full, include_bodies)? {
             Some(mut entry) => {
-                // A binary body: `mask_urls_in` below reads the other ones as text.
-                if external
-                    && full.request_post_data_base64 == Some(true)
-                    && let Some(sent) = entry.pointer_mut("/request/postData")
-                    && let Some(Cow::Owned(hidden)) = masked_request_body(full)
-                {
-                    set(sent, "text", hidden);
-                    set(sent, "comment", cut_note());
+                if external {
+                    hide_binary_bodies(full, &mut entry);
                 }
                 har_entries.push(entry);
                 cursors.push((full.started_at, full.request_id.clone()));
@@ -293,9 +308,6 @@ fn har_export(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
         }
     }
 
-    // The entries are copied into har_entries: mask with the store unlocked.
-    drop(entries);
-    drop(store);
     // A caller outside the app gets header names, not session secrets.
     if external {
         for entry in &mut har_entries {
@@ -1515,6 +1527,31 @@ mod tests {
         assert!(!outside.contains("fake-goog-key-value-1"), "{outside}");
         assert!(!outside.contains("fake-access-token-2"), "{outside}");
         assert!(outside.contains("application/json"), "{outside}");
+    }
+
+    /// The body is base64 by its type and kept as the text that it is.
+    #[tokio::test]
+    async fn har_export_judges_the_message_in_a_grpc_web_text_call() {
+        use base64::Engine as _;
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let ctx = ToolContext::for_tests();
+        let secret = encode(b"\0\0\0\0\x18\n\x15{\"password\":\"s3cr3t\"}\xff");
+        let plain = encode(b"\0\0\0\0\x07\n\x05hello");
+        let headers = [("Content-Type", "application/grpc-web-text")];
+        for (id, sent) in [("1", &secret), ("2", &plain)] {
+            let mut patch = request(id, "https://a.test/Login", "POST", "XHR");
+            let headers = headers
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
+            patch.request_headers = Some(headers.collect());
+            patch.request_post_data = Some(sent.clone());
+            put(&ctx, patch, 0);
+        }
+        let outside = rever_tools_api::caller::as_external(call(&HarExport, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(!outside.contains(&secret), "{outside}");
+        assert!(outside.contains(&plain), "{outside}");
     }
 
     /// `queryString` names are decoded (`query_pairs`), so an encoded `c%6Fde`

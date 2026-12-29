@@ -1,4 +1,5 @@
-//! Export, list, call, check and compare API bundles before opening a browser window.
+//! Export, list, call, check and compare API bundles, also with an OpenAPI file, before
+//! opening a browser window.
 
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -16,6 +17,7 @@ use crate::diff::compare;
 use crate::folder::{API_JSON, Export, SIGN_IN_JSON, default_root, dropped_note, released_note};
 use crate::pick::{Pick, one_line};
 use crate::send::Verified;
+use crate::undocumented;
 
 const USAGE: &str = "usage:
   rever api call <api.json> [--fields a,b] [--limit n] <command> [--flag value ...]
@@ -54,16 +56,23 @@ const USAGE: &str = "usage:
     and open connections are \"not checked\".
   rever api diff <old> <new>
     Compare two exports, each an api.json or its folder.
+  rever api diff <openapi.json> <api.json>
+    List the calls of an export that are not in an OpenAPI file of the site. The two files
+    can come in any order. The OpenAPI file has to be JSON, version 3 or Swagger 2.0. Only
+    methods and paths are compared. A call that may be in the file is under \"Not sure\",
+    with the reason: /users/export is /users/{id} of the file only if export is an id.
   rever api export <site.json | capture.har> [--out <dir>] [--site <origin>]
     Write a CLI bundle from a saved site or HAR capture.
   rever api list <api.json> [command]
     List the commands of an API bundle with their flags, or one command.
 
 exit codes:
-  0  call: a 2xx or 3xx answer. diff: nothing changed. check: nothing changed in the
-     commands that it asked. Its last line says how many that were.
+  0  call: a 2xx or 3xx answer. diff: nothing changed, or with an OpenAPI file, every call
+     is in it or \"Not sure\". check: nothing changed in the commands that it asked. Its
+     last line says how many that were.
   1  call: a 4xx or 5xx answer, no answer, one that was cut or is no text, or one that
-     --fields and --limit do not fit. check and diff: something changed.
+     --fields and --limit do not fit. check and diff: something changed, or with an
+     OpenAPI file, a call is not in it.
   2  It could not run and sent nothing: a wrong command, flag or file. call: also when no
      connection to the site came about, or none in 10 seconds. check: nothing changed,
      but a command that was asked gave no verdict (signed out, rate limited, no answer,
@@ -89,7 +98,7 @@ pub enum Command {
         only: Option<String>,
         json: bool,
     },
-    /// `rever api diff <old> <new>`
+    /// `rever api diff <old> <new>`, where one of them can be an OpenAPI file
     Diff { old: PathBuf, new: PathBuf },
     /// `rever api export <file> [--out <dir>] [--site <origin>]`
     Export {
@@ -347,10 +356,25 @@ pub fn list(bundle: &ApiBundle, command: Option<&str>) -> Output {
 
 /// `rever api diff`: what changed from the export at `old` to the one at `new`, each an
 /// `api.json` or its folder. 0 when nothing changed, 1 when something did, and 2 when
-/// one of them cannot be read, so a script can tell a change from a failure.
+/// one of them cannot be read, so a script can tell a change from a failure. When one is an
+/// OpenAPI file, it says which calls of the other are not in it, and ends with 1 when some are.
 pub fn diff(old: &Path, new: &Path) -> Output {
-    let load = |path: &Path| ApiBundle::load(&file_of(path));
-    match load(old).and_then(|old| Ok((old, load(new)?))) {
+    let (old, new) = (file_of(old), file_of(new));
+    // An OpenAPI file is neither the older nor the newer one, so it can come first or last.
+    for (file, export) in [(&old, &new), (&new, &old)] {
+        match undocumented::of_files(file, export) {
+            Ok(None) => {}
+            Ok(Some(found)) => {
+                return Output {
+                    stdout: format!("{found}\n"),
+                    code: if found.calls.is_empty() { 0 } else { 1 },
+                    ..Output::default()
+                };
+            }
+            Err(error) => return failed(one_line(&format!("rever api: {error}"))),
+        }
+    }
+    match ApiBundle::load(&old).and_then(|old| Ok((old, ApiBundle::load(&new)?))) {
         Ok((old, new)) => {
             let diff = compare(&old, &new);
             Output {
@@ -1334,7 +1358,10 @@ mod tests {
         fn exported(scratch: &Scratch, name: &str, paths: &[&str]) -> PathBuf {
             let endpoints = paths
                 .iter()
-                .map(|path| endpoint(&format!("get-{path}"), "GET", &format!("/{path}")))
+                .map(|path| {
+                    let name = format!("get-{}", path.replace('/', "-"));
+                    endpoint(&name, "GET", &format!("/{path}"))
+                })
                 .collect();
             let folder = scratch.path().join(name);
             fs::create_dir_all(&folder).expect("makes the folder");
@@ -1408,6 +1435,86 @@ mod tests {
                     "{}",
                     output.stderr
                 );
+            }
+        }
+
+        /// `text` in a file of `scratch` named `name`.
+        fn written(scratch: &Scratch, name: &str, text: &str) -> PathBuf {
+            let path = scratch.path().join(name);
+            fs::write(&path, text).expect("writes the file");
+            path
+        }
+
+        #[rstest]
+        #[case::a_call_is_not_in_the_file(&["items", "orders"], 1, "Calls that are not in the file: 1\n  GET /orders  get-orders  (last status 200)\n")]
+        #[case::one_is_not_sure(&["items", "users/export"], 0, "Not sure: 1\n  GET /users/export  ")]
+        #[case::every_call_is_in_it(&["items"], 0, "1 of 1 call(s) of the export are in the file.\n")]
+        fn an_openapi_file_in_any_place_shows_the_calls_that_are_not_in_it(
+            #[case] calls: &[&str],
+            #[case] code: i32,
+            #[case] said: &str,
+        ) {
+            let scratch = Scratch::new("cli-diff-openapi");
+            let folder = exported(&scratch, "one", calls);
+            let text = r#"{ "openapi": "3.0.3", "paths": { "/items": { "get": {} }, "/users/{id}": { "get": {} } } }"#;
+            // The name of a file does not say what is in it, and some start with a mark.
+            for (name, text) in [
+                ("api.yaml", text.to_owned()),
+                ("b.json", format!("\u{feff}{text}")),
+            ] {
+                let file = written(&scratch, name, &text);
+                let output = diff(&file, &folder);
+                assert_eq!((output.code, output.stderr.as_str()), (code, ""));
+                assert!(output.stdout.starts_with(said), "{}", output.stdout);
+                assert_eq!(output, diff(&folder.join("api.json"), &file));
+            }
+        }
+
+        #[rstest]
+        #[case::yaml_by_its_name(
+            "a.yml",
+            "info: {}\n",
+            "it is YAML. rever api diff reads an OpenAPI file as JSON only, so convert it to JSON first."
+        )]
+        #[case::yaml_by_its_first_key(
+            "a.txt",
+            "# The API\nopenapi: 3.1.0\npaths: {}\n",
+            "it is YAML. rever api diff reads an OpenAPI file as JSON only, so convert it to JSON first."
+        )]
+        #[case::no_paths(
+            "a.json",
+            r#"{ "swagger": "2.0" }"#,
+            "it has no \"paths\", so there is nothing to compare."
+        )]
+        #[case::another_file("a.json", "{ \"openapi\": \"3.1.0\" ]", "not an API bundle: ")]
+        #[case::no_openapi_file("a.json", "{}", "not an API bundle: missing field ")]
+        fn a_file_that_cannot_be_compared_exits_two_and_is_named(
+            #[case] name: &str,
+            #[case] text: &str,
+            #[case] why: &str,
+        ) {
+            let scratch = Scratch::new("cli-diff-refused");
+            let folder = exported(&scratch, "one", &["items"]);
+            let file = written(&scratch, name, text);
+            for output in [diff(&file, &folder), diff(&folder, &file)] {
+                assert_eq!((output.code, output.stdout.as_str()), (2, ""));
+                let said = format!("rever api: {}: {why}", file.display());
+                assert!(output.stderr.starts_with(&said), "{}", output.stderr);
+            }
+        }
+
+        #[test]
+        fn an_openapi_file_needs_an_export_beside_it() {
+            let scratch = Scratch::new("cli-diff-two-files");
+            let file = written(&scratch, "a.json", r#"{ "openapi": "3.1.0", "paths": {} }"#);
+            // A word of a broken export goes on one line too.
+            let broken = "{ \"version\": 1, \"kind\": \"rever-api\", \"auth\": { \"mode\": \"\\u001b[2J\" } }";
+            for export in [file.clone(), written(&scratch, "b.json", broken)] {
+                let output = diff(&file, &export);
+                assert_eq!((output.code, output.stdout.as_str()), (2, ""));
+                let said = format!("rever api: {}: not an API bundle: ", export.display());
+                assert!(output.stderr.starts_with(&said), "{}", output.stderr);
+                assert!(!output.stderr.contains('\u{1b}'), "{:?}", output.stderr);
             }
         }
     }

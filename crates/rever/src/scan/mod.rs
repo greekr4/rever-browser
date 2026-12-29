@@ -22,6 +22,7 @@ use rever_core::call_kind::call_kind;
 use rever_core::traffic::{SCAN_ENTRIES, StoredRequest, TrafficStore};
 use rever_scope::fence::is_loopback_host;
 use rever_scope::scope::{open_to_scan, port_key, scope_key};
+use rever_scope::site_pause::{self, SitePause};
 use rever_tool_profile::risky_tools::own_cli_calls;
 use rever_tools_api::caller::AgentId;
 use rever_tools_api::tool::{TabRef, ToolDef};
@@ -119,6 +120,7 @@ const SILENT: [&str; rever_tools_http::SILENCE.len()] = [
     "scan.silent.failed",
     "scan.silent.busy",
     "scan.silent.redirects",
+    "scan.silent.blocked",
 ];
 /// How many of the checks that it did not answer the report names.
 const SILENT_NAMED: usize = 10;
@@ -183,6 +185,9 @@ const PROBE_CAP: usize = 30;
 /// Endpoints the machine probes at most. A probe is a few requests and no model: 30
 /// endpoints of the lab took 5 seconds on 2026-12-23.
 const MACHINE_PROBE_CAP: usize = 100;
+/// How many reads with a login are asked for a foreign origin when no answer allowed one.
+/// shortcut: a grant that only a later read gives is missed, raise it when that happens.
+const CORS_READS: usize = 5;
 /// How long the phases before the workers may take. They run one after another and
 /// hold everything up: on 2026-11-30 the alternate tenant took 6.6 minutes and the
 /// discovery 9.7 minutes on one fixture, before a single page was looked at.
@@ -866,6 +871,9 @@ struct Job {
     /// The scan has the page in another language: it is only looked at, for what it calls while
     /// it loads.
     glance: bool,
+    /// A presser had the page before. The next one leaves out the gestures: nobody knows which of
+    /// them it made, and one can send something.
+    pressed: bool,
 }
 
 impl Job {
@@ -878,7 +886,13 @@ impl Job {
             task: None,
             of_other_kind: false,
             glance: false,
+            pressed: false,
         }
+    }
+
+    /// Whether its worker explores the page, which then is taken for the others.
+    fn takes_its_page(&self) -> bool {
+        self.lead.is_none() && !self.of_other_kind
     }
 }
 
@@ -1450,6 +1464,13 @@ pub struct ScanRun {
     parallel: usize,
     /// No worker is started before this: a moment of quiet after the API said no.
     pause_until: Option<Instant>,
+    /// The pause that the site of the target asks for. Everything that the scan itself sends there
+    /// waits for its end.
+    pub(crate) site_pause: Arc<SitePause>,
+    /// The pauses that the log has, and whether it says that their time is used up.
+    pauses_told: (u32, bool),
+    /// The pages that wait for the end of the pause ([`Self::hold_pages`]).
+    held_pages: Vec<ScanAction>,
     /// The one-line tool signatures the app adds to every prompt ([`tool_cards`]).
     tool_cards: String,
     /// The number of each page's tab, once the app opened it. A tab keeps its number
@@ -1626,6 +1647,8 @@ pub struct ScanRun {
     tokens_total: u64,
     /// Why the scan went to its report, for the log's `scan_end`.
     end_why: Option<String>,
+    /// It went there because of a stop, so its checks can be missing.
+    cut_short: bool,
     /// What the explore workers share: the app's own once it calls [`ScanRun::set_share`].
     share: Arc<ExploreShare>,
     /// How many agents run at once, as the user set it. `None` takes the number each
@@ -1643,6 +1666,8 @@ pub struct ScanRun {
     open_failed: bool,
     /// Slots the app is loading a page into, with the page.
     loading: std::collections::HashMap<usize, String>,
+    /// Pages that were loaded once more since the site refused them. None is a third time.
+    loaded_again: std::collections::HashSet<String>,
     /// Pages whose new tab the app is opening: no slot loads them meanwhile.
     awaiting_tab: std::collections::HashSet<String>,
     /// The template keys of the pages a tab was asked for or loaded. A page of a
@@ -1696,9 +1721,11 @@ impl ScanRun {
     /// each page gets a worker, and a model can answer with thousands of them.
     pub fn new(target: &str, pages: impl Into<Option<u32>>, intensity: &str) -> Self {
         let aggressive = is_loopback_host(target);
+        let target = rever_core::address::normalize_address(target);
         Self {
             purpose: ScanPurpose::RedTeam,
-            target: rever_core::address::normalize_address(target),
+            site_pause: Arc::new(SitePause::new(&target)),
+            target,
             pages: pages.into().or(Some(FRONTIER_LINKS as u32)),
             intensity: intensity.to_owned(),
             aggressive,
@@ -1739,6 +1766,8 @@ impl ScanRun {
             parallel: PARALLEL_SET.unwrap_or(MAX_PARALLEL),
             agents: *PARALLEL_SET,
             pause_until: None,
+            pauses_told: (0, false),
+            held_pages: Vec::new(),
             tool_cards: String::new(),
             tab_of: Default::default(),
             closed_tabs: Default::default(),
@@ -1825,9 +1854,11 @@ impl ScanRun {
             missions: Vec::new(),
             tokens_total: 0,
             end_why: None,
+            cut_short: false,
             share: Arc::default(),
             slots: Vec::new(),
             loading: std::collections::HashMap::new(),
+            loaded_again: Default::default(),
             awaiting_tab: std::collections::HashSet::new(),
             retired_slots: 0,
             open_failed: false,
@@ -2086,6 +2117,10 @@ impl ScanRun {
             return;
         }
         self.links_asked = false;
+        // It was read before the page is loaded once more.
+        if self.is_loading(&self.target) {
+            return;
+        }
         self.start_kinds = parse_varied_links(text, &self.site(), FRONTIER_LINKS).1;
         let pages = self.start_pages(text);
         let now = Instant::now();
@@ -2206,7 +2241,41 @@ impl ScanRun {
     /// The tab that the page `url` is open in now.
     pub(crate) fn open_tab(&self, url: &str) -> Option<usize> {
         let tab = self.tab_of.get(url).copied();
-        tab.filter(|tab| !self.closed_tabs.contains(tab))
+        tab.filter(|tab| !self.closed_tabs.contains(tab) && !self.is_loading(url))
+    }
+
+    /// Loads the page `url` once more, in its tab, when the site had no time for it: what came in
+    /// its place has nothing to press and no links. Says whether it does. The pause of the site
+    /// holds the load back like any other ([`Self::hold_pages`]).
+    fn load_again(&mut self, url: &str) -> bool {
+        if self.stop || !self.site_pause.refused(&page_key(url)) {
+            return false;
+        }
+        let Some(tab) = self.open_tab(url) else {
+            return false;
+        };
+        if !self.loaded_again.insert(url.to_owned()) {
+            return false;
+        }
+        self.loading.insert(tab, url.to_owned());
+        self.mark_tile(url, TabStatus::Opening, 0);
+        self.explore_actions
+            .push(ScanAction::LoadInTab(tab, url.to_owned()));
+        let line = Lang::En.t("scan.log.pageAgain");
+        self.log(LineKind::Phase, line.replace("{page}", url), None);
+        true
+    }
+
+    /// [`Self::load_again`] for the pages that no worker has begun yet.
+    fn load_refused_pages(&mut self) {
+        let queued = self.queue.iter().filter(|job| job.task.is_none());
+        // A scan that only watches its pages has no queue.
+        let watched = self.links.iter().filter(|_| self.row_size(1) == 0);
+        let pages = queued.map(|job| &job.url).chain(watched);
+        let refused = pages.filter(|url| self.site_pause.refused(&page_key(url)));
+        for url in refused.cloned().collect::<Vec<_>>() {
+            self.load_again(&url);
+        }
     }
 
     /// The app closed the tab with this number. No session is told it from here on.
@@ -2222,7 +2291,9 @@ impl ScanRun {
     /// number. The scan itself closes no tab with a page in the queue.
     fn ask_for_new_tabs(&mut self) {
         let pages = self.queue.iter().filter(|job| job.task.is_none());
-        let lost = pages.filter(|job| self.open_tab(&job.url).is_none());
+        // One that is loaded once more is told of its tab by the load ([`Self::tab_lost`]).
+        let lost =
+            pages.filter(|job| self.open_tab(&job.url).is_none() && !self.is_loading(&job.url));
         for url in lost.map(|job| job.url.clone()).collect::<Vec<_>>() {
             let Some(tab) = self.tab_of.remove(&url) else {
                 continue;
@@ -2233,6 +2304,14 @@ impl ScanRun {
                 self.drop_job(&url);
                 self.mark_tile(&url, TabStatus::Failed, 0);
                 self.unanswered("open tab", Some(format!("{url}: its tab closed twice")));
+                continue;
+            }
+            // Only who explores a page takes it. A second look goes to one that is done.
+            let mut jobs = self.queue.iter();
+            if jobs.any(|job| job.url == url && job.takes_its_page())
+                && let Some(page) = shape_of(&url)
+            {
+                self.share.with(|ledger| ledger.reopen_page(&page, tab));
             }
         }
     }
@@ -3673,7 +3752,14 @@ impl ScanRun {
         self.agent_tabs.retain(|agent| !lost.contains(&agent.tab));
         let before = self.slots.len();
         self.slots.retain(|slot| !lost.contains(slot));
-        self.retired_slots += before - self.slots.len();
+        // A Red Team scan opens another tab for it: none of its pages ends without one.
+        if self.explore {
+            self.retired_slots += before - self.slots.len();
+        }
+        let waits = |job: &Job| job.url == url && job.task.is_none();
+        if !self.queue.iter().any(waits) {
+            self.mark_tile(url, TabStatus::Failed, 0);
+        }
         self.unanswered("load tab", Some(format!("{url}: the scan tab is gone")));
         self.drop_pages_without_a_tab();
     }
@@ -3736,7 +3822,8 @@ impl ScanRun {
             let mut known = self.known_outcomes.iter();
             probes.retain(|_| known.next().is_some_and(Option::is_none));
         }
-        self.probe_run.start(probes, context, registry, wake);
+        let pause = self.site_pause.clone();
+        self.probe_run.start(probes, context, registry, pause, wake);
     }
 
     /// Whether every scan tab is gone and no new one opens ([`Self::grow_slots`]).
@@ -4480,6 +4567,107 @@ impl ScanRun {
         }
     }
 
+    /// Tells the pause what the site answered to the scan's own `tabs`. In a Red Team scan only a
+    /// read counts: its sessions try the limits of a sign-in on purpose.
+    pub(crate) fn hear_answers(
+        &self,
+        rows: &[&StoredRequest],
+        tabs: &std::collections::HashSet<u64>,
+    ) {
+        // A frame in a page is no page of the scan.
+        let pages = std::cell::LazyCell::new(|| {
+            let pages = self.opened.iter().chain(self.tab_of.keys());
+            let pages = pages
+                .chain(self.loading.values())
+                .map(|page| page_key(page));
+            pages.collect::<std::collections::HashSet<String>>()
+        });
+        for row in rows {
+            let Some(status) = row.status else {
+                continue;
+            };
+            let (document, refused) = (
+                row.resource_type == "Document",
+                [429, 503].contains(&status),
+            );
+            let counts =
+                self.purpose == ScanPurpose::ApiScan || rever_scope::fence::is_read(&row.method);
+            if !(document || refused)
+                || !counts
+                || row.tab_id.is_none_or(|tab| !tabs.contains(&tab))
+            {
+                continue;
+            }
+            let is_page = document && pages.contains(&row.url);
+            // Behind a sign-in at another host it is that one which says no.
+            let from = row.went_to.as_deref().unwrap_or(&row.url);
+            if !rever_scope::scope::same_site(&self.target, from) {
+                continue;
+            }
+            let mut headers = row.response_headers.iter().flatten();
+            let told = headers.find(|(name, _)| name.eq_ignore_ascii_case("retry-after"));
+            self.site_pause.answered(site_pause::Answer {
+                url: if is_page { &row.url } else { from },
+                sent_ms: row.started_at,
+                status,
+                retry_after: told.map(|(_, value)| value.as_str()),
+                is_page,
+            });
+        }
+    }
+
+    /// Whether the app may ask the site for something now, which it does not in a pause. `None`
+    /// once the scan was stopped or ended: nothing is asked for any more.
+    pub(crate) fn may_ask(&self) -> Option<bool> {
+        (!self.stop && self.running()).then(|| !self.site_pause.is_on())
+    }
+
+    /// Says a new pause in the log. While it is on nobody is idle and nothing is quiet.
+    fn note_pause(&mut self) {
+        let pauses = self.site_pause.pauses();
+        let (told, used_up) = self.pauses_told;
+        if pauses.count > told {
+            let (status, time) = pauses.last;
+            let line = Lang::En.t("scan.log.sitePause");
+            let line = line.replace("{status}", &status.to_string());
+            let line = line.replace("{secs}", &time.as_secs().to_string());
+            self.trace(&line);
+            self.log(LineKind::Phase, line, None);
+        }
+        if pauses.used_up && !used_up {
+            let line = Lang::En.t("scan.log.sitePausesUsed");
+            self.trace(line);
+            self.log(LineKind::Phase, line, None);
+        }
+        self.pauses_told = (pauses.count, pauses.used_up);
+        if !self.site_pause.is_on() {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(quiet) = self.quiet.as_mut() {
+            quiet.used(now);
+        }
+        for turn in self.pool.iter_mut().filter(|turn| turn.presser.is_some()) {
+            turn.pace.acted = Some(now);
+        }
+    }
+
+    /// Keeps what asks the site for a page until its pause is over, in the order it came. All else
+    /// goes out: a stop waits for the outcomes of the checks, which wait by themselves.
+    fn hold_pages(&mut self, actions: &mut Vec<ScanAction>) {
+        if self.stop || !self.running() || self.phase == Phase::Report {
+            self.held_pages.clear();
+            return;
+        }
+        let mut all = std::mem::take(&mut self.held_pages);
+        all.append(actions);
+        let waits = self.site_pause.is_on();
+        (self.held_pages, *actions) = all.into_iter().partition(|action| {
+            use ScanAction::{CollectLinks, LoadInTab, OpenTab};
+            waits && matches!(action, OpenTab(_) | LoadInTab(..) | CollectLinks(_))
+        });
+    }
+
     /// Advance the scan one tick. `spawn` creates a CLI session for a prompt;
     /// `captured` gives what the traffic store holds, for the scope follow-up and for
     /// telling each probe the id of the request it works on. Most pumps do not ask for it,
@@ -4491,10 +4679,21 @@ impl ScanRun {
         spawn: &mut Spawner,
         captured: &dyn Fn() -> &'a [CapturedRequest],
     ) -> Vec<ScanAction> {
+        let mut actions = self.advance(spawn, captured);
+        self.hold_pages(&mut actions);
+        actions
+    }
+
+    fn advance<'a>(
+        &mut self,
+        spawn: &mut Spawner,
+        captured: &dyn Fn() -> &'a [CapturedRequest],
+    ) -> Vec<ScanAction> {
         let mut actions = Vec::new();
         if !self.running() || self.ui_shot_time.is_some() {
             return actions;
         }
+        self.note_pause();
         if let Some(outcomes) = self.probe_run.take() {
             match self.early.as_mut().filter(|early| early.running) {
                 Some(early) => {
@@ -4766,11 +4965,12 @@ impl ScanRun {
                 self.enter_workers(spawn, captured, &mut actions);
             }
             Phase::Workers if self.purpose == ScanPurpose::ApiScan => {
+                self.load_refused_pages();
                 self.pump_pool(spawn, captured);
                 if self.explore {
                     self.fill_slots(captured);
-                    actions.append(&mut self.explore_actions);
                 }
+                actions.append(&mut self.explore_actions);
                 let calls = self
                     .capture
                     .lock()
@@ -4797,6 +4997,7 @@ impl ScanRun {
                 }
             }
             Phase::Workers => {
+                self.load_refused_pages();
                 self.hand_out_calls(captured);
                 self.pump_pool(spawn, captured);
                 self.give_back_tabs(Instant::now());
@@ -4857,7 +5058,8 @@ impl ScanRun {
     }
 
     /// Take out the workers that ended. One the model's API cut off before it could
-    /// look at its page gets another worker, and the pool then runs narrower.
+    /// look at its page gets another worker, and the pool then runs narrower. So does the page
+    /// of a presser whose tab somebody closed, with the pool as it is.
     fn reap_pool(&mut self) {
         // The pages that ended at the last reap: their late calls are in by now.
         for (worker, url, explored) in std::mem::take(&mut self.pending_samples) {
@@ -4875,13 +5077,22 @@ impl ScanRun {
             self.flush_calls(&mut turn, None);
             let label = turn.label.clone();
             let failed = turn.failed.clone();
-            let tries = failed
-                .as_ref()
-                .is_some_and(|error| !turn.stopped && !self.ended_on_refusal(&turn, error));
-            let again = turn
-                .job
-                .clone()
-                .filter(|job| tries && job.attempts + 1 < WORKER_TRIES);
+            // A presser whose tab somebody closed ends like one that is through with its page, and
+            // so does one that had the refusal of the site in place of its page.
+            let tab = self.tab_of_turn(&turn);
+            let may = |job: &Job| job.attempts + 1 < WORKER_TRIES;
+            let presses = turn.presser.is_some()
+                && turn
+                    .job
+                    .as_ref()
+                    .is_some_and(|job| job.lead.is_none() && may(job));
+            let lost_tab = presses && tab.is_some_and(|tab| self.closed_tabs.contains(&tab));
+            let page = turn.url.as_ref().filter(|_| presses && failed.is_none());
+            let refused = page.is_some_and(|url| self.load_again(url));
+            let tries = failed.as_ref().map_or(lost_tab || refused, |error| {
+                !turn.stopped && !self.ended_on_refusal(&turn, error)
+            });
+            let again = turn.job.clone().filter(|job| tries && may(job));
             let task = turn.job.as_ref().and_then(|job| job.task.as_ref());
             if let Some(Task::Calls { calls, .. }) = task.filter(|_| again.is_none()) {
                 self.note_tried(turn.id, calls, &turn.outcome.final_text);
@@ -4895,28 +5106,36 @@ impl ScanRun {
                     self.warnings += 1;
                     self.trace(format!("warning worker {named}: {error}"));
                     match &again {
-                        Some(job) => {
+                        Some(_) => {
                             self.slow_down(error);
                             self.turn_log(
                                 &turn,
                                 LineKind::Phase,
                                 format!("Worker interrupted, restarting ({named})"),
                             );
-                            self.queue.push_back(Job {
-                                attempts: job.attempts + 1,
-                                ..job.clone()
-                            });
                         }
                         None => self.turn_log(&turn, LineKind::Error, error.clone()),
                     }
                 }
+            } else if lost_tab {
+                let text = format!("The tab of {named} was closed. The page waits for another one");
+                self.turn_log(&turn, LineKind::Phase, text);
+            }
+            if let Some(job) = &again {
+                let page = page_key(&job.url);
+                let had_it = self.site_pause.gave(&page) || !self.site_pause.refused(&page);
+                self.queue.push_back(Job {
+                    attempts: job.attempts + 1,
+                    pressed: job.pressed || turn.presser.is_some() && had_it,
+                    ..job.clone()
+                });
             }
             let result = if turn.stopped {
                 "stopped"
-            } else if failed.is_none() {
-                "done"
             } else if again.is_some() {
                 "retry"
+            } else if failed.is_none() {
+                "done"
             } else {
                 "failed"
             };
@@ -5025,15 +5244,15 @@ impl ScanRun {
                     if turn.failed.is_some() { " failed" } else { "" }
                 ));
                 // A page that gets another worker is back to waiting for one.
-                let status = if failed.is_none() {
-                    TabStatus::Done
-                } else if again.is_some() {
+                let status = if again.is_some() {
                     TabStatus::Opening
+                } else if failed.is_none() {
+                    TabStatus::Done
                 } else {
                     TabStatus::Failed
                 };
                 self.mark_tile(url, status, turn.outcome.finding_adds);
-                if self.explore && failed.is_none() && turn.actions > 0 {
+                if self.explore && failed.is_none() && again.is_none() && turn.actions > 0 {
                     self.explored_details.insert(path_of(url));
                 }
                 // A page that gets another worker keeps what its tab found so far. A
@@ -5099,11 +5318,11 @@ impl ScanRun {
         self.pump_rows(spawn, &|| captured)
     }
 
-    /// Keep the pool at its size, once the pause after an API refusal is over.
+    /// Keep the pool at its size, once the pause after an API refusal or for the site is over.
     fn pump_pool<'a>(&mut self, spawn: &mut Spawner, captured: &dyn Fn() -> &'a [CapturedRequest]) {
         self.reap_pool();
         self.ask_for_new_tabs();
-        if self.pause_until.is_some_and(|until| Instant::now() < until) {
+        if self.pause_until.is_some_and(|until| Instant::now() < until) || self.site_pause.is_on() {
             return;
         }
         // The first workers wait for the tabs opened for them, so none runs alone first.
@@ -5289,7 +5508,7 @@ impl ScanRun {
     /// Whether another worker has the page of `job`, which `tab` wants to explore.
     fn is_taken(&mut self, job: &Job, tab: usize) -> bool {
         let url = &job.url;
-        if job.lead.is_some() || job.of_other_kind {
+        if !job.takes_its_page() {
             return false;
         }
         let claim = shape_of(url).and_then(|shape| self.share.claim_page(tab, &shape));
@@ -5344,10 +5563,12 @@ impl ScanRun {
                 open,
                 own_site: self.own_mark.is_some(),
                 walks: walks_through(&lead),
-                again: lead.is_some(),
+                again: lead.is_some() || job.pressed,
+                first_round: lead.is_none(),
                 text: self.file_name().to_owned(),
                 language,
                 glance: job.glance,
+                pause: self.site_pause.clone(),
             });
             let (url, label) = (job.url.clone(), short_tag(&job.url));
             let id = self.begin_worker(Role::Presser.name(), &url, Some(&label));
@@ -5397,7 +5618,12 @@ impl ScanRun {
             self.enter_api_workers(actions);
             return;
         }
-        let (Some(&tab), Some(reads)) = (self.tab_of.get(&self.target), &self.start_reads) else {
+        let target = self.target.clone();
+        if self.is_loading(&target) || self.load_again(&target) {
+            actions.append(&mut self.explore_actions);
+            return;
+        }
+        let (Some(&tab), Some(reads)) = (self.tab_of.get(&target), &self.start_reads) else {
             return;
         };
         // A page that never says it loaded is read once the bound is used up.
@@ -5740,22 +5966,28 @@ impl ScanRun {
         });
         let mut plan: Vec<ProbePlan> = plan.collect();
         // A site grants an origin only when a request names one, and no page of its own does. So
-        // where no answer had a grant one read with a login is asked all the same.
+        // where no answer had a grant some reads with a login are asked all the same.
         let read = |plan: &&mut ProbePlan| {
             plan.endpoint.split_once(' ').is_some_and(|(method, url)| {
-                let mut rows = captures_of(method, url, captured).into_iter();
-                method == "GET" && rows.any(|row| row.is_call && is_signed_in(row))
+                let rows = captures_of(method, url, captured);
+                method == "GET"
+                    // A browser opens a socket to any site, so no answer allows it.
+                    && !rever_tools_probe::is_websocket_handshake(url)
+                    && rows.iter().any(|row| row.is_call && is_signed_in(row))
+                    // Each request to one of these waits for the end of its time.
+                    && !rows.iter().any(|row| row.endless)
             })
         };
-        if !all.iter().any(|probe| probe.check == "cors")
-            && let Some(plan) = plan.iter_mut().find(read)
-            && let Some(first) = plan.indices.first().and_then(|at| all.get(*at))
-        {
-            let mut probe = first.clone();
-            (probe.tool, probe.check, probe.severity) = ("cors_probe", "cors", "high");
-            probe.args = json!({ "requestId": first.args["requestId"] });
-            plan.indices.push(all.len());
-            all.push(probe);
+        if !all.iter().any(|probe| probe.check == "cors") {
+            let reads = plan.iter_mut().filter(read);
+            let checked = reads.filter_map(|plan| Some((*plan.indices.first()?, plan)));
+            for (first, plan) in checked.take(CORS_READS) {
+                let mut probe = all[first].clone();
+                (probe.tool, probe.check, probe.severity) = ("cors_probe", "cors", "high");
+                probe.args = json!({ "requestId": probe.args["requestId"] });
+                plan.indices.push(all.len());
+                all.push(probe);
+            }
         }
         Checks {
             plan,
@@ -5973,9 +6205,12 @@ impl ScanRun {
             .collect()
     }
 
-    /// What the reports of the scan say above its findings, a few sentences each: what
-    /// Claude refused, what a cap left out, and how much of a Red Team scan did not run.
+    /// What the reports of the scan say above its findings, a few sentences each: that a Red
+    /// Team scan was stopped, what Claude refused, what a cap left out, for how long the site
+    /// wanted a pause, and how much did not run.
     pub fn notes(&self, lang: Lang) -> Vec<String> {
+        let red_team = self.purpose == ScanPurpose::RedTeam;
+        let stopped = (self.cut_short && red_team).then(|| lang.t("scan.stoppedEarly").to_owned());
         let cuts = self
             .cuts
             .iter()
@@ -5985,17 +6220,31 @@ impl ScanRun {
             1 => Some("scan.missed.one"),
             _ => Some("scan.missed.many"),
         }
-        .filter(|_| self.purpose == ScanPurpose::RedTeam)
+        .filter(|_| red_team)
         .map(|key| lang.t(key).replace("{n}", &self.missed.to_string()));
         let one_user = self.one_user.then(|| lang.t("scan.oneUser").to_owned());
-        self.refusal_notes(lang)
+        stopped
             .into_iter()
+            .chain(self.refusal_notes(lang))
             .chain(cuts)
             .chain(one_user)
             .chain(self.calls_notes(lang))
+            .chain(self.pause_note(lang))
             .chain(self.silent_note(lang))
             .chain(missed)
             .collect()
+    }
+
+    /// That the site got too many requests, and what the scan did.
+    fn pause_note(&self, lang: Lang) -> Option<String> {
+        let pauses = self.site_pause.pauses();
+        let line = (pauses.count > 0).then(|| lang.t("scan.sitePause"))?;
+        let line = line.replace("{n}", &pauses.count.to_string());
+        let line = line.replace("{secs}", &pauses.time.as_secs().to_string());
+        Some(match pauses.used_up {
+            true => format!("{line} {}", lang.t("scan.sitePausesUsed")),
+            false => line,
+        })
     }
 
     /// One line for all checks that the site did not answer: it was away then, for all of
@@ -6046,6 +6295,8 @@ impl ScanRun {
     }
 
     fn start_report(&mut self) {
+        self.cut_short = self.stop;
+        self.site_pause.end();
         self.keep_left_early();
         if self.explore {
             let used = format!("Explore used {} tokens", grouped(self.explore_tokens));
@@ -7077,26 +7328,28 @@ mod tests {
             false,
             false,
         );
-        // No body, so nothing to inject a template into; a cache-busting name is no parameter.
+        // A cache-busting name is no parameter.
         assert_eq!(
             get.iter().map(|probe| probe.tool).collect::<Vec<_>>(),
             [
                 "noauth_probe",
                 "payload_probe",
                 "crlf_test",
+                "ssti_probe",
                 "sqli_probe",
                 "nosqli_probe",
                 "cmd_probe",
                 "payload_probe",
                 "crlf_test",
+                "ssti_probe",
                 "sqli_probe",
                 "nosqli_probe",
                 "cmd_probe",
             ]
         );
-        assert_eq!(get[7].args, json!({ "requestId": "r1", "param": "q" }));
-        assert_eq!((get[7].check, get[7].severity), ("crlf", "medium"));
-        // A write with a JSON body: its keys are parameters, and templates go in a body.
+        assert_eq!(get[8].args, json!({ "requestId": "r1", "param": "q" }));
+        assert_eq!((get[8].check, get[8].severity), ("crlf", "medium"));
+        // A write with a JSON body: its keys are parameters.
         let post = probes_for(
             "POST http://a.test/api/login",
             "POST",
@@ -9902,6 +10155,41 @@ done
     }
 
     #[test]
+    fn the_report_of_a_red_team_scan_that_was_stopped_says_so_once() {
+        let report = |mut scan: ScanRun, stops: bool, lang: Lang| {
+            if stops {
+                scan.stop();
+                scan.pump(&mut |_| Err("no session".to_owned()), &[]);
+            } else {
+                scan.start_report();
+                // Pressed while the report is written: nothing is missing then.
+                scan.stop();
+            }
+            assert_eq!(scan.phase, Phase::Report);
+            scan.set_report(Ok("# Findings".to_owned()), lang);
+            scan.report
+        };
+        let red_team = || ScanRun::new("http://localhost:8099/", 1, "full");
+        for (lang, said) in [
+            (
+                Lang::En,
+                "The scan was stopped before its end. What is not listed here may not have been checked.",
+            ),
+            (
+                Lang::Ko,
+                "스캔이 끝나기 전에 멈췄습니다. 여기에 없는 것은 점검하지 않은 것일 수 있습니다.",
+            ),
+        ] {
+            let times = |report: String| report.matches(said).count();
+            assert_eq!(times(report(red_team(), true, lang)), 1);
+            assert_eq!(times(report(red_team(), false, lang)), 0);
+            // An API Scan has no checks.
+            let api = ScanRun::api_scan("http://localhost:8099/", None);
+            assert_eq!(times(report(api, true, lang)), 0);
+        }
+    }
+
+    #[test]
     fn a_red_team_report_says_how_many_checks_or_steps_did_not_run() {
         let mut scan = ScanRun::new("http://localhost:8099/", 1, "full");
         assert!(scan.notes(Lang::En).is_empty());
@@ -11093,9 +11381,11 @@ mod api_scan_tests {
             assert_eq!(spawned, 2);
         }
 
-        /// The user closes the tab of a worker, which the model's API cuts off after that.
-        #[test]
-        fn a_worker_that_was_cut_off_in_a_closed_tab_begins_again_in_another() {
+        /// The user closes the tab of a worker, which the model's API cuts off after `did` its
+        /// part of the page. Gives how many sessions began in the new tab, and who has the page.
+        fn cut_off_in_a_closed_tab(
+            did: impl FnOnce(&mut ExploreLedger, &str),
+        ) -> (usize, Option<PageState>) {
             let mut scan = found_late(&["orders", "users"]);
             let mut spawned = 0;
             pump(&mut scan, &mut spawned);
@@ -11103,7 +11393,7 @@ mod api_scan_tests {
             scan.tab_opened(&named("users"), Some(1));
             scan.queue.clear();
             let page = shape(&named("users"));
-            scan.share.claim_page(1, &page);
+            scan.share.with(|ledger| did(ledger, &page));
             let mut turn = live_turn(&named("users"));
             (turn.done, turn.failed) = (true, Some("API Error: 500".to_owned()));
             scan.pool.push(turn);
@@ -11114,7 +11404,514 @@ mod api_scan_tests {
             scan.pause_until = None;
             pump(&mut scan, &mut spawned);
             let has = scan.share.with(|ledger| ledger.page(&page)).flatten();
-            assert_eq!((spawned, has), (1, Some(PageState::Exploring(0))));
+            (spawned, has)
+        }
+
+        #[test]
+        fn a_worker_that_was_cut_off_in_a_closed_tab_begins_again_in_another() {
+            use rever_tools_browser::explore_ledger::Outcome;
+            let press = |ledger: &mut ExploreLedger, page: &str, by: usize| {
+                let (button, pressed) = ("button \"Add\"", Outcome::Pressed);
+                ledger.claim_page(page, by);
+                ledger.claim_action(page, button, by, Instant::now());
+                ledger.record_action(page, button, by, pressed, &[]);
+            };
+            let again = (1, Some(PageState::Exploring(0)));
+            let looked = cut_off_in_a_closed_tab(|ledger, page| {
+                ledger.claim_page(page, 1);
+            });
+            assert_eq!(looked, again);
+            let pressed = cut_off_in_a_closed_tab(|ledger, page| press(ledger, page, 1));
+            assert_eq!(pressed, again);
+            // What another worker did stays done.
+            let of_other = cut_off_in_a_closed_tab(|ledger, page| {
+                press(ledger, page, 7);
+                ledger.finish_page(page, 7);
+            });
+            assert_eq!(of_other, (0, Some(PageState::Done(7))));
+        }
+
+        /// In the app a presser goes through each page. It has no error when its tab is gone.
+        #[test]
+        fn a_page_goes_on_in_another_tab_when_that_of_its_presser_was_closed() {
+            use rever_tools_browser::explore_ledger::Outcome;
+            let mut scan = found_late(&["orders", "users"]);
+            let walks: std::rc::Rc<std::cell::RefCell<Vec<(usize, String)>>> = Default::default();
+            let given = walks.clone();
+            scan.set_presser(move |job| {
+                given.borrow_mut().push((job.tab, job.url));
+                Presser::told(vec![AgentEvent::Done], Vec::new())
+            });
+            scan.walk_first();
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.tab_opened(&named("orders"), Some(0));
+            scan.tab_opened(&named("users"), Some(1));
+            let known = scan.pages_progress();
+            pump(&mut scan, &mut spawned);
+            // Both are at work, and the user closes the second tab after a press.
+            let page = shape(&named("users"));
+            let (button, pressed) = ("button \"Add\"", Outcome::Pressed);
+            scan.share.with(|ledger| {
+                ledger.claim_action(&page, button, 1, Instant::now());
+                ledger.record_action(&page, button, 1, pressed, &[]);
+            });
+            scan.tab_closed(1);
+            let state = |scan: &ScanRun| scan.share.with(|ledger| ledger.page(&page)).flatten();
+            let next = pump(&mut scan, &mut spawned);
+            assert_eq!(state(&scan), Some(PageState::Waiting), "{next:?}");
+            assert_eq!(queued(&scan), [named("users")]);
+            let said = "The tab of users was closed. The page waits for another one";
+            assert_eq!(scan.log.iter().filter(|line| line.text == said).count(), 1);
+            // No pause, as after an answer of the model's API.
+            assert_eq!((scan.pause_until, scan.warnings), (None, 0));
+
+            // The other page is done, so its tab takes the one that waits.
+            scan.links_collected(0, "[]");
+            scan.tab_lost(&named("users"));
+            let next = pump(&mut scan, &mut spawned);
+            assert_eq!(next, [ScanAction::LoadInTab(0, named("users"))]);
+            scan.tab_opened(&named("users"), Some(0));
+            pump(&mut scan, &mut spawned);
+            assert_eq!(state(&scan), Some(PageState::Exploring(0)));
+            // Once: a page can close its tab by itself.
+            scan.tab_closed(0);
+            pump(&mut scan, &mut spawned);
+            assert_eq!(state(&scan), Some(PageState::Done(0)));
+            assert_eq!(queued(&scan), Vec::<String>::new());
+            let walked = [(0, "orders"), (1, "users"), (0, "users")];
+            let walked = walked.map(|(tab, name)| (tab, named(name)));
+            assert_eq!(*walks.borrow(), walked);
+            // It counts as one page, and no session of a model began.
+            assert_eq!((scan.pages_progress(), spawned), (known, 0));
+        }
+
+        /// What the lab answers to a `method` of the tab 7 when it gets too many requests.
+        fn refused(method: &str, secs: &str) -> StoredRequest {
+            StoredRequest {
+                request_id: "429".to_owned(),
+                method: method.to_owned(),
+                url: format!("{LAB}api/orders"),
+                resource_type: "Fetch".to_owned(),
+                status: Some(429),
+                started_at: crate::app::now_ms(),
+                response_headers: Some([("Retry-After".to_owned(), secs.to_owned())].into()),
+                tab_id: Some(7),
+                ..StoredRequest::default()
+            }
+        }
+
+        fn hear(scan: &ScanRun, row: &StoredRequest) {
+            scan.hear_answers(&[row], &[7].into());
+        }
+
+        fn times_said(scan: &ScanRun, text: &str) -> usize {
+            scan.log.iter().filter(|line| line.text == text).count()
+        }
+
+        #[test]
+        fn only_an_answer_to_a_tab_of_the_scan_begins_a_pause() {
+            let row = |method| refused(method, "5");
+            let elsewhere = StoredRequest {
+                tab_id: Some(8),
+                ..row("GET")
+            };
+            let of_nobody = StoredRequest {
+                tab_id: None,
+                ..row("GET")
+            };
+            let before = StoredRequest {
+                started_at: crate::app::now_ms() - 5_000,
+                ..row("GET")
+            };
+            for (row, api, red_team) in [
+                (row("GET"), true, true),
+                // The sessions of a Red Team scan try the limit of a sign-in on purpose.
+                (row("POST"), true, false),
+                (elsewhere, false, false),
+                (of_nobody, false, false),
+                (before, false, false),
+            ] {
+                let scans = [ScanRun::api_scan(LAB, 1), ScanRun::new(LAB, 1, "full")];
+                let waits = scans.map(|scan| {
+                    hear(&scan, &row);
+                    scan.site_pause.is_on()
+                });
+                assert_eq!(waits, [api, red_team], "{row:?}");
+            }
+        }
+
+        #[test]
+        fn no_page_is_asked_for_while_the_site_wants_a_pause() {
+            use ScanAction::{CloseTab, CollectLinks, LoadInTab, OpenTab, RunProbes};
+            let mut scan = found_late(&["orders", "users", "billing"]);
+            hear(&scan, &refused("GET", "1"));
+            let mut spawned = 0;
+            let pumped = [(); 2].map(|()| pump(&mut scan, &mut spawned));
+            assert_eq!(pumped, [vec![], vec![]]);
+            let said = "The site answered HTTP 429. The scan waits 1 s.";
+            assert_eq!(times_said(&scan, said), 1);
+            // A stop waits for the outcomes of the checks, so these begin whatever the site says.
+            let mut actions = vec![CollectLinks(4), RunProbes(Vec::new()), CloseTab(5)];
+            scan.hold_pages(&mut actions);
+            assert_eq!(actions, [RunProbes(Vec::new()), CloseTab(5)]);
+
+            scan.site_pause.wait(|| false);
+            assert_eq!(
+                pump(&mut scan, &mut spawned),
+                [
+                    LoadInTab(0, named("orders")),
+                    OpenTab(named("users")),
+                    OpenTab(named("billing")),
+                    CollectLinks(4),
+                ]
+            );
+            assert_eq!(pump(&mut scan, &mut spawned), []);
+        }
+
+        /// The refusal that the tab 7 got in place of the page `url`.
+        fn refused_page(url: &str) -> StoredRequest {
+            StoredRequest {
+                url: url.to_owned(),
+                resource_type: "Document".to_owned(),
+                ..refused("GET", "1")
+            }
+        }
+
+        #[test]
+        fn a_page_that_the_site_refused_is_loaded_a_second_and_no_third_time() {
+            use ScanAction::{CollectLinks, LoadInTab};
+            let mut scan = found_late(&["orders", "users"]);
+            let walks: std::rc::Rc<std::cell::RefCell<Vec<(usize, String)>>> = Default::default();
+            let given = walks.clone();
+            scan.set_presser(move |job| {
+                // Three without a call in a row would stop the scan.
+                let mut did = call_on_tab("browser_snapshot", json!(format!("t{}", job.tab)));
+                did.push(AgentEvent::Done);
+                given.borrow_mut().push((job.tab, job.url));
+                Presser::told(did, Vec::new())
+            });
+            scan.walk_first();
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            let (orders, users) = (named("orders"), named("users"));
+            scan.tab_opened(&orders, Some(0));
+            scan.tab_opened(&users, Some(1));
+
+            // The refusal of the first page is known before its presser begins.
+            hear(&scan, &refused_page(&orders));
+            assert_eq!(pump(&mut scan, &mut spawned), []);
+            assert_eq!(queued(&scan), [orders.clone(), users.clone()]);
+            scan.site_pause.wait(|| false);
+            assert_eq!(
+                pump(&mut scan, &mut spawned),
+                [LoadInTab(0, orders.clone())]
+            );
+            assert_eq!(*walks.borrow(), [(1, users.clone())]);
+            scan.tab_opened(&orders, Some(0));
+
+            // That of the second one only when it was at work. It had nothing to press.
+            hear(&scan, &refused_page(&users));
+            assert_eq!(pump(&mut scan, &mut spawned), []);
+            assert_eq!(queued(&scan), [orders.clone(), users.clone()]);
+            scan.site_pause.wait(|| false);
+            assert_eq!(pump(&mut scan, &mut spawned), [LoadInTab(1, users.clone())]);
+            scan.tab_opened(&users, Some(1));
+            let mut next = pump(&mut scan, &mut spawned);
+
+            // The site refuses both once more: they are done all the same.
+            hear(&scan, &refused_page(&orders));
+            hear(&scan, &refused_page(&users));
+            scan.site_pause.wait(|| false);
+            next.extend(pump(&mut scan, &mut spawned));
+            assert_eq!(next, [CollectLinks(0), CollectLinks(1)]);
+            assert_eq!(queued(&scan), Vec::<String>::new());
+            let walked = [(1, &users), (0, &orders), (1, &users)];
+            assert_eq!(*walks.borrow(), walked.map(|(tab, url)| (tab, url.clone())));
+            let said = format!("The site refused {users} for now. The page is loaded once more.");
+            assert_eq!((times_said(&scan, &said), spawned), (1, 0));
+        }
+
+        /// What the tab 7 got for the page `url` at `sent`.
+        fn page_row(url: &str, status: u16, sent: u64) -> StoredRequest {
+            StoredRequest {
+                status: Some(status),
+                started_at: sent,
+                ..refused_page(url)
+            }
+        }
+
+        /// A presser loads its page again and again, and what a gesture sent is in no list.
+        #[test]
+        fn a_page_that_was_pressed_gets_no_second_round_of_gestures() {
+            let (orders, users) = (named("orders"), named("users"));
+            let mut scan = found_late(&["orders", "users"]);
+            let now = crate::app::now_ms();
+            // The site refuses the second load of one page, and the first one of the other.
+            let rows = [
+                page_row(&orders, 200, now),
+                page_row(&orders, 429, now + 1),
+                page_row(&users, 429, now),
+            ];
+            let jobs: std::rc::Rc<std::cell::RefCell<Vec<PressJob>>> = Default::default();
+            let given = jobs.clone();
+            scan.set_presser(move |job| {
+                let mut did = call_on_tab("browser_snapshot", json!(format!("t{}", job.tab)));
+                did.push(AgentEvent::Done);
+                given.borrow_mut().push(job);
+                Presser::told(did, Vec::new())
+            });
+            scan.walk_first();
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.tab_opened(&orders, Some(0));
+            scan.tab_opened(&users, Some(1));
+            pump(&mut scan, &mut spawned);
+            scan.hear_answers(&rows.each_ref(), &[7].into());
+            pump(&mut scan, &mut spawned);
+            scan.site_pause.wait(|| false);
+            pump(&mut scan, &mut spawned);
+            scan.tab_opened(&orders, Some(0));
+            scan.tab_opened(&users, Some(1));
+            pump(&mut scan, &mut spawned);
+            let jobs = jobs.borrow();
+            let jobs = jobs.iter().map(|job| (job.url.clone(), job.again));
+            let mut jobs: Vec<_> = jobs.collect();
+            jobs.sort();
+            let of = |url: &String, again| (url.clone(), again);
+            assert_eq!(
+                jobs,
+                [
+                    of(&orders, false),
+                    of(&orders, true),
+                    of(&users, false),
+                    of(&users, false)
+                ]
+            );
+        }
+
+        #[test]
+        fn a_page_that_came_after_its_refusal_is_not_loaded_once_more() {
+            let mut scan = found_late(&["orders", "users"]);
+            pump(&mut scan, &mut 0);
+            let orders = named("orders");
+            scan.tab_opened(&orders, Some(0));
+            let now = crate::app::now_ms();
+            let good = page_row(&orders, 200, now + 1);
+            let refused = page_row(&orders, 429, now);
+            // The rows come in no order.
+            scan.hear_answers(&[&good, &refused], &[7].into());
+            assert!(scan.site_pause.is_on() && !scan.load_again(&orders));
+            scan.hear_answers(&[&page_row(&orders, 503, now + 2)], &[7].into());
+            assert!(scan.load_again(&orders));
+        }
+
+        /// A sign-in leads to another host, and the row stays at the address of the own site.
+        #[test]
+        fn a_refusal_of_another_host_behind_a_redirect_begins_no_pause() {
+            let behind = |to: &str, kind: &str| StoredRequest {
+                url: named("auth/google"),
+                resource_type: kind.to_owned(),
+                went_to: Some(to.to_owned()),
+                ..refused("GET", "5")
+            };
+            let own = named("late");
+            for (to, pauses) in [
+                ("https://accounts.other.test/o", false),
+                (own.as_str(), true),
+            ] {
+                for kind in ["Fetch", "Document"] {
+                    let mut scan = found_late(&["auth/google"]);
+                    let page = named("auth/google");
+                    pump(&mut scan, &mut 0);
+                    scan.tab_opened(&page, Some(0));
+                    hear(&scan, &behind(to, kind));
+                    assert_eq!(scan.site_pause.is_on(), pauses, "{to} {kind}");
+                    let again = pauses && kind == "Document";
+                    assert_eq!(scan.site_pause.refused(&page), again, "{to} {kind}");
+                }
+            }
+            // One that began elsewhere and ended here is an answer of this site.
+            let scan = found_late(&["orders"]);
+            let from_elsewhere = StoredRequest {
+                url: "https://other.test/go".to_owned(),
+                ..behind(&own, "Fetch")
+            };
+            hear(&scan, &from_elsewhere);
+            assert!(scan.site_pause.is_on());
+        }
+
+        /// A 503 without a word on how long is often one broken thing, as a frame is.
+        #[test]
+        fn a_broken_frame_is_no_page_that_the_site_refused() {
+            for (url, pauses) in [(named("widget"), false), (named("orders"), true)] {
+                let mut scan = found_late(&["orders", "users"]);
+                pump(&mut scan, &mut 0);
+                scan.tab_opened(&named("orders"), Some(0));
+                let broken = StoredRequest {
+                    response_headers: None,
+                    ..page_row(&url, 503, crate::app::now_ms())
+                };
+                hear(&scan, &broken);
+                assert_eq!(scan.site_pause.is_on(), pauses, "{url}");
+            }
+        }
+
+        #[test]
+        fn a_watched_page_whose_tab_was_closed_in_the_pause_is_said_to_have_failed() {
+            let mut scan = ScanRun::api_scan(LAB, 2);
+            let page = named("orders");
+            scan.phase = Phase::Workers;
+            scan.show_page(&page);
+            scan.tab_opened(&page, Some(1));
+            hear(&scan, &refused_page(&page));
+            assert!(scan.load_again(&page));
+            let status = |scan: &ScanRun| {
+                scan.tabs
+                    .iter()
+                    .find(|tab| tab.url == page)
+                    .map(|tab| tab.status)
+            };
+            assert_eq!(status(&scan), Some(TabStatus::Opening));
+            scan.tab_closed(1);
+            scan.tab_lost(&page);
+            assert_eq!(status(&scan), Some(TabStatus::Failed));
+        }
+
+        #[test]
+        fn a_refused_page_whose_tab_was_closed_in_the_pause_waits_for_another_tab() {
+            let mut scan = found_late(&["orders", "users"]);
+            scan.set_presser(|_| Presser::told(vec![AgentEvent::Done], Vec::new()));
+            scan.walk_first();
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            let users = named("users");
+            scan.tab_opened(&named("orders"), Some(0));
+            scan.tab_opened(&users, Some(1));
+            pump(&mut scan, &mut spawned);
+            hear(&scan, &refused_page(&users));
+            pump(&mut scan, &mut spawned);
+            scan.tab_closed(1);
+            scan.site_pause.wait(|| false);
+            let next = pump(&mut scan, &mut spawned);
+            assert!(
+                next.contains(&ScanAction::LoadInTab(1, users.clone())),
+                "{next:?}"
+            );
+            // What the app says of a load into a closed tab.
+            scan.tab_lost(&users);
+            scan.links_collected(0, "[]");
+            let next = pump(&mut scan, &mut spawned);
+            assert_eq!(next, [ScanAction::LoadInTab(0, users.clone())]);
+            scan.tab_opened(&users, Some(0));
+            pump(&mut scan, &mut spawned);
+            let state = scan.share.with(|ledger| ledger.page(&shape(&users)));
+            assert_eq!(state.flatten(), Some(PageState::Exploring(0)));
+        }
+
+        #[test]
+        fn the_start_page_is_loaded_once_more_before_its_links_are_read() {
+            use ScanAction::{CollectLinks, LoadInTab};
+            let mut scan = ScanRun::api_scan(LAB, 8);
+            scan.set_explore(true, false);
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.tab_opened(LAB, Some(0));
+            scan.start_page_loaded();
+            hear(&scan, &refused_page(LAB));
+            assert_eq!(pump(&mut scan, &mut spawned), []);
+            // What was read of the refusal says nothing, however long ago the tab opened.
+            scan.start_reads.as_mut().unwrap().opened -= SCAN_LINKS_WAIT;
+            scan.links_collected(0, "[]");
+            assert!(!scan.links_set);
+            scan.site_pause.wait(|| false);
+            assert_eq!(
+                pump(&mut scan, &mut spawned),
+                [LoadInTab(0, LAB.to_owned())]
+            );
+            assert_eq!(pump(&mut scan, &mut spawned), []);
+
+            scan.tab_opened(LAB, Some(0));
+            assert_eq!(scan.start_tab_unloaded(), Some(0));
+            scan.start_page_loaded();
+            // Refused again: its links are read as they are.
+            hear(&scan, &refused_page(LAB));
+            scan.site_pause.wait(|| false);
+            assert_eq!(pump(&mut scan, &mut spawned), [CollectLinks(0)]);
+        }
+
+        #[test]
+        fn a_scan_that_is_stopped_in_a_pause_ends_at_once() {
+            let mut scan = found_late(&["orders", "users"]);
+            assert_eq!(scan.may_ask(), Some(true));
+            hear(&scan, &refused("GET", "60"));
+            let mut spawned = 0;
+            assert_eq!(pump(&mut scan, &mut spawned), []);
+            assert_eq!(scan.may_ask(), Some(false));
+            scan.stop();
+            assert_eq!(scan.may_ask(), None);
+            let mut pumped = pump(&mut scan, &mut spawned);
+            pumped.extend(pump(&mut scan, &mut spawned));
+            assert_eq!(pumped, [ScanAction::ExportReport]);
+            // Only the time that it waited.
+            let notes = scan.notes(Lang::En).concat();
+            assert!(notes.contains("Seconds in all: 0."), "{notes}");
+        }
+
+        #[test]
+        fn a_presser_that_waits_for_the_site_is_not_idle_and_the_scan_not_quiet() {
+            let mut scan = found_late(&["orders", "users"]);
+            let long_ago = Instant::now().checked_sub(2 * EXPLORE_IDLE).unwrap();
+            let presser = Presser::told(Vec::new(), Vec::new());
+            let mut waits = Turn::pressing(presser, Job::new(named("orders")), 1);
+            // Nobody holds the session of a model.
+            let mut session = live_turn(&named("users"));
+            (waits.started, session.started) = (long_ago, long_ago);
+            scan.pool = vec![waits, session];
+            scan.quiet = Some(Quiet::new(long_ago));
+            hear(&scan, &refused("GET", "60"));
+            pump(&mut scan, &mut 0);
+            let left: Vec<_> = scan.pool.iter().map(|turn| turn.url.clone()).collect();
+            assert_eq!(left, [Some(named("orders"))]);
+            let quiet = scan.quiet.unwrap();
+            assert!(quiet.since.elapsed() < QUIET_MIN && quiet.changed.elapsed() < QUIET_STILL);
+        }
+
+        #[test]
+        fn the_report_says_for_how_long_the_site_wanted_a_pause() {
+            let mut scan = ScanRun::api_scan(LAB, 1);
+            assert_eq!(scan.notes(Lang::En), Vec::<String>::new());
+            // Each one after the pause before it.
+            let later = |secs| StoredRequest {
+                started_at: u64::MAX - 1,
+                ..refused("GET", secs)
+            };
+            hear(&scan, &later("7"));
+            assert_eq!(
+                scan.notes(Lang::En),
+                [
+                    "The site said that it got too many requests (HTTP 429 or 503). Pauses of the scan: 1. Seconds in all: 7. What was asked for at that moment can be missing here."
+                ]
+            );
+            assert_eq!(
+                scan.notes(Lang::Ko),
+                [
+                    "사이트가 요청이 너무 많다고 응답했습니다(HTTP 429 또는 503). 스캔이 쉰 횟수: 1. 쉰 시간: 모두 7초. 그때 요청한 것은 여기에 없을 수 있습니다."
+                ]
+            );
+            for _ in 0..6 {
+                hear(&scan, &later("60"));
+            }
+            let notes = scan.notes(Lang::En).concat();
+            assert!(notes.contains("scan: 6. Seconds in all: 300."), "{notes}");
+            assert!(
+                notes.ends_with(" The site still said so after that and the scan went on."),
+                "{notes}"
+            );
+            pump(&mut scan, &mut 0);
+            hear(&scan, &later("60"));
+            pump(&mut scan, &mut 0);
+            assert_eq!(times_said(&scan, Lang::En.t("scan.log.sitePausesUsed")), 1);
         }
 
         #[test]

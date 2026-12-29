@@ -64,6 +64,16 @@ pub fn error_message(e: impl Display) -> String {
     e.to_string()
 }
 
+/// The ref a selector names, `r12` or `@r12`. It goes the way of a ref, which knows the
+/// snapshot it is from. The page would take one behind a byte order mark as well.
+pub fn named_ref(selector: &str) -> Option<&str> {
+    let name = selector.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let name = name.strip_prefix('@').unwrap_or(name);
+    let digits = name.strip_prefix('r')?;
+    let number = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    number.then_some(name)
+}
+
 // --- replay_request header merge -------------------------------------------
 // Two failure modes this merge must prevent: CDP records lowercase header
 // names while agents override capitalized ones (a case-sensitive spread keeps

@@ -2,10 +2,13 @@
 //! without a model ([`crate::scan::check_again`]). It holds the scope that a Red Team scan of
 //! the same address would hold, and asks what such a scan asks.
 
+mod for_agent;
+
 use std::rc::Rc;
+use std::time::Duration;
 
 use futures::channel::oneshot;
-use gpui::Context;
+use gpui::{ClipboardItem, Context, Task};
 use rever_tools_api::tool::ToolContext;
 use rever_tools_redteam::findings::{
     Finding, Listed, export_scan_findings, list_findings, listed, save_check, store_version,
@@ -16,6 +19,12 @@ use super::history::{SINCE, since_without_removed};
 use super::{Browser, ScanHold, ToolAllow, now_ms, tool_registry};
 use crate::scan::{ScanRun, is_own_site};
 use crate::shell::findings_list::FINDINGS_PLACE;
+
+/// How long a button says that it copied.
+const COPIED: Duration = Duration::from_millis(1500);
+
+/// The finding whose button says so, and what ends that.
+pub(crate) type CopiedFinding = Option<(String, Task<()>)>;
 
 /// The finding that is checked again, from the click until its result is there.
 pub(crate) struct CheckAgain {
@@ -207,6 +216,24 @@ impl Browser {
             self.findings_scroll.scroll_to_item(at);
             self.scan_page_scroll.scroll_to_item(FINDINGS_PLACE);
         }
+    }
+
+    /// The button on the finding `id` that copies it as a task for a coding agent.
+    pub(crate) fn copy_finding_for_agent(&mut self, id: &str, cx: &mut Context<Self>) {
+        cx.notify();
+        // Without a text somebody removed the finding, and the next list says so.
+        let Some(text) = for_agent::finding_for_agent(&self.tool_context, id) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let ends = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED).await;
+            let _ = this.update(cx, |this, cx| {
+                this.copied_finding = None;
+                cx.notify();
+            });
+        });
+        self.copied_finding = Some((id.to_owned(), ends));
     }
 
     /// The user's answer to the question. A no leaves the finding as it is.

@@ -358,6 +358,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_cross_reference_reads_no_json_behind_a_script_tag() {
+        let ctx = checksum_context();
+        traffic(&ctx).upsert(
+            RequestPatch {
+                request_id: "me".into(),
+                url: Some("http://h/api/me.json".into()),
+                resource_type: Some("Script".into()),
+                response_body: Some(r#"{ "checksum": 1, "access_token": "fake-token-1" }"#.into()),
+                ..RequestPatch::default()
+            },
+            2,
+        );
+        let args = json!({ "requestId": "w1" });
+        let outside = call(WasmXref, &ctx, args.clone());
+        let (_, outside) = rever_tools_api::caller::as_external(outside).await;
+        let (_, inside) = call(WasmXref, &ctx, args).await;
+        for text in [outside, inside] {
+            assert!(text.contains("exports.checksum(2, 3)"), "{text}");
+            assert!(!text.contains("fake-token-1"), "{text}");
+        }
+    }
+
+    #[tokio::test]
     async fn returns_hint_when_no_modules_are_captured() {
         let expected = (
             false,
@@ -405,6 +428,36 @@ mod tests {
             assert!(!is_error, "{text}");
             assert!(text.starts_with("(module"), "{format}: {text}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_outside_caller_gets_no_strings_of_an_answer_that_is_no_module() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        use rever_tools_api::caller::as_external;
+
+        let secret = r#"{"access_token":"s3cr3t-at"}"#;
+        let answer = |id: &str, body: &str, base64: bool| RequestPatch {
+            response_body_base64: Some(base64),
+            ..wasm(id, "http://h/api/me", Some(body))
+        };
+        let ctx = context(vec![
+            answer("bytes", &STANDARD.encode(secret), true),
+            answer("text", secret, false),
+            wasm("w1", "http://h/sign.wasm", Some(CHECKSUM_WASM_B64)),
+        ]);
+        for id in ["bytes", "text"] {
+            let args = json!({ "requestId": id });
+            let refused = (true, format!("requestId {id} is no WebAssembly module"));
+            assert_eq!(
+                as_external(call(GrepWasm, &ctx, args.clone())).await,
+                refused
+            );
+            let (_, inside) = call(GrepWasm, &ctx, args).await;
+            assert!(inside.contains("s3cr3t-at"), "{inside}");
+        }
+        let (_, module) = as_external(call(GrepWasm, &ctx, json!({ "requestId": "w1" }))).await;
+        assert!(module.contains("checksum"), "{module}");
     }
 
     #[tokio::test]

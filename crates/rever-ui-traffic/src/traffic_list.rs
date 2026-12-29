@@ -13,7 +13,7 @@ use gpui::{
     AnyElement, BoxShadow, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, Rgba,
     Stateful, Window, div, point, prelude::*, px, rgba, uniform_list,
 };
-use rever_core::traffic::{ListFilter, StoredRequest, TrafficStore, is_static_request};
+use rever_core::traffic::{ListFilter, StoredRequest, TrafficStore, is_of_type, is_static_request};
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::text_input::TextInput;
 use rever_ui_kit::theme::{Theme, ThemeMode};
@@ -65,13 +65,15 @@ pub fn filter_entries<'a>(
     hide_static: bool,
 ) -> Vec<&'a TrafficEntry> {
     let query = js_trim(search).to_lowercase();
+    let kinds: Vec<String> = type_filter.iter().map(|kind| kind.to_lowercase()).collect();
     full.iter()
         .copied()
         .filter(|entry| {
             if hide_static && entry.is_static {
                 return false;
             }
-            if !type_filter.is_empty() && !type_filter.contains(&entry.resource_type.as_str()) {
+            let picked = |kind: &String| is_of_type(&entry.resource_type, kind);
+            if !kinds.is_empty() && !kinds.iter().any(picked) {
                 return false;
             }
             query.is_empty()
@@ -913,6 +915,21 @@ mod tests {
         // A type that "hide static" removes stays hidden even when it is picked.
         assert!(filter_entries(&full, "", &["Image"], true).is_empty());
         assert_eq!(ids(&filter_entries(&full, "", &["Image"], false)), ["img"]);
+    }
+
+    #[test]
+    fn xhr_button_and_fetch_button_show_the_calls_of_both_kinds() {
+        // The capture writes XHR for a fetch too. A HAR file has both names.
+        let mut all = sample();
+        all.push(entry("har", "GET", "https://api.test/v1/me", "Fetch"));
+        let full: Vec<&TrafficEntry> = all.iter().collect();
+        for picked in [&["XHR"][..], &["Fetch"], &["XHR", "Fetch"]] {
+            assert_eq!(
+                ids(&filter_entries(&full, "", picked, true)),
+                ["api", "har"],
+                "{picked:?}"
+            );
+        }
     }
 
     #[test]

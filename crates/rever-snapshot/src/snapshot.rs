@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use rever_tools_api::caller::{AgentId, sender};
+use rever_tools_api::caller::{AgentId, holder, in_saved_steps, keeps_refs};
 use rever_tools_api::tool::{BoxFuture, Browser, Input};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -35,7 +35,7 @@ use crate::layout::{
     CaptureResult, ClickScanPayload, MAX_SCANNED_ELEMENTS, MAX_SHADOW_DEPTH, NodeLayout,
     PageLayout, Viewport, capture_page_layout, scan_clickable,
 };
-use crate::meaning::{Laid, Meant, Numbers, Part, Stood, meanings};
+use crate::meaning::{Laid, Meaning, Meant, Moved, Numbers, Part, Stood, meanings};
 use crate::selector;
 
 /// The page-side half: a function expression called as `(script)(command, argument)`.
@@ -974,6 +974,22 @@ fn limits() -> Value {
     })
 }
 
+/// What each element of the page that may get a ref stands for ([`meanings`]).
+fn stand_for(trees: &Trees, layout: Option<&PageLayout>) -> HashMap<u64, Meaning> {
+    let frames = trees.frames.iter();
+    let documents = frames
+        .map(|frame| (&frame.by_id, frame.root_node_id.as_str()))
+        .chain(trees.root_id.as_deref().map(|root| (&trees.main, root)));
+    let laid = |node| {
+        let at = layout.and_then(|layout| layout.get(node));
+        at.map_or(Laid::default(), |at| Laid {
+            clickable: at.clickable,
+            hidden: !at.rendered,
+        })
+    };
+    meanings(documents, &laid)
+}
+
 fn capture_call() -> String {
     script_call("capture", &limits())
 }
@@ -1143,8 +1159,18 @@ impl Future for Sleep {
     }
 }
 
+/// What the refusal of a [`SnapshotOptions::steady`] ref says that is no more what it was.
+pub const OUTDATED: &str = "does not stand any more for what the last snapshot said";
+
+/// What the refusal of such a ref says when a clock was in the way. The same ref works from then
+/// on.
+pub const TICKS: &str = "A number there changes by itself and does not count from now on";
+
 /// How long an apparently unsettled page gets before the second look.
 const SETTLE_DELAY: Duration = Duration::from_millis(300);
+
+/// How long after a look a clock with seconds shows another one, also when its timer is late.
+const TICK: Duration = Duration::from_millis(1_200);
 
 /// Pause between wheel steps, so lazy-loading handlers fire the way they would for a person.
 const WHEEL_STEP_PAUSE: Duration = Duration::from_millis(40);
@@ -1160,11 +1186,13 @@ pub struct SnapshotOptions {
     /// element in view is not taken again.
     pub settled: bool,
     /// An element keeps its ref as long as its page lives, so that two outlines differ only in
-    /// what changed on the page.
+    /// what changed on the page. A use of the ref is refused when the element does not stand any
+    /// more for what the last outline said of it ([`OUTDATED`]).
     pub steady: bool,
-    /// The same for a caller that keeps what it was shown and reads only what changed: an
-    /// element also gets a new ref when it stands for something else now, no ref is ever
-    /// given to a second element, and [`SnapshotResult::document`] is set.
+    /// The same for a caller that may use a ref of an earlier outline: an element also gets a
+    /// new ref when it stands for something else now, no ref is ever given to a second
+    /// element, and each is judged when it is used ([`Snapshotter::ref_to_use`]).
+    /// [`SnapshotResult::document`] is set.
     pub kept: bool,
 }
 
@@ -1547,10 +1575,14 @@ struct State {
 }
 
 impl State {
-    /// Whether this caller read the page once, and the refs are of a later snapshot.
+    /// Whether this caller read the page once, and the refs are of a later snapshot. One whose
+    /// refs are judged also has to have read it: the answer to a macro shows it other ones, which
+    /// nothing would judge.
     fn is_of_another(&self) -> bool {
-        let read = self.read.get(&sender());
-        read.is_some_and(|read| *read != self.taken)
+        match self.read.get(&holder()) {
+            Some(read) => *read != self.taken,
+            None => self.taken > 0 && keeps_refs(),
+        }
     }
 
     /// The ref that the holder of the old one `r` most likely means now, and why.
@@ -1598,6 +1630,7 @@ impl State {
 pub struct Snapshotter {
     state: Mutex<State>,
     settle_delay: Duration,
+    tick: Duration,
 }
 
 impl Default for Snapshotter {
@@ -1605,6 +1638,7 @@ impl Default for Snapshotter {
         Self {
             state: Mutex::default(),
             settle_delay: SETTLE_DELAY,
+            tick: TICK,
         }
     }
 }
@@ -1629,7 +1663,7 @@ impl Snapshotter {
     /// The running caller got refs of a tab it names. Without a snapshot of its own here a
     /// ref it gives with no tab is one of those.
     pub fn read_another_tab(&self) {
-        self.state().read.entry(sender()).or_default();
+        self.state().read.entry(holder()).or_default();
     }
 
     /// What a ref of the current snapshot points at.
@@ -1668,7 +1702,7 @@ impl Snapshotter {
         browser: &dyn Browser,
         opts: SnapshotOptions,
     ) -> Result<SnapshotResult, String> {
-        let first = self.capture_snapshot(browser, opts).await?;
+        let first = self.capture_snapshot(browser, opts, None).await?;
 
         // "Actionable elements exist, none of them are visible" is what an unsettled
         // layout looks like: the boxes have been created but not yet placed, so they
@@ -1690,17 +1724,19 @@ impl Snapshotter {
         // shortcut: a flat pause, since the end of a load says nothing about the end of
         // the layout after it.
         sleep(self.settle_delay).await;
-        let mut second = self.capture_snapshot(browser, opts).await?;
+        let mut second = self.capture_snapshot(browser, opts, None).await?;
         if second.url == first.url {
             second.scroll_delta_y += first.scroll_delta_y;
         }
         Ok(if second.stats.refs > 0 { second } else { first })
     }
 
+    /// `judged` is the ref the page is read for, when nobody is to be shown it.
     async fn capture_snapshot(
         &self,
         browser: &dyn Browser,
         opts: SnapshotOptions,
+        judged: Option<&str>,
     ) -> Result<SnapshotResult, String> {
         let raw = browser.evaluate(&capture_call()).await?;
         let Captured {
@@ -1709,6 +1745,14 @@ impl Snapshotter {
             layout,
             cross_frames,
         } = read_capture(script_result(raw)?, opts.unrolled);
+        // The user may have selected another tab. The refs wait for theirs.
+        if let Some(r) = judged
+            && meta.taken != Some(self.state().taken)
+        {
+            return Err(format!(
+                "ref \"{r}\" is from another tab or an older snapshot than the last one of this page. Nothing was done. Call browser_snapshot and use a ref from it."
+            ));
+        }
         let pruned = !opts.full;
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let taken = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -1723,28 +1767,19 @@ impl Snapshotter {
                 && state.previous_mode == (opts.full, opts.unrolled);
             let previous = &state.previous_ref_targets;
 
+            let same_page = meta.taken == Some(state.taken);
             if opts.kept {
                 // Refs count only as long as the page has the elements of the last snapshot,
                 // and this caller was the one who took it.
-                let follows = meta.taken == Some(state.taken)
-                    && state.read.get(&sender()) == Some(&state.taken);
-                if !follows {
+                if !same_page || state.read.get(&holder()) != Some(&state.taken) {
                     state.numbers.start_over();
                     state.document += 1;
                 }
-                let frames = trees.frames.iter();
-                let documents = frames
-                    .map(|frame| (&frame.by_id, frame.root_node_id.as_str()))
-                    .chain(trees.root_id.as_deref().map(|root| (&trees.main, root)));
-                let laid = |node| {
-                    let at = layout.as_ref().and_then(|layout| layout.get(node));
-                    at.map_or(Laid::default(), |at| Laid {
-                        clickable: at.clickable,
-                        hidden: !at.rendered,
-                    })
-                };
-                state.numbers.read(meanings(documents, &laid));
-            } else if !opts.steady {
+                state.numbers.read(stand_for(&trees, layout.as_ref()));
+            } else if opts.steady {
+                let now = stand_for(&trees, layout.as_ref());
+                state.numbers.read_by_node(now, same_page);
+            } else {
                 // These refs are numbered from r1 again and none is judged when it is used.
                 state.numbers.start_over();
             }
@@ -1847,7 +1882,7 @@ impl Snapshotter {
             }
         }
         // Last: a call that was cut off before showed its caller nothing.
-        self.state().read.insert(sender(), taken);
+        self.state().read.insert(holder(), taken);
         Ok(result)
     }
 
@@ -1871,39 +1906,118 @@ impl Snapshotter {
     }
 
     /// What `r` points at, for an action that is about to use it. A ref that keeps its number
-    /// ([`SnapshotOptions::kept`]) is judged once more, since the page may have put another row
-    /// into its element, or drawn its row anew, since the last snapshot. The element and what
-    /// is around it are read alone for that, and the page only when they are not what they were.
+    /// ([`SnapshotOptions::kept`], [`SnapshotOptions::steady`]) is judged once more, since the
+    /// page may have put another row into its element, or drawn its row anew, since the last
+    /// snapshot. The element and what is around it are read alone for that, and the page only
+    /// when they are not what they were.
     /// shortcut: what a page does between this and the action is not noticed. Judge it in the
     /// call of the action if that moment ever matters.
     /// shortcut: where that place is most of the page this costs a second reading of it. Read
     /// only the words near the element then, if that ever shows.
     pub async fn ref_to_use(&self, browser: &dyn Browser, r: &str) -> Result<RefEntry, String> {
-        let (stood, known, (full, unrolled)) = {
+        self.refs_of_a_macro(browser).await?;
+        let (stood, known, by_node, (full, unrolled)) = {
             let state = self.state();
             if state.is_of_another() {
                 drop(state);
                 return Err(self.no_ref(r));
             }
-            let stood = state.numbers.stood(r);
-            (stood, state.refs.contains_key(r), state.previous_mode)
+            let by_node = state.numbers.go_by_node();
+            let known = state.refs.contains_key(r);
+            // By its node alone only what the last outline shows is known.
+            let stood = state.numbers.stood(r).filter(|_| known || !by_node);
+            (stood, known, by_node, state.previous_mode)
         };
         if let Some(stood) = stood
             // One that is gone may say again what it did.
             && !(known && self.stands(browser, r, &stood).await)
         {
+            if by_node {
+                self.judge_node(browser, r, &stood, unrolled).await?;
+                return self.ref_entry(r).ok_or_else(|| self.no_ref(r));
+            }
             let opts = SnapshotOptions {
                 full,
                 unrolled,
                 kept: true,
                 ..SnapshotOptions::default()
             };
-            self.capture_snapshot(browser, opts).await?;
-            if let Some(refusal) = self.moved(browser, r).await {
+            self.capture_snapshot(browser, opts, Some(r)).await?;
+            if self.ref_entry(r).is_none() {
+                let refusal = self.moved(browser, r).await;
+                let refusal = refusal.unwrap_or_else(|| self.no_ref(r));
+                let moved = self.state().numbers.moved(r);
+                self.ticks(browser, moved, unrolled).await;
                 return Err(refusal);
             }
         }
         self.ref_entry(r).ok_or_else(|| self.no_ref(r))
+    }
+
+    /// A step of a saved macro names a ref by its number in an outline that starts at r1. When the
+    /// refs at hand are somebody else's, or none, it gets that outline first.
+    async fn refs_of_a_macro(&self, browser: &dyn Browser) -> Result<(), String> {
+        let own = {
+            let state = self.state();
+            state.taken > 0 && state.read.get(&None) == Some(&state.taken)
+        };
+        if own || !in_saved_steps() {
+            return Ok(());
+        }
+        let taken = self.take_snapshot(browser, SnapshotOptions::default());
+        taken.await.map(drop)
+    }
+
+    /// The judgement of a ref that keeps its number whatever its element says. What the caller
+    /// was shown stays the measure: it, or a rule of the app, decided by that.
+    async fn judge_node(
+        &self,
+        browser: &dyn Browser,
+        r: &str,
+        stood: &Stood,
+        unrolled: bool,
+    ) -> Result<(), String> {
+        let page = self.read_page(browser, unrolled).await?.unwrap_or_default();
+        let still = self.state().numbers.still(stood, page.get(&stood.node));
+        let Err(moved) = still else {
+            return Ok(());
+        };
+        let clock = match self.ticks(browser, moved, unrolled).await {
+            true => format!(" {TICKS}."),
+            false => String::new(),
+        };
+        Err(format!(
+            "ref \"{r}\" {OUTDATED}: its element left the page or has another name, or its row changed.{clock} Nothing was done. Call browser_snapshot and choose again by what it says."
+        ))
+    }
+
+    /// What each node stands for now, which nobody is shown. `None` when the page is not the one
+    /// of the last snapshot.
+    async fn read_page(
+        &self,
+        browser: &dyn Browser,
+        unrolled: bool,
+    ) -> Result<Option<HashMap<u64, Meaning>>, String> {
+        let raw = browser.evaluate(&capture_call()).await?;
+        let page = read_capture(script_result(raw)?, unrolled);
+        let same_page = page.meta.taken == Some(self.state().taken);
+        Ok(same_page.then(|| stand_for(&page.trees, page.layout.as_ref())))
+    }
+
+    /// Whether numbers that `moved` do so by themselves: the page is read once more a moment later
+    /// for that. A clock does not count from then on.
+    async fn ticks(
+        &self,
+        browser: &dyn Browser,
+        moved: Option<Box<Moved>>,
+        unrolled: bool,
+    ) -> bool {
+        let Some(moved) = moved else {
+            return false;
+        };
+        sleep(self.tick).await;
+        let page = self.read_page(browser, unrolled).await.ok().flatten();
+        page.is_some_and(|page| self.state().numbers.ticks(&moved, &page))
     }
 
     /// Whether the page still has the element of the ref `r` with the same name in the same
@@ -1914,13 +2028,10 @@ impl Snapshotter {
     }
 
     /// The refusal of a ref that is gone because numbers in the row of its element moved. The
-    /// holder is told what the row says now, and the ref that is named goes without them.
+    /// holder is told what the row says now.
     async fn moved(&self, browser: &dyn Browser, r: &str) -> Option<String> {
         let (now, node, row, moved) = {
             let state = self.state();
-            if state.refs.contains_key(r) {
-                return None;
-            }
             let (now, entry, how) = state.meant(r)?;
             let node = entry.backend_node_id;
             let Meant::Element(moved) = how else {
@@ -1932,10 +2043,8 @@ impl Snapshotter {
             (now.clone(), node, state.numbers.now(node)?.row, moved)
         };
         let row = self.look(browser, &now, row).await?;
-        let mut state = self.state();
-        let refusal = state.gone(r, Some(&row.says(node, &moved, MAX_UNITS)));
-        state.numbers.moves(node, &moved);
-        Some(refusal)
+        let row = row.says(node, &moved, MAX_UNITS);
+        Some(self.state().gone(r, Some(&row)))
     }
 
     /// The place with the script's number `place` around the element of `r`, read alone.
@@ -2132,6 +2241,7 @@ impl Snapshotter {
             can_scroll: bool,
             scroll_top: f64,
         }
+        self.refs_of_a_macro(browser).await?;
         let (chain, target) = self.target(r)?;
         let scroll_state = async || -> Result<ScrollState, String> {
             script_result(
@@ -2335,6 +2445,7 @@ mod tests {
     fn snapshotter() -> Snapshotter {
         Snapshotter {
             settle_delay: Duration::ZERO,
+            tick: Duration::ZERO,
             ..Snapshotter::default()
         }
     }
@@ -3259,14 +3370,7 @@ mod tests {
         let after = buttons(&[(12, "Undo"), (10, "Add"), (11, "Remove")]);
         let browser = FakeBrowser::with_captures([before.payload(), after.payload()]);
         let snapshotter = snapshotter();
-        let opts = SnapshotOptions {
-            steady: true,
-            ..SnapshotOptions::default()
-        };
-        let trees = [(), ()].map(|()| {
-            let taken = snapshotter.take_snapshot(&browser, opts);
-            block_on(taken).unwrap().tree
-        });
+        let trees = [(), ()].map(|()| steady(&snapshotter, &browser).tree);
         assert_eq!(
             trees[1],
             lines(&[
@@ -3277,6 +3381,321 @@ mod tests {
             ])
         );
         assert!(trees[0].contains("\"Remove\" [ref=r2]"));
+    }
+
+    fn steady(snapshotter: &Snapshotter, browser: &FakeBrowser) -> SnapshotResult {
+        let opts = SnapshotOptions {
+            steady: true,
+            ..SnapshotOptions::default()
+        };
+        block_on(snapshotter.take_snapshot(browser, opts)).unwrap()
+    }
+
+    /// A tab of a scan with an outline of `page`.
+    fn steady_tab(page: &Page) -> (Snapshotter, FakeBrowser) {
+        let (browser, snapshotter) = (FakeBrowser::with_captures([page.payload()]), snapshotter());
+        steady(&snapshotter, &browser);
+        (snapshotter, browser)
+    }
+
+    /// The element of the steady ref `r`, once the page is as `now` and nobody took a snapshot
+    /// of that.
+    fn steady_use(
+        (snapshotter, browser): &(Snapshotter, FakeBrowser),
+        now: &Page,
+        r: &str,
+    ) -> Result<u64, String> {
+        *browser.now.lock().unwrap() = Some(now.payload());
+        let entry = block_on(snapshotter.ref_to_use(browser, r))?;
+        Ok(entry.backend_node_id)
+    }
+
+    /// What `use_it` gives when the page is as the first one of `pages` once it is read, and as
+    /// the second one a moment later.
+    fn as_it_goes_on<T>(browser: &FakeBrowser, pages: [&Page; 2], use_it: impl FnOnce() -> T) -> T {
+        let pages = pages.map(Page::payload);
+        browser.captures.lock().unwrap().extend(pages);
+        let used = use_it();
+        browser.captures.lock().unwrap().clear();
+        used
+    }
+
+    #[test]
+    fn a_steady_ref_is_refused_until_the_next_outline_shows_its_other_row() {
+        let list = orders(&[(20, "Ann"), (30, "Bob")]);
+        let tab = steady_tab(&list);
+        assert_eq!(steady_use(&tab, &list, "r1"), Ok(21));
+        // Each element has the text of the other row.
+        let filled = orders(&[(20, "Bob"), (30, "Ann")]);
+        for _ in 0..2 {
+            let error = steady_use(&tab, &filled, "r1").unwrap_err();
+            assert!(error.contains(OUTDATED), "{error}");
+            assert!(error.contains("Nothing was done"), "{error}");
+        }
+        // Its row is back.
+        assert_eq!(steady_use(&tab, &list, "r1"), Ok(21));
+        *tab.1.now.lock().unwrap() = Some(filled.payload());
+        let tree = steady(&tab.0, &tab.1).tree;
+        assert_eq!(refs_with(&tree, "Delete"), ["r1", "r2"]);
+        assert_eq!(steady_use(&tab, &filled, "r1"), Ok(21));
+    }
+
+    #[test]
+    fn a_steady_ref_whose_row_stayed_costs_one_look() {
+        let list = orders(&[(20, "Ann"), (30, "Bob")]);
+        let tab = steady_tab(&list);
+        let before = tab.1.calls().len();
+        assert!(steady_use(&tab, &list, "r2").is_ok());
+        let calls = tab.1.calls().split_off(before);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].contains("\"action\":\"look\""), "{calls:?}");
+    }
+
+    #[test]
+    fn a_steady_ref_is_refused_when_its_element_left_or_got_another_name() {
+        let tab = steady_tab(&buttons(&[(10, "Add"), (11, "Follow"), (12, "Undo")]));
+        let now = buttons(&[(10, "Add"), (11, "Unfollow")]);
+        assert_eq!(steady_use(&tab, &now, "r1"), Ok(10));
+        for r in ["r2", "r3"] {
+            let error = steady_use(&tab, &now, r).unwrap_err();
+            assert!(error.contains(OUTDATED), "{r}: {error}");
+        }
+        let error = steady_use(&tab, &now, "r9").unwrap_err();
+        assert!(error.starts_with("unknown ref"), "{error}");
+    }
+
+    /// A row with a clock, which another one follows.
+    #[test]
+    fn a_clock_refuses_a_steady_ref_once() {
+        let offers = |second: u64, names: [&str; 2]| {
+            let row = |name: &str| format!("{name} ends in 02:13:{second}");
+            let [one, two] = names.map(row);
+            orders(&[(20, &one), (30, &two)])
+        };
+        let names = ["Shoe", "Hat"];
+        let tab = steady_tab(&offers(45, names));
+        let first = offers(44, names);
+        let refused = as_it_goes_on(&tab.1, [&first, &offers(43, names)], || {
+            steady_use(&tab, &first, "r1")
+        });
+        let refused = refused.unwrap_err();
+        assert!(refused.contains(TICKS), "{refused}");
+        // Also before the next outline.
+        assert_eq!(steady_use(&tab, &offers(42, names), "r1"), Ok(21));
+        steady(&tab.0, &tab.1);
+        assert_eq!(steady_use(&tab, &offers(41, names), "r1"), Ok(21));
+        // The other words of the row still count.
+        assert!(steady_use(&tab, &offers(40, ["Hat", "Shoe"]), "r1").is_err());
+    }
+
+    /// Rows that say the same but for their numbers, whose elements the page fills by their place.
+    fn numbered(numbers: &[u64]) -> Page {
+        let names = numbers.iter().map(|number| format!("Order {number}"));
+        let names: Vec<_> = names.collect();
+        let ids = (20..).step_by(10);
+        orders(
+            &ids.zip(names.iter().map(String::as_str))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn the_number_of_the_next_record_counts_as_the_one_before_did() {
+        // One stays for a second, and in the last list another one is there by then.
+        let lists: [[&[u64]; 2]; 2] = [
+            [&[1043, 1044], &[1043, 1044]],
+            [&[1042, 1043, 1044], &[1043, 1044, 1045]],
+        ];
+        for [first, then] in lists {
+            let before: Vec<u64> = (1041..).take(first.len()).collect();
+            let last: Vec<u64> = then.iter().map(|number| number + 9).collect();
+            let (first, then) = (&numbered(first), &numbered(then));
+
+            let tab = steady_tab(&numbered(&before));
+            let refused = as_it_goes_on(&tab.1, [first, then], || steady_use(&tab, first, "r1"));
+            let refused = refused.unwrap_err();
+            assert!(!refused.contains(TICKS), "{refused}");
+            *tab.1.now.lock().unwrap() = Some(then.payload());
+            steady(&tab.0, &tab.1);
+            assert_eq!(steady_use(&tab, then, "r1"), Ok(21));
+            let error = steady_use(&tab, &numbered(&last), "r1").unwrap_err();
+            assert!(error.contains(OUTDATED), "{error}");
+
+            let browser = FakeBrowser::with_captures([numbered(&before).payload()]);
+            let snapshotter = snapshotter();
+            kept_by("one", &snapshotter, &browser);
+            let refused = as_it_goes_on(&browser, [first, then], || {
+                used(&snapshotter, &browser, first, "r1").map(drop)
+            });
+            assert!(refused.is_err());
+            *browser.now.lock().unwrap() = Some(then.payload());
+            let tree = kept_by("one", &snapshotter, &browser).tree;
+            let r = &refs_with(&tree, "Delete")[0];
+            assert!(used(&snapshotter, &browser, then, r).is_ok(), "{r}");
+            assert!(used(&snapshotter, &browser, &numbered(&last), r).is_err());
+        }
+    }
+
+    #[test]
+    fn the_number_of_a_record_counts_beside_a_clock_in_the_same_text() {
+        let order = |number: u64, second: u64| {
+            let text = format!("Order {number}, reserved for 09:{second}");
+            orders(&[(20, &text), (30, "Order 7, paid")])
+        };
+        let tab = steady_tab(&order(1041, 45));
+        let first = order(1041, 44);
+        let refused = as_it_goes_on(&tab.1, [&first, &order(1041, 43)], || {
+            steady_use(&tab, &first, "r1")
+        });
+        assert!(refused.unwrap_err().contains(TICKS));
+        assert_eq!(steady_use(&tab, &order(1041, 42), "r1"), Ok(21));
+        assert!(steady_use(&tab, &order(1042, 41), "r1").is_err());
+    }
+
+    /// A queue that fills its rows by their place, with a time beside each record that runs.
+    #[test]
+    fn the_number_of_a_record_counts_while_the_time_beside_it_runs() {
+        let ticket: fn(u64) -> String = |nth| format!("Ticket {} waiting", 1041 + nth);
+        let slot: fn(u64) -> String = |nth| format!("Slot {}:00 held for", 9 + nth);
+        // The records came some seconds one after the other. With one second between them the
+        // next one shows the same time in the next second.
+        for (record, gap, kept) in [
+            (ticket, 19, false),
+            (ticket, 19, true),
+            (ticket, 1, false),
+            (ticket, 1, true),
+            (slot, 19, false),
+            (slot, 19, true),
+        ] {
+            let queue = |taken: u64, second: u64| {
+                let row = |nth: u64| {
+                    let time = 192 + second - gap * nth;
+                    format!("{} 0{}:{:02}", record(nth), time / 60, time % 60)
+                };
+                let [one, two] = [taken, taken + 1].map(row);
+                orders(&[(20, &one), (30, &two)])
+            };
+            let tab = (snapshotter(), FakeBrowser::default());
+            // The ref of the first row in an outline of `page`.
+            let outline = |page: &Page| {
+                *tab.1.now.lock().unwrap() = Some(page.payload());
+                let tree = match kept {
+                    true => kept_by("one", &tab.0, &tab.1).tree,
+                    false => steady(&tab.0, &tab.1).tree,
+                };
+                refs_with(&tree, "Delete").remove(0)
+            };
+            let press = |r: &str, pages: [&Page; 2]| {
+                as_it_goes_on(&tab.1, pages, || match kept {
+                    true => used(&tab.0, &tab.1, pages[0], r).map(|entry| entry.backend_node_id),
+                    false => steady_use(&tab, pages[0], r),
+                })
+            };
+            // One is taken before the press and the next one a second later.
+            let two_are_taken = |taken: u64, second: u64| {
+                let r = outline(&queue(taken, second));
+                let [first, then] = [1, 2].map(|more| queue(taken + more, second + 19 + more));
+                assert!(press(&r, [&first, &then]).is_err());
+                let r = outline(&then);
+                assert_eq!(press(&r, [&then, &then]), Ok(21));
+                let next = queue(taken + 3, second + 22);
+                let pressed = press(&r, [&next, &next]);
+                assert!(pressed.is_err(), "{} {gap} {kept}", record(taken + 3));
+            };
+            two_are_taken(0, 0);
+
+            // The record stays while its time runs.
+            let r = outline(&queue(3, 30));
+            assert!(press(&r, [&queue(3, 31), &queue(3, 32)]).is_err());
+            let r = outline(&queue(3, 33));
+            let now = queue(3, 34);
+            assert_eq!(
+                press(&r, [&now, &now]),
+                Ok(21),
+                "{} {gap} {kept}",
+                record(3)
+            );
+
+            // Now that its time is known for a clock.
+            two_are_taken(3, 35);
+        }
+    }
+
+    #[test]
+    fn a_control_with_a_clock_in_its_name_is_refused_once() {
+        // A button, and a card that is one link, each beside another one of its kind.
+        for (role, row, names) in [
+            ("button", "generic", ["Checkout, reserved"; 2]),
+            ("button", "listitem", ["Checkout, reserved", "Leave in"]),
+            ("link", "listitem", ["Shoe ends in", "Hat ends in"]),
+        ] {
+            let page = |titles: [&str; 2], second: u64| {
+                let mut page = Page::new();
+                for (at, name) in names.into_iter().enumerate() {
+                    let (id, y) = (20 + 10 * at as u64, 100.0 * at as f64);
+                    page.el(2, id, row, "", [0.0, y, 900.0, 40.0]);
+                    page.text(id, titles[at]);
+                    let name = format!("{name} 0{}:{second}", 9 - at);
+                    page.el(id, id + 1, role, &name, [100.0, y, 90.0, 40.0]);
+                }
+                page
+            };
+            let at = |second| page(["Ann", "Bob"], second);
+            let tab = steady_tab(&at(45));
+            let refused = as_it_goes_on(&tab.1, [&at(44), &at(43)], || {
+                steady_use(&tab, &at(44), "r1")
+            });
+            let refused = refused.unwrap_err();
+            assert!(refused.contains(TICKS), "{refused}");
+            assert_eq!(steady_use(&tab, &at(42), "r1"), Ok(21), "{role}");
+
+            let browser = FakeBrowser::with_captures([at(45).payload()]);
+            let snapshotter = snapshotter();
+            kept_by("one", &snapshotter, &browser);
+            let refused = as_it_goes_on(&browser, [&at(44), &at(43)], || {
+                used(&snapshotter, &browser, &at(44), "r1").map(drop)
+            });
+            assert!(refused.is_err());
+            *browser.now.lock().unwrap() = Some(at(42).payload());
+            let shown = |tree: &str| refs_with(tree, &format!("{} 09:", names[0])).remove(0);
+            let r = shown(&kept_by("one", &snapshotter, &browser).tree);
+            let entry = used(&snapshotter, &browser, &at(41), &r);
+            assert_eq!(entry.unwrap().backend_node_id, 21, "{role}");
+            // The next outline has it by the same ref.
+            *browser.now.lock().unwrap() = Some(at(40).payload());
+            assert_eq!(shown(&kept_by("one", &snapshotter, &browser).tree), r);
+
+            // The row still counts, also of one that its name told from the others before.
+            let swapped = page(["Bob", "Ann"], 41);
+            assert!(steady_use(&tab, &swapped, "r1").is_err(), "{role} {row}");
+            let refused = used(&snapshotter, &browser, &swapped, &r).is_err();
+            assert!(refused, "{role} {row}");
+        }
+    }
+
+    #[test]
+    fn a_name_with_the_number_of_another_record_is_refused_each_time() {
+        let page = |number: u64| buttons(&[(10, &format!("Delete order {number}")), (11, "Undo")]);
+        let tab = steady_tab(&page(1041));
+        for (at, now) in [(1041, 1043), (1043, 1044)] {
+            *tab.1.now.lock().unwrap() = Some(page(at).payload());
+            steady(&tab.0, &tab.1);
+            assert_eq!(steady_use(&tab, &page(at), "r1"), Ok(10));
+            let error = steady_use(&tab, &page(now), "r1").unwrap_err();
+            assert!(
+                error.contains(OUTDATED) && !error.contains(TICKS),
+                "{error}"
+            );
+        }
+
+        let browser = FakeBrowser::with_captures([page(1041).payload()]);
+        let snapshotter = snapshotter();
+        kept_by("one", &snapshotter, &browser);
+        for (r, now) in [("r1", 1043), ("r3", 1044)] {
+            assert!(used(&snapshotter, &browser, &page(now), r).is_err(), "{r}");
+        }
+        let entry = used(&snapshotter, &browser, &page(1044), "r4");
+        assert_eq!(entry.unwrap().backend_node_id, 10);
     }
 
     /// The next outline for the agent `who`, which keeps the ones it got.
@@ -3498,6 +3917,25 @@ mod tests {
         );
     }
 
+    /// The user has another tab in front, or the tab went on to another page.
+    #[test]
+    fn a_ref_waits_for_its_page_while_another_one_is_here() {
+        let list = orders(&[(20, "Ann"), (30, "Bob")]);
+        let browser = FakeBrowser::with_captures([list.payload()]);
+        let snapshotter = snapshotter();
+        kept_by("one", &snapshotter, &browser);
+        let number = std::mem::take(&mut *browser.taken.lock().unwrap());
+        // Its elements have the same numbers.
+        let error = used(&snapshotter, &browser, &orders(&[(20, "Cid")]), "r1").unwrap_err();
+        assert!(error.contains("is from another tab"), "{error}");
+        assert!(error.contains("Nothing was done"), "{error}");
+        // Nobody was shown the other page, so it keeps no elements for it.
+        assert_eq!(*browser.taken.lock().unwrap(), Value::Null);
+        *browser.taken.lock().unwrap() = number;
+        let back = used(&snapshotter, &browser, &list, "r1").unwrap();
+        assert_eq!(back.backend_node_id, 21);
+    }
+
     #[test]
     fn a_ref_of_another_reader_is_not_judged() {
         let list = orders(&[(20, "Ann"), (30, "Bob")]);
@@ -3638,7 +4076,11 @@ mod tests {
                 let browser = FakeBrowser::with_captures([offers(names, 45).payload()]);
                 let snapshotter = snapshotter();
                 kept_by("one", &snapshotter, &browser);
-                let error = used(&snapshotter, &browser, &offers(names, 44), "r1").unwrap_err();
+                let first = offers(names, 44);
+                let refused = as_it_goes_on(&browser, [&first, &offers(names, 43)], || {
+                    used(&snapshotter, &browser, &first, "r1").map(drop)
+                });
+                let error = refused.unwrap_err();
                 assert!(
                     error.ends_with(
                         "Its element is r3 now: button \"Buy\". Its row says now: \"Shoe Ends in 02:13:44 Buy\"."
@@ -4233,8 +4675,8 @@ mod tests {
     #[test]
     fn a_ref_of_a_named_tab_is_refused_without_the_tab() {
         let page = buttons(&[(10, "Add")]);
-        let browser = FakeBrowser::with_captures([page.payload()])
-            .with_actions([(); 2].map(|()| json!({ "ok": true })));
+        let browser =
+            FakeBrowser::with_captures([page.payload()]).with_actions([json!({ "ok": true })]);
         let snapshotter = snapshotter();
         snap(&snapshotter, &browser, false);
         let agent = || AgentId::from_wire(Some("two"));
@@ -4244,8 +4686,9 @@ mod tests {
                 snapshotter.focus_ref(&browser, "r1"),
             ))
         };
-        // One that never read anything may have the ref from the user.
-        assert_eq!(focus(), Ok(()));
+        // One that never read anything has to look first.
+        let refused = focus().unwrap_err();
+        assert!(refused.contains("call browser_snapshot"), "{refused}");
         block_on(as_external_agent(agent(), async {
             snapshotter.read_another_tab();
         }));
@@ -5253,6 +5696,35 @@ mod tests {
     }
 
     #[test]
+    fn page_script_takes_what_comes_by_key_for_no_other_row() {
+        let Some(run) = run_harness() else { return };
+        assert_eq!(
+            run["byKey"],
+            json!({
+                "shown": ["Ann", null],
+                "typed": ["Anna", "Ann"],
+                "fast": ["Annas!", "Ann"],
+                "back": ["Annas", "Ann"],
+                "other": ["Bobby", "Bob"],
+                "script": ["Cid", null],
+                "afterScript": ["Cid!", "Cid"],
+                "prevented": ["Dora", null],
+                "untrusted": ["Dorax", null],
+                "composed": ["김한", "김"],
+                "late": ["Dor!", "Dor"],
+                "pasted": ["123", "1212", null, "Order 1041"],
+                "editors": [
+                    { "text": "Hello\u{a0}", "first": "Hello" },
+                    { "text": "Hello y", "first": "Hello\u{a0}" },
+                    null,
+                ],
+                "secretKept": false,
+                "hiddenKept": [true, false, false],
+            })
+        );
+    }
+
+    #[test]
     fn page_script_types_over_no_field_that_is_read_only_or_disabled() {
         let Some(run) = run_harness() else { return };
         let refused = r#"{"error":"the field is read only"}"#;
@@ -5583,6 +6055,11 @@ mod tests {
             ("another", false, true),
             ("signs", false, true),
             ("korean", false, true),
+            ("user", false, true),
+            ("userLast", false, true),
+            ("userFirst", false, false),
+            ("hidden", false, false),
+            ("hiddenUser", false, true),
         ] {
             let reply: Value = serde_json::from_str(run["facts"][field].as_str().unwrap()).unwrap();
             assert_eq!(
@@ -5590,6 +6067,13 @@ mod tests {
                 (&json!(form), &json!(theirs)),
                 "{field}"
             );
+        }
+        let kept = json!([{ "text": null, "first": "" }, false]);
+        assert_eq!(run["keptOfHidden"], kept);
+        // What the user wrote was there before the agent, and what the agent wrote was not.
+        for (field, filled) in [("user", true), ("userFirst", true), ("userLast", false)] {
+            let reply: Value = serde_json::from_str(run["facts"][field].as_str().unwrap()).unwrap();
+            assert_eq!(reply["ok"]["filled"], filled, "{field}");
         }
     }
 

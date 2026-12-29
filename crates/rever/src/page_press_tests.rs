@@ -11,6 +11,7 @@ use futures::StreamExt;
 use rever_scope::fence::{self, OwnSiteScan};
 use rever_tools_api::tool::{Browser, LoadState, ToolContext, ToolRegistry};
 use rever_tools_api::utils::Content;
+use rever_tools_browser::browser::{OUTDATED, TICKS};
 use rever_tools_debug::intercept::{InterceptRule, InterceptState, Mode, Stage};
 use serde_json::json;
 use url::Url;
@@ -115,8 +116,10 @@ enum Step {
     Enter(&'static str, &'static str),
     /// Text as one edit of the page.
     Insert(&'static str, &'static str),
+    /// A click, once this script changed the page that the snapshot was of.
+    Late(&'static str, &'static str),
 }
-use Step::{Click, Enter, Insert, Type};
+use Step::{Click, Enter, Insert, Late, Type};
 
 /// Which tab the agent drives.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -309,11 +312,15 @@ fn drive(page: &Page, steps: &[Step], tab: In) -> Vec<String> {
         };
         let mut said = Vec::new();
         for step in steps {
-            let (Click(name) | Type(name, _) | Enter(name, _) | Insert(name, _)) = step;
+            let (Click(name) | Type(name, _) | Enter(name, _) | Insert(name, _) | Late(name, _)) =
+                step;
             let r = ref_of(&call("browser_snapshot", json!({})).await, name);
             browser.evaluate("log.length = 0").await.unwrap();
+            if let Late(_, script) = step {
+                browser.evaluate(script).await.unwrap();
+            }
             said.push(match step {
-                Click(_) => call("browser_click", json!({ "ref": r })).await,
+                Click(_) | Late(..) => call("browser_click", json!({ "ref": r })).await,
                 Type(_, text) => call("browser_type", json!({ "ref": r, "text": text })).await,
                 Insert(_, text) => {
                     call("browser_insert_text", json!({ "ref": r, "text": text })).await
@@ -2009,6 +2016,69 @@ fn what_cannot_be_undone_is_refused_to_a_worker(pages: &Pages) {
     assert_eq!(site.got(), ["POST /kept", "POST /print"]);
 }
 
+/// A page puts another record into a row that a session of a scan has read. The rules of the scan
+/// went by the row it read, so a press there reaches neither of the two.
+fn a_worker_presses_nothing_in_a_row_that_is_another_one_by_now(pages: &Pages) {
+    let site = Site::start(format!(
+        "{HEAD}<ul><li><b></b><button>Approve</button></li><li><b></b><button>Approve</button></li></ul>\
+        <script>function fill(names) {{ names.forEach((name, at) => {{\
+        const row = document.querySelectorAll('li')[at]; row.firstChild.textContent = name;\
+        row.lastChild.onclick = () => write('POST', '/' + name); }}); }}\
+        fill(['Anna', 'Ben'])</script>"
+    ));
+    let page = &pages.open(&site.address, In::Worker);
+    let late = Late("\"Approve\"", "fill(['Ben', 'Anna'])");
+    let said = drive(page, &[late, Click("\"Approve\"")], In::Worker);
+    settle(page);
+    assert!(said[0].contains(OUTDATED), "{said:#?}");
+    assert_eq!(site.got(), ["POST /Ben"], "{said:#?}");
+}
+
+/// A button that counts down in its name says something else at each press.
+fn a_worker_presses_a_button_with_a_clock_in_its_name(pages: &Pages) {
+    let site = Site::start(format!(
+        "{HEAD}<button id=pay onclick=\"fetch('/paid', {{ method: 'POST' }})\"></button>\
+        <script>let left = 598; const tick = () => {{ left--; byId('pay').textContent =\
+        'Checkout (reserved 0' + Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0') + ')'; }};\
+        tick(); setInterval(tick, 400)</script>"
+    ));
+    let page = &pages.open(&site.address, In::Worker);
+    let press = || Late("\"Checkout (reserved", "tick()");
+    let said = drive(page, &[press(), press()], In::Worker);
+    settle(page);
+    assert!(said[0].contains(TICKS), "{said:#?}");
+    assert_eq!(site.got(), ["POST /paid"], "{said:#?}");
+}
+
+/// Real keys, while the page puts another record into the field that has the focus and says
+/// nothing of it. Only what a key wrote is typed text, also when two keys come at once.
+fn what_a_page_puts_under_the_caret_is_no_typed_text(pages: &Pages) {
+    let site = Site::start(format!(
+        "{HEAD}<input id=name aria-label=Name value=Bob><p>\
+        <div id=note role=textbox aria-label=Note contenteditable>Hello</div>"
+    ));
+    let page = &pages.open(&site.address, In::Front);
+    let typed = |id: &str, name: &'static str, text: &'static str| {
+        let said = drive(page, &[Type(name, text)], In::Front);
+        settle(page);
+        let known = format!(
+            "(({{ first, text }}) => first + ' > ' + text)(window.__reverSnapshot.typed.get(byId('{id}')) || {{}})"
+        );
+        (page.evaluate(&known), said)
+    };
+    let is = |known: &str| format!("Ok(String({known:?}))");
+    let (known, said) = typed("name", "\"Name\"", "by");
+    assert_eq!(known, is("Bob > Bobby"), "{said:#?}");
+    let (known, said) = typed("note", "\"Note\"", " you");
+    assert_eq!(known, is("Hello > Hello you"), "{said:#?}");
+    // After the agent read the page, and with the focus in the field already.
+    page.evaluate(
+        "byId('name').focus(); byId('name').onmousedown = () => { byId('name').value = 'Cid'; }; 1",
+    );
+    let (known, said) = typed("name", "\"Name\"", "!");
+    assert_eq!(known, is("Cid > Cid!"), "{said:#?}");
+}
+
 /// A form gives its field for a name that forms have themselves, as every browser does it
 /// (`LegacyOverrideBuiltIns` of `HTMLFormElement`): `form.title.value`. What a page writes there
 /// goes to the attribute.
@@ -2111,6 +2181,11 @@ fn the_links_of_a_visitor_are_read_without_the_session(pages: &Pages) {
             }
             let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
             let path = text.split(' ').nth(1).unwrap_or_default().to_owned();
+            // Servo asks for the icon by itself, at any time. It is no request of the visitor, and
+            // a cookie in its answer could take the place of the one that is set below.
+            if path == "/favicon.ico" {
+                continue;
+            }
             let signed_in = text.contains("sid=mine");
             keep.lock().unwrap().push(format!("{path} {signed_in}"));
             let body = match (&*path, signed_in) {
@@ -2234,6 +2309,9 @@ pub(crate) fn presses_and_keys_of_an_agent(headless: &mut Headless) {
             what_only_opens_something_says_so,
             a_script_that_a_page_takes_from_outside_is_seen,
             what_cannot_be_undone_is_refused_to_a_worker,
+            a_worker_presses_nothing_in_a_row_that_is_another_one_by_now,
+            a_worker_presses_a_button_with_a_clock_in_its_name,
+            what_a_page_puts_under_the_caret_is_no_typed_text,
             a_drawn_switch_for_good_is_refused_to_a_worker,
             a_form_gives_its_fields_before_what_forms_have_themselves,
             a_form_with_such_fields_is_read_filled_and_sent,

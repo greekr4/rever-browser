@@ -1721,14 +1721,17 @@ impl Engine {
         }
     }
 
-    /// Whether the tab's page finished loading, or its load was stopped. A tab that is
-    /// gone has not.
+    /// Whether the tab's page finished loading, or its load was stopped, and no other page is on
+    /// its way. A tab that is gone has not.
     pub fn loaded(&self, id: TabId) -> bool {
         self.page(id).is_some_and(|page| {
-            matches!(
-                page.webview.load_status(),
-                servo::LoadStatus::Complete | servo::LoadStatus::Stopped
-            )
+            let state = self.page_loads.get(webview_key(page.webview.id()));
+            let on_its_way = state.is_some_and(|state| state.pending);
+            !on_its_way
+                && matches!(
+                    page.webview.load_status(),
+                    servo::LoadStatus::Complete | servo::LoadStatus::Stopped
+                )
         })
     }
 

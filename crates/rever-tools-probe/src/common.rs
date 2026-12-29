@@ -481,7 +481,7 @@ mod tests {
         let mut body = Some(r#"{"n":1}"#.to_owned());
         assert!(!mark_param(&mut url, &mut body, "username"));
         assert_eq!(body.as_deref(), Some(r#"{"n":1}"#));
-        // sqli, ssti and cmd mark the body through form_slot_to_marker.
+        // sqli and cmd mark the body through form_slot_to_marker.
         let marked: Value = serde_json::from_str(&form_slot_to_marker(
             r#"{"n":1,"username":"lab"}"#,
             "username",

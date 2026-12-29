@@ -5,10 +5,11 @@
 use rever_snapshot::snapshot::{Insert, insert_text_selector};
 use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{ToolContext, ToolDef, ToolRegistry};
+use rever_tools_api::utils::named_ref;
 use serde_json::json;
 
 use crate::browser::{scan_refusal, snapshot_after_in};
-use crate::gestures::{named_ref, snapshotter_for};
+use crate::gestures::snapshotter_for;
 use crate::page_wait::Expect;
 use crate::{Args, schema, tab_ref_schema, tab_target};
 
@@ -128,13 +129,14 @@ mod tests {
         (browser, ctx)
     }
 
-    /// The `act` calls that reached the page, each as its JSON argument.
+    /// The `act` calls that did something, each as its JSON argument.
     fn acts(browser: &FakeBrowser) -> Vec<Value> {
         browser
             .calls()
             .iter()
             .filter_map(|call| call.strip_prefix("script:(\"act\", "))
-            .map(|rest| serde_json::from_str(rest.strip_suffix(')').unwrap()).unwrap())
+            .map(|rest| serde_json::from_str::<Value>(rest.strip_suffix(')').unwrap()).unwrap())
+            .filter(|act| act["action"] != "look")
             .collect()
     }
 
@@ -163,7 +165,7 @@ mod tests {
             (json!({ "selector": "#code" }), "otp", "one-time code field"),
             (json!({ "ref": "r1" }), "card", "payment card field"),
         ] {
-            let (browser, ctx) = ready([json!({ "ok": kind })]).await;
+            let (browser, ctx) = as_external(ready([json!({ "ok": kind })])).await;
             let mut args = target.clone();
             args["text"] = json!("hunter2");
             let out = as_external(call(&BrowserInsertText, &ctx, args.clone())).await;
@@ -271,7 +273,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn paste_refuses_a_secret_field_for_outside_callers() {
-        let (_, ctx) = ready([json!({ "ok": "password" })]).await;
+        let (_, ctx) = as_external(ready([json!({ "ok": "password" })])).await;
         let args = json!({ "ref": "r1", "text": "x" });
         let out = as_external(call(&BrowserPaste, &ctx, args)).await;
         assert!(out.unwrap_err().contains("password field"));

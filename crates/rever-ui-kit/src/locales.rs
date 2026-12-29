@@ -507,6 +507,11 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "요청 내용을 읽지 못했습니다.",
     ),
     ("drawer.overview", "overview", "개요"),
+    (
+        "drawer.protobuf",
+        "Decoded without a schema. #1 is field number 1.",
+        "스키마 없이 풀어 쓴 내용입니다. #1은 1번 필드입니다.",
+    ),
     ("drawer.queryParams", "Query params", "쿼리 파라미터"),
     ("drawer.request", "Request", "요청"),
     ("drawer.requestBody", "Request body", "요청 본문"),
@@ -1238,6 +1243,7 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "에이전트가 끝날 때까지 기다리세요.",
     ),
     ("scan.again.button", "Check again", "다시 확인"),
+    ("scan.again.copy", "Copy for agent", "에이전트용 복사"),
     (
         "scan.again.down",
         "Could not check. The server did not answer or had an error.",
@@ -1457,6 +1463,11 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "페이지가 {host}도 호출합니다. 소유를 확인한 호스트이니 따로 스캔할 수 있습니다.",
     ),
     (
+        "scan.log.pageAgain",
+        "The site refused {page} for now. The page is loaded once more.",
+        "사이트가 지금은 {page} 요청을 거절했습니다. 페이지를 한 번 더 엽니다.",
+    ),
+    (
         "scan.log.pagesFound",
         "{n} pages found → opening tabs",
         "{n}개 페이지 발견 → 탭 열기",
@@ -1471,6 +1482,16 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "scan.log.scopeExpand",
         "Scope + connected hosts: {hosts}",
         "연결 호스트 범위 추가: {hosts}",
+    ),
+    (
+        "scan.log.sitePause",
+        "The site answered HTTP {status}. The scan waits {secs} s.",
+        "사이트가 HTTP {status}로 응답했습니다. 스캔이 {secs}초 기다립니다.",
+    ),
+    (
+        "scan.log.sitePausesUsed",
+        "The site still gets too many requests after 5 minutes of pauses in all. The scan goes on without another one.",
+        "모두 5분을 기다린 뒤에도 사이트가 요청이 너무 많다고 합니다. 스캔은 더 기다리지 않고 계속합니다.",
     ),
     (
         "scan.log.toolsUnavailable",
@@ -1624,6 +1645,11 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "사이트가 요청에 다 응답하지 않아 결과를 알 수 없는 점검이 {n}개 있습니다({calls}). {why} 그곳에 발견이 없어도 안전하다는 뜻은 아닙니다.",
     ),
     (
+        "scan.silent.blocked",
+        "It answered HTTP 403 to everything. A firewall may stand in front of it or the login ended.",
+        "모두 HTTP 403으로 응답했습니다. 앞에 방화벽이 있거나 로그인이 끝났을 수 있습니다.",
+    ),
+    (
         "scan.silent.busy",
         "It answered with HTTP 429 or 502 to 504.",
         "HTTP 429나 502나 503이나 504로 응답했습니다.",
@@ -1654,6 +1680,16 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "제한 시간 안에 응답이 오지 않았습니다.",
     ),
     (
+        "scan.sitePause",
+        "The site said that it got too many requests (HTTP 429 or 503). Pauses of the scan: {n}. Seconds in all: {secs}. What was asked for at that moment can be missing here.",
+        "사이트가 요청이 너무 많다고 응답했습니다(HTTP 429 또는 503). 스캔이 쉰 횟수: {n}. 쉰 시간: 모두 {secs}초. 그때 요청한 것은 여기에 없을 수 있습니다.",
+    ),
+    (
+        "scan.sitePausesUsed",
+        "The site still said so after that and the scan went on.",
+        "그 뒤에도 사이트가 같은 응답을 했지만 스캔은 계속했습니다.",
+    ),
+    (
         "scan.status.collecting",
         "redteam: collecting endpoints",
         "redteam: 엔드포인트 수집",
@@ -1671,6 +1707,11 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("scan.step.probe", "endpoint", "엔드포인트 점검"),
     ("scan.step.proof", "proof", "발견 증명"),
     ("scan.step.secondLook", "second look", "다시 보기"),
+    (
+        "scan.stoppedEarly",
+        "The scan was stopped before its end. What is not listed here may not have been checked.",
+        "스캔이 끝나기 전에 멈췄습니다. 여기에 없는 것은 점검하지 않은 것일 수 있습니다.",
+    ),
     ("scan.tab.error", "Error", "오류"),
     ("scan.tab.found", "{n} found", "발견 {n}"),
     ("scan.tab.loading", "Loading", "로딩"),

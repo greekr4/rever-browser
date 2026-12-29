@@ -328,7 +328,7 @@ pub fn mask_pii(text: &str) -> String {
 }
 
 /// [`mask_pii`] for an address, which stays one: a secret in it is `****`.
-fn mask_address(url: &str) -> String {
+pub fn mask_address(url: &str) -> String {
     mask_pii(&mask_address_values(url))
 }
 
@@ -1268,24 +1268,64 @@ fn missing_proof(f: &DedupableFinding) -> &'static str {
     }
 }
 
-/// How to repair the kind of weakness `f` is: by its machine check, or else by the kind its
-/// title and tags name. Of several kinds it is the one of the first tag. `None` when there
-/// is no text for them: the text of another tag is about another weakness.
-fn fix_of(f: &DedupableFinding) -> Option<&'static str> {
-    // A session writes `open-redirect`, and `xss_stored` is an `xss`.
-    let text = |id: &str| {
-        let id = id.to_ascii_lowercase().replace('-', "_");
-        match id.as_str() {
-            "smuggling" => fix_hint("http_smuggling"),
-            "cswsh" => fix_hint("websocket"),
-            _ => fix_hint(&id).or_else(|| fix_hint(id.split('_').next()?)),
-        }
+/// The check that looks for the kind `id`: a session writes `open-redirect`, and `xss_stored`
+/// is an `xss`.
+pub(crate) fn check_for(id: &str) -> String {
+    let id = id.to_ascii_lowercase().replace('-', "_");
+    match id.as_str() {
+        "smuggling" => "http_smuggling".to_owned(),
+        "cswsh" => "websocket".to_owned(),
+        _ if fix_hint(&id).is_some() => id,
+        _ => id.split('_').next().unwrap_or_default().to_owned(),
+    }
+}
+
+fn check_of(f: &DedupableFinding) -> Option<&str> {
+    f.extra.get("machineCheck").and_then(Value::as_str)
+}
+
+/// Whether `check` looks for what a session calls `kind`.
+fn looks_for(check: &str, kind: &str) -> bool {
+    let wider = match check {
+        "idor" | "broken_auth" => kind == "access_control",
+        // A login without a state is a CSRF, and a foreign address of return a redirect.
+        "oauth" => ["csrf", "open_redirect"].contains(&kind),
+        "open_redirect" => kind == "oauth_redirect",
+        // Only what is said about a token joins its finding, and no kind has the name.
+        "jwt" => true,
+        _ => false,
     };
-    let check = f.extra.get("machineCheck").and_then(Value::as_str);
-    if let Some(fix) = check.and_then(text) {
+    wider || check_for(kind) == check
+}
+
+/// Whether the machine check of `f` looks for the weakness that leads it. "Nobody checks who
+/// asks" is one finding, whoever found it: a session can have proven an IDOR where the check
+/// asked without a login. True without a check.
+pub fn is_of_its_check(f: &DedupableFinding) -> bool {
+    let kinds = weakness::leading(f);
+    // A title of the scan is the one of its check.
+    kinds.is_empty()
+        || f.title.starts_with("Machine probe ")
+        || check_of(f).is_none_or(|check| kinds.iter().any(|kind| looks_for(check, kind)))
+}
+
+/// How to repair the weakness that leads `f`: by its machine check when that one looks for it,
+/// or else by the kind its title names, or its tags. Of several kinds it is the one of the
+/// first tag. `None` when there is no text for them: the text of another tag is about another
+/// weakness.
+pub fn fix_of(f: &DedupableFinding) -> Option<&'static str> {
+    let check = match check_of(f) {
+        None => is_token_claim(f).then_some("jwt"),
+        check => check.filter(|_| is_of_its_check(f)),
+    };
+    if let Some(fix) = check.and_then(|check| fix_hint(&check_for(check))) {
         return Some(fix);
     }
-    let kinds = weakness::kinds(f);
+    let text = |kind: &str| match check_for(kind).as_str() {
+        "access_control" => fix_hint("missing_right"),
+        check => fix_hint(check),
+    };
+    let kinds = weakness::leading(f);
     let fixes: Vec<_> = kinds.iter().filter_map(|kind| text(kind)).collect();
     if kinds.len() == 1 {
         return fixes.first().copied();
@@ -2349,12 +2389,12 @@ mod tests {
     // deterministically rather than left to the worker.
 
     #[test]
-    fn email_keeps_only_first_2_chars_and_domain_real_leaked_values() {
+    fn email_keeps_only_first_2_chars_and_domain() {
         assert_eq!(
-            mask_pii("email rnjstnfls00@naver.com here"),
-            "email rn****@naver.com here"
+            mask_pii("email applicant07@example.com here"),
+            "email ap****@example.com here"
         );
-        assert_eq!(mask_pii("greekr3@nate.com"), "gr****@nate.com");
+        assert_eq!(mask_pii("member3@example.net"), "me****@example.net");
     }
 
     #[test]
@@ -5014,6 +5054,10 @@ mod tests {
             }
             row
         };
+        let of_kind = |kind: &str, mut row: Value| {
+            row["kind"] = json!(kind);
+            row
+        };
         let fix = |id: &str| format!("\nb\n\n**Fix:** {}\n", fix_hint(id).unwrap());
         for (row, expected) in [
             // The check knows better than the tags.
@@ -5054,6 +5098,117 @@ mod tests {
                 row("GET /orders/7: IDOR", None, &["jwt", "idor"]),
                 fix("idor"),
             ),
+            // The check found another weakness than the one that leads.
+            (
+                row(
+                    "PATCH /orders/{id}: IDOR",
+                    Some("broken_auth"),
+                    &["machine-probe", "broken_auth", "idor"],
+                ),
+                fix("idor"),
+            ),
+            (
+                row(
+                    "GET /orders/{id}: broken auth",
+                    Some("idor"),
+                    &["machine-probe", "idor", "broken-auth"],
+                ),
+                fix("broken_auth"),
+            ),
+            (
+                row(
+                    "Machine probe confirmed: broken_auth (PATCH /orders/7)",
+                    Some("broken_auth"),
+                    &["idor", "machine-probe", "broken_auth"],
+                ),
+                fix("broken_auth"),
+            ),
+            // Only the check has seen another spelling of a refused address.
+            (
+                row("GET /a", Some("access_control"), &["access_control"]),
+                fix("access_control"),
+            ),
+            (
+                row(
+                    "DELETE /users/{id}: a user can delete others",
+                    None,
+                    &["access-control"],
+                ),
+                fix("missing_right"),
+            ),
+            // A session has a wider word for what these checks look for.
+            (
+                row(
+                    "GET /orders/{id}: broken access control",
+                    Some("idor"),
+                    &["machine-probe", "idor", "access-control"],
+                ),
+                fix("idor"),
+            ),
+            (
+                row(
+                    "GET /me: missing access control",
+                    Some("broken_auth"),
+                    &["machine-probe", "broken_auth"],
+                ),
+                fix("broken_auth"),
+            ),
+            (
+                row(
+                    "GET /authorize: CSRF without a state",
+                    Some("oauth"),
+                    &["machine-probe", "oauth", "csrf"],
+                ),
+                fix("oauth"),
+            ),
+            (
+                row(
+                    "GET /authorize: open redirect",
+                    Some("oauth"),
+                    &["machine-probe", "oauth"],
+                ),
+                fix("oauth"),
+            ),
+            (
+                row(
+                    "GET /authorize: any redirect_uri is taken",
+                    Some("open_redirect"),
+                    &["machine-probe", "open_redirect"],
+                ),
+                fix("open_redirect"),
+            ),
+            // No kind is named after a token, so a session picks the nearest one.
+            (
+                of_kind(
+                    "broken_auth",
+                    row(
+                        "GET /me: JWT without expiry",
+                        Some("jwt"),
+                        &["machine-probe", "jwt"],
+                    ),
+                ),
+                fix("jwt"),
+            ),
+            (
+                of_kind(
+                    "broken_auth",
+                    row("GET /me: JWT without expiry", None, &["jwt"]),
+                ),
+                fix("jwt"),
+            ),
+            // An effect in the title says less than a cause in the tags, when that one has a text.
+            (
+                row("POST /login?email=: auth bypass", None, &["sqli"]),
+                fix("sqli"),
+            ),
+            (
+                row(
+                    "PATCH /orders/{id}: IDOR",
+                    None,
+                    &["mass-assignment", "idor"],
+                ),
+                fix("idor"),
+            ),
             // These two have a text under another name.
             (row("a", None, &["smuggling"]), fix("http_smuggling")),
             (row("a", None, &["cswsh"]), fix("websocket")),
@@ -5065,6 +5220,52 @@ mod tests {
             assert!(report.contains(&expected), "{report}");
             let fixes = usize::from(expected.contains("Fix"));
             assert_eq!(report.matches("**Fix:**").count(), fixes, "{report}");
+        }
+    }
+
+    /// Nobody checks who asks is one finding, and what has to be repaired is what leads it.
+    #[tokio::test]
+    async fn a_joined_finding_is_repaired_by_what_leads_it() {
+        const ORDER: &str = "http://127.0.0.1:8099/api/orders/1043";
+        for (check, title, tag, lead) in [
+            (
+                "broken_auth",
+                "PATCH /api/orders/{id}: IDOR",
+                "idor",
+                "idor",
+            ),
+            (
+                "idor",
+                "PATCH /api/orders/{id}: broken auth",
+                "broken-auth",
+                "broken_auth",
+            ),
+        ] {
+            for (check_first, proven) in
+                [(true, false), (false, false), (true, true), (false, true)]
+            {
+                let dir = TempDir::new();
+                let ctx = dir.ctx(None);
+                let severity = if proven { "critical" } else { "medium" };
+                let hit = || MachineFinding {
+                    url: ORDER.to_owned(),
+                    ..hit(check, "PATCH /api/orders/:id", severity, proven)
+                };
+                if check_first {
+                    persist_machine_findings(&ctx, vec![hit()]);
+                }
+                session_adds(&ctx, (title, tag, ORDER), "high", "validated").await;
+                if !check_first {
+                    persist_machine_findings(&ctx, vec![hit()]);
+                }
+                let all = reported(&list_findings(&ctx));
+                let [row] = all.as_slice() else {
+                    panic!("{all:?}");
+                };
+                let expected = if proven { check } else { lead };
+                assert_eq!(fix_of(row), fix_hint(expected), "{row:?}");
+                assert_eq!(is_of_its_check(row), proven, "{row:?}");
+            }
         }
     }
 

@@ -15,6 +15,7 @@ use rever_analysis::source_scan::{SourceFindings, scan_sources};
 use rever_core::traffic::StoredRequest;
 use rever_scan_report::SOURCE_MAP;
 use rever_scope::fence;
+use rever_scope::site_pause::SitePause;
 use rever_tools_scripts::sourcemap::{ScriptMap, named_map, read_map};
 use url::Url;
 
@@ -92,9 +93,15 @@ impl Originals {
 
     /// Asks for the maps of the scripts among `rows` ([`crate::scan_report::script_rows`]) that
     /// no reading asked for yet, and reads them one after the other.
-    pub(crate) fn read(&self, rows: &[Arc<StoredRequest>], calls: &SiteCalls, stop: &AtomicBool) {
-        self.read_with(rows, calls, stop, async |map| {
-            read_map(&map, MAP_BYTES).await
+    pub(crate) fn read(
+        &self,
+        rows: &[Arc<StoredRequest>],
+        calls: &SiteCalls,
+        stop: &AtomicBool,
+        pause: &SitePause,
+    ) {
+        self.read_with(rows, calls, stop, pause, async |map| {
+            read_map(&map, MAP_BYTES, pause).await
         });
     }
 
@@ -103,6 +110,7 @@ impl Originals {
         rows: &[Arc<StoredRequest>],
         calls: &SiteCalls,
         stop: &AtomicBool,
+        pause: &SitePause,
         ask: impl AsyncFn(String) -> Result<ScriptMap, String>,
     ) {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -134,9 +142,13 @@ impl Originals {
                 continue;
             };
             let kind = usize::from(named.is_none());
+            let done = |known: &Known| known.misses[kind] == MISSES || known.asked.contains(*url);
+            if !done(&self.known()) && !map.starts_with("data:") {
+                pause.wait(over);
+            }
             {
                 let mut known = self.known();
-                if known.misses[kind] == MISSES || known.asked.contains(*url) {
+                if done(&known) {
                     continue;
                 }
                 // A map that stands in its script needs no waiting.
@@ -157,7 +169,17 @@ impl Originals {
                 Either::Left((Ok(map), _)) if !over() => {
                     room = room.saturating_sub(map.size);
                     self.known().misses[kind] = 0;
-                    self.take(url, body, map, &over);
+                    let cut = self.take(url, body, map, &over);
+                    // The next reading takes the rest. A map that gave nothing in the time of a
+                    // whole reading would not end.
+                    if cut.is_some_and(|new| new > 0 || !first) {
+                        self.known().asked.remove(*url);
+                    }
+                }
+                // The site gets too many requests, which says nothing about its maps. The next
+                // reading asks for this one again.
+                Either::Left((Err(_), _)) if pause.is_on() => {
+                    self.known().asked.remove(*url);
                 }
                 // The end of a script that is not whole can name a map: a guess beside it that
                 // fails says nothing about the others.
@@ -195,12 +217,19 @@ impl Originals {
     }
 
     /// Reads the original files of `map`, the one of the script `url` with the text `body`, until
-    /// it is `over`. Each is dropped before the next one comes.
-    pub(crate) fn take(&self, url: &str, body: &str, mut map: ScriptMap, over: &dyn Fn() -> bool) {
-        let mut read = 0;
+    /// it is `over`. Each is dropped before the next one comes. When that is before the end, it
+    /// gives how many new files it read, and the script has no places yet.
+    pub(crate) fn take(
+        &self,
+        url: &str,
+        body: &str,
+        mut map: ScriptMap,
+        over: &dyn Fn() -> bool,
+    ) -> Option<usize> {
+        let (mut read, mut cut) = (0, false);
         for (file, text) in map.take_texts() {
             if over() {
-                self.known().late = true;
+                cut = true;
                 break;
             }
             let name = map.file(file).map(|file| shown(&file));
@@ -247,11 +276,15 @@ impl Originals {
         let mut files = Vec::new();
         let mut numbers: HashMap<usize, Option<u32>> = HashMap::new();
         // The static pass and the analysts read no more of a script.
-        let stretches = map.stretches(body, SOURCE_BODY_BYTES).into_iter();
-        let stretches = stretches.map(|(at, from)| {
+        let stretches = match cut {
+            true => Vec::new(),
+            false => map.stretches(body, SOURCE_BODY_BYTES),
+        };
+        let stretches = stretches.into_iter().map(|(at, from)| {
             let from = from.and_then(|(file, line)| {
                 let number = numbers.entry(file).or_insert_with(|| {
-                    let name = map.file(file).filter(|_| !over())?;
+                    cut |= over();
+                    let name = map.file(file).filter(|_| !cut)?;
                     files.push(shown(&name));
                     Some(small(files.len() - 1))
                 });
@@ -264,13 +297,18 @@ impl Originals {
         let size = names + stretches.len() * size_of::<Stretch>();
         let mut known = self.known();
         known.new = (known.new.0 + 1, known.new.1 + read);
+        if cut {
+            known.late = true;
+            return Some(read);
+        }
         if known.size + size > PLACES {
             known.late = true;
-            return;
+            return None;
         }
         known.size += size;
         let places = Places { files, stretches };
         known.places.insert(url.to_owned(), places);
+        None
     }
 
     /// What the original files name.
@@ -395,12 +433,17 @@ mod tests {
     ) -> Vec<String> {
         let asked = Mutex::new(Vec::new());
         let stop = AtomicBool::new(false);
-        originals.read_with(rows, &SiteCalls::default(), &stop, async |map| {
+        let pause = no_pause();
+        originals.read_with(rows, &SiteCalls::default(), &stop, &pause, async |map| {
             let answer = answer(&map);
             asked.lock().unwrap().push(map);
             answer
         });
         asked.into_inner().unwrap()
+    }
+
+    fn no_pause() -> SitePause {
+        SitePause::new(SITE)
     }
 
     fn no_map(_: &str) -> Result<ScriptMap, String> {
@@ -576,12 +619,41 @@ mod tests {
     fn a_scan_that_was_stopped_waits_for_no_map() {
         let originals = Originals::default();
         let stop = AtomicBool::new(false);
+        let pause = no_pause();
         let rows = [script("/js/a.js", "a()")];
-        originals.read_with(&rows, &SiteCalls::default(), &stop, async |_| {
+        originals.read_with(&rows, &SiteCalls::default(), &stop, &pause, async |_| {
             stop.store(true, Ordering::Relaxed);
             futures::future::pending().await
         });
         assert_eq!(originals.news(), None);
+    }
+
+    /// Three misses in a row would end the maps of the site.
+    #[test]
+    fn a_site_that_gets_too_many_requests_is_asked_for_its_maps_again() {
+        let originals = Originals::default();
+        let names = ["/js/a.js", "/js/b.js", "/js/c.js"];
+        let rows = names.map(|name| script(name, "a()"));
+        let (pause, stop) = (no_pause(), AtomicBool::new(false));
+        let asked = Mutex::new(Vec::new());
+        originals.read_with(&rows, &SiteCalls::default(), &stop, &pause, async |_| {
+            asked.lock().unwrap().push(Instant::now());
+            pause.answered(rever_scope::site_pause::Answer {
+                url: SITE,
+                sent_ms: u64::MAX - 1,
+                status: 429,
+                retry_after: Some("1"),
+                is_page: false,
+            });
+            Err("HTTP 429".to_owned())
+        });
+        let asked = asked.into_inner().unwrap();
+        assert_eq!(asked.len(), 3);
+        let waited = |at: &[Instant]| at[1] - at[0] > Duration::from_millis(900);
+        assert!(asked.windows(2).all(waited), "{asked:?}");
+        assert_eq!(read(&originals, &rows, no_map).len(), 3);
+        // Those were misses.
+        assert!(read(&originals, &[script("/js/d.js", "a()")], no_map).is_empty());
     }
 
     #[test]
@@ -595,10 +667,11 @@ mod tests {
         ];
         let originals = Originals::default();
         let stop = AtomicBool::new(false);
+        let pause = no_pause();
         let asked = Mutex::new(Vec::new());
         // The time ends with the answer for the second one.
         let read = |last: &str| {
-            originals.read_with(&rows, &SiteCalls::default(), &stop, async |at| {
+            originals.read_with(&rows, &SiteCalls::default(), &stop, &pause, async |at| {
                 stop.store(at.ends_with(last), Ordering::Relaxed);
                 asked.lock().unwrap().push(at);
                 map_of(map.clone())
@@ -614,6 +687,65 @@ mod tests {
         stop.store(false, Ordering::Relaxed);
         assert_eq!(read("/none"), 2);
         assert!(["b", "c"].iter().all(|name| place(name).is_some()));
+    }
+
+    /// A map with 1,500 files in `folder`, each with a call of its own.
+    fn many_files(folder: &str) -> Result<ScriptMap, String> {
+        let files = 0..1_500;
+        let texts: Vec<String> = files
+            .clone()
+            .map(|n| format!("fetch('/api/a{n}')"))
+            .collect();
+        let names: Vec<String> = files.map(|n| format!("{folder}/{n}.js")).collect();
+        map_of(json!({ "sources": names, "sourcesContent": texts, "mappings": "AAAA" }))
+    }
+
+    #[test]
+    fn the_next_reading_takes_the_files_of_a_map_that_the_time_left_out() {
+        let originals = Originals::default();
+        let rows = [script("/js/a.js", "a()")];
+        let stop = AtomicBool::new(false);
+        let pause = no_pause();
+        std::thread::scope(|threads| {
+            // The time ends after the first files.
+            threads.spawn(|| {
+                while originals.known().read.is_empty() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
+            originals.read_with(&rows, &SiteCalls::default(), &stop, &pause, async |_| {
+                many_files("src")
+            });
+        });
+        let first = originals.found().endpoints.len();
+        assert!((1..1_500).contains(&first), "{first}");
+        let place = || originals.place(&format!("{SITE}/js/a.js"), 0);
+        assert_eq!(place(), None);
+        let line = format!("Read 1 source map(s) with {first} new file(s) of the site");
+        assert_eq!(originals.news(), Some(line));
+
+        assert_eq!(read(&originals, &rows, |_| many_files("src")).len(), 1);
+        let found = originals.found().endpoints;
+        let calls: HashSet<&str> = found.iter().map(|call| call.url.as_str()).collect();
+        assert_eq!((found.len(), calls.len()), (1_500, 1_500));
+        assert_eq!(place(), Some(("src/0.js".to_owned(), 1)));
+        assert!(read(&originals, &rows, |_| many_files("src")).is_empty());
+    }
+
+    #[test]
+    fn a_map_that_gives_nothing_in_one_reading_is_not_asked_for_again() {
+        let originals = Originals::default();
+        let rows = [script("/js/a.js", "a()")];
+        let stop = &AtomicBool::new(false);
+        let pause = no_pause();
+        std::thread::scope(|threads| {
+            originals.read_with(&rows, &SiteCalls::default(), stop, &pause, async |_| {
+                threads.spawn(move || stop.store(true, Ordering::Relaxed));
+                many_files("node_modules/a")
+            });
+        });
+        assert!(read(&originals, &rows, no_map).is_empty());
     }
 
     #[test]

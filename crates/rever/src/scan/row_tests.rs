@@ -192,6 +192,37 @@ fn a_page_whose_tab_somebody_closed_gets_another_one() {
     assert_eq!([1, 2, 6, 7].map(again), [2, 1, 2, 1]);
 }
 
+/// The site refuses all pages, and their tabs are closed before the pause is over.
+#[test]
+fn pages_whose_tabs_all_close_in_a_pause_get_other_tabs() {
+    let mut row = Row::of(8);
+    let refused = (1..=8).map(|n| StoredRequest {
+        method: "GET".to_owned(),
+        url: page(n),
+        resource_type: "Document".to_owned(),
+        status: Some(429),
+        started_at: crate::app::now_ms(),
+        response_headers: Some([("retry-after".to_owned(), "1".to_owned())].into()),
+        tab_id: Some(7),
+        ..StoredRequest::default()
+    });
+    let refused: Vec<StoredRequest> = refused.collect();
+    let refused: Vec<&StoredRequest> = refused.iter().collect();
+    row.scan.hear_answers(&refused, &[7].into());
+    row.pump();
+    (1..=8).for_each(|tab| row.scan.tab_closed(tab));
+    row.open.clear();
+    row.scan.site_pause.wait(|| false);
+    row.pump();
+    // What the app says of a load into a closed tab.
+    (1..=8).for_each(|n| row.scan.tab_lost(&page(n)));
+    row.pump();
+    assert_eq!(row.open.len(), 8);
+    let row = row.run();
+    let pages: std::collections::BTreeSet<&String> = row.worked.iter().collect();
+    assert_eq!((pages.len(), row.most), (8, 8));
+}
+
 #[test]
 fn a_done_page_keeps_its_tab_until_another_page_needs_it() {
     let mut row = Row::of(9);

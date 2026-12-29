@@ -368,6 +368,10 @@ fn api_diff_of_two_exports_prints_the_new_route_and_exits_one() {
     let mut command = rever(&["api", "diff"]);
     command.arg(&old).arg(&new);
     let ran = run(command);
+    // The same with the older API as an OpenAPI file.
+    let mut command = rever(&["api", "diff"]);
+    command.arg(old.join("openapi.json")).arg(&new);
+    let beside_a_file = run(command);
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!((ran.code, ran.stderr.as_str()), (Some(1), ""));
     assert!(
@@ -375,6 +379,15 @@ fn api_diff_of_two_exports_prints_the_new_route_and_exits_one() {
             .starts_with("New endpoints: 1\n  GET /api/orders  get-api-orders\n"),
         "{}",
         ran.stdout
+    );
+    assert_eq!(
+        (beside_a_file.code, beside_a_file.stdout.as_str()),
+        (
+            Some(1),
+            "Calls that are not in the file: 1\n  GET /api/orders  get-api-orders  (last status 200)\n\n1 of 2 call(s) of the export are in the file.\n"
+        ),
+        "{}",
+        beside_a_file.stderr
     );
     let document: Value = serde_json::from_str(&document).expect("the document is JSON");
     assert_eq!(

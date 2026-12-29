@@ -369,12 +369,14 @@ impl Tool for CorsProbe {
                 };
                 let mut origin = attacker_origin();
                 let mut out = ask_as(&base, &origin).await;
+                let mut silent = out.silent();
                 // One that looks like the own name gets in where a wholly foreign one does not. A
                 // call that writes goes out once.
                 let reads = ["GET", "HEAD"].contains(&base.method.to_ascii_uppercase().as_str());
                 if reads && out.answered() && !grants(&out, &origin) {
                     for other in lookalikes(&base.url, &rows) {
                         let answer = ask_as(&base, &other).await;
+                        silent |= answer.silent();
                         if grants(&answer, &other) {
                             (origin, out) = (other, answer);
                             break;
@@ -400,7 +402,7 @@ impl Tool for CorsProbe {
                 let foreign = evaluate(acao, acac, self_origin.as_deref(), false)
                     .is_some_and(|issue| family(issue.id) == "reflect");
                 // An ended session gets no grant either, so the captured call has to.
-                let refused = sent && !granted && foreign && {
+                let refused = sent && !silent && !granted && foreign && {
                     let captured = send_fenced(&base, SEND_TIMEOUT).await;
                     captured
                         .header("access-control-allow-origin")

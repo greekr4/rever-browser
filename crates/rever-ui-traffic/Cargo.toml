@@ -11,6 +11,10 @@ rever-ui-kit = { path = "../rever-ui-kit" }
 rever-core = { path = "../rever-core" }
 # What a call does where its address takes many operations.
 rever-analysis = { path = "../rever-analysis" }
+# The events of an event stream.
+rever-cli-spec = { path = "../rever-cli-spec" }
+# Protobuf bodies.
+rever-formats = { path = "../rever-formats" }
 # The shared target scope, for the "in-scope only" filter.
 rever-scope = { path = "../rever-scope" }
 serde = { version = "1", features = ["derive"] }

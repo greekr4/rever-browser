@@ -29,7 +29,9 @@ use rever_scope::fence::{is_lab_host, is_loopback_host};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use rever_tools_http::fuzz::burst_parallel;
-use rever_tools_http::{RequestSpec, SendOutcome, build_request_spec, restore_marker, send};
+use rever_tools_http::{
+    RequestSpec, SendOutcome, build_request_spec, measured, restore_marker, send,
+};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -60,6 +62,13 @@ const SENSITIVE: &[&str] = &[
 const ONLY_ASKS: &[&str] = &[
     "check", "validate", "preview", "quote", "estimate", "search", "status", "list",
 ];
+
+/// The word at the end of the path of `url`, when a call there only looks something up.
+pub(crate) fn only_asks(url: &Url) -> Option<&'static str> {
+    let last = url.path().trim_end_matches('/').rsplit('/').next()?;
+    let mut words = ONLY_ASKS.iter().copied();
+    words.find(|word| last.eq_ignore_ascii_case(word))
+}
 
 fn names_action(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
@@ -124,8 +133,7 @@ pub fn is_race_sensitive(method: &str, url: &str, body: Option<&str>) -> bool {
     let Ok(url) = Url::parse(url) else {
         return false;
     };
-    let last = url.path().trim_end_matches('/').rsplit('/').next();
-    if last.is_some_and(|last| ONLY_ASKS.contains(&last.to_ascii_lowercase().as_str())) {
+    if only_asks(&url).is_some() {
         return false;
     }
     names_action(url.path())
@@ -820,7 +828,7 @@ fn only_shows_a_form(action: &StoredRequest, gets: &[Arc<StoredRequest>]) -> boo
 /// Whether the words of an address say that a GET of it does something: `/cart/add`,
 /// `?do=logout`, `/wallet/transfer`. A list (`/votes`) and the thing that an action is
 /// about (`/giftcard/A1`) only show it, and there its effect is seen.
-fn does_something(url: &str) -> bool {
+pub(crate) fn does_something(url: &str) -> bool {
     static WORD: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[A-Z]?[a-z]+|[A-Z]+").expect("valid"));
     const VERBS: &[&str] = &[
@@ -1053,6 +1061,8 @@ impl Tool for RaceProbe {
                 })));
             }
 
+            // The reads and the copies belong to one moment: a pause of the site comes before it.
+            let _measured = measured().await;
             let before = read_all(&reads).await;
             let outcomes = burst_parallel(&spec, n - 1, n - 1, BURST_TIMEOUT).await;
             let burst: Vec<RaceResp> = outcomes.iter().map(|(_, out)| out.into()).collect();
@@ -1600,5 +1610,71 @@ mod tests {
         }
         assert_eq!(shown(-11_000), "-110");
         assert_eq!(shown(1_250), "12.50");
+    }
+
+    /// The copies are one moment: a limit that they run into is no word about the pace of the scan.
+    #[test]
+    fn a_burst_waits_for_the_end_of_a_pause_and_begins_none() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+
+        use rever_scope::site_pause::{Answer as Said, SitePause, now_ms};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!(
+            "http://127.0.0.1:{}/",
+            listener.local_addr().unwrap().port()
+        );
+        let came = Arc::new(Mutex::new(Vec::new()));
+        let heard = came.clone();
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                heard.lock().unwrap().push(Instant::now());
+                let _ = socket.read(&mut [0u8; 2048]);
+                let _ = socket.write_all(
+                    b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let pause = Arc::new(SitePause::new(&site));
+        pause.answered(Said {
+            url: &site,
+            sent_ms: now_ms(),
+            status: 429,
+            retry_after: Some("1"),
+            is_page: false,
+        });
+        let (own, began) = (pause.clone(), Instant::now());
+        // The pause holds for as long as the thread lives.
+        let ran = std::thread::spawn(move || {
+            rever_tools_http::pause_on(own);
+            let ctx = ToolContext::for_tests();
+            let request = rever_core::traffic::RequestPatch {
+                request_id: "r".to_owned(),
+                url: Some(format!("{site}coupon")),
+                method: Some("POST".to_owned()),
+                ..Default::default()
+            };
+            ctx.traffic.lock().unwrap().upsert(request, 1);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let args = json!({ "requestId": "r", "n": 5 });
+            runtime.block_on(RaceProbe.call(&ctx, args)).is_error
+        });
+        assert!(!ran.join().unwrap());
+        let came = came.lock().unwrap();
+        assert_eq!(
+            came.len(),
+            4,
+            "the last copy is not needed without a success"
+        );
+        assert!(
+            (came[0] - began).as_millis() >= 900,
+            "the burst did not wait"
+        );
+        assert_eq!(pause.pauses().count, 1);
     }
 }

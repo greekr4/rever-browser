@@ -3,10 +3,11 @@
 use std::sync::MutexGuard;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rever_core::traffic::TrafficStore;
+use rever_core::traffic::{StoredRequest, TrafficStore};
 use rever_tools_api::tool::{ToolContext, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde::Serialize;
+use serde::de::IgnoredAny;
 use serde_json::Value;
 
 mod args;
@@ -36,6 +37,33 @@ pub fn register(registry: &mut ToolRegistry) {
 /// captured requests unreadable.
 fn traffic(ctx: &ToolContext) -> MutexGuard<'_, TrafficStore> {
     ctx.traffic.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The text of a captured answer as the caller may read it. One outside the app gets of a row
+/// that is no script what `get_request` shows of it: its secrets are hidden before a tool looks
+/// for anything in it, so a place that one tool names is the same place in the next one.
+fn for_caller(is_script: bool, text: String) -> String {
+    if is_script || !rever_tools_api::caller::is_external() {
+        return text;
+    }
+    rever_core::secret_scan::mask_body_secrets(&text).into_owned()
+}
+
+/// Whether a captured request got a script. A page can load any address with a script tag, so
+/// JSON that came that way is none: what is secret in it is the user's and not the code's.
+fn is_script(row: &StoredRequest) -> bool {
+    row.resource_type == "Script" && !is_json(row)
+}
+
+/// Whether the answer of `row` is JSON, by its type or because it reads as JSON. JSONP is code.
+fn is_json(row: &StoredRequest) -> bool {
+    let kind = row.mime_type.as_deref().unwrap_or_default();
+    let kind = kind.split(';').next().unwrap_or_default().trim();
+    let body = row.response_body.as_deref().unwrap_or_default();
+    let read = serde_json::from_str::<IgnoredAny>(body.trim_start_matches('\u{feff}'));
+    // One that was cut ends too early.
+    kind.to_ascii_lowercase().ends_with("json")
+        || read.map_or_else(|error| error.is_eof(), |_| true)
 }
 
 /// `JSON.stringify(value, null, 2)`. A caller outside the app gets URL

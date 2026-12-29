@@ -164,7 +164,7 @@ tool!(
                 "host": prop("string", "Substring host filter (e.g. \"danawa.com\")"),
                 "methodOrType": prop(
                     "string",
-                    "Substring match against HTTP method (GET/POST...) or ResourceType (XHR/Fetch/Document...)"
+                    "Substring match against HTTP method (GET/POST...) or ResourceType (XHR/Fetch/Document...). XHR and Fetch find the same requests"
                 ),
                 "operation": prop(
                     "string",
@@ -476,6 +476,12 @@ pub(crate) fn masked(entry: &StoredRequest) -> Result<Value, String> {
     }
     if let Some(sent) = rever_core::secret_scan::masked_request_body(entry) {
         value["requestPostData"] = sent.into();
+    }
+    // `mask_urls_in` reads an answer that is kept as text.
+    if entry.response_body_base64 == Some(true)
+        && let Some(answer) = rever_core::secret_scan::masked_response_body(entry)
+    {
+        value["responseBody"] = answer.into();
     }
     // The URL, Referer and Location carry the same credentials in a query,
     // and the request and response bodies their secret fields.
@@ -1185,8 +1191,10 @@ mod tests {
         };
         let by_host = call_json(&ListRequests, &ctx, json!({ "host": "a.test" })).await;
         assert_eq!(ids(by_host), ["2", "1"]);
-        let by_type = call_json(&ListRequests, &ctx, json!({ "methodOrType": "fetch" })).await;
-        assert_eq!(ids(by_type), ["3"]);
+        for kind in ["Fetch", "XHR"] {
+            let by_type = call_json(&ListRequests, &ctx, json!({ "methodOrType": kind })).await;
+            assert_eq!(ids(by_type), ["3", "2"], "{kind}");
+        }
         let by_method = call_json(&ListRequests, &ctx, json!({ "methodOrType": "post" })).await;
         assert_eq!(ids(by_method), ["2"]);
         let since = call_json(&ListRequests, &ctx, json!({ "since": 199.5 })).await;
@@ -1793,5 +1801,43 @@ mod tests {
             .iter()
             .map(|row| row.check_body_is_whole().is_ok());
         assert_eq!(whole.collect::<Vec<_>>(), [false, false, true, false]);
+    }
+
+    /// An answer is kept as base64 when its type names no text or one byte of it is no UTF-8.
+    #[tokio::test]
+    async fn a_binary_answer_with_a_token_is_hidden_from_external_callers() {
+        let ctx = ToolContext::for_tests();
+        let kept = |body: &[u8]| rever_core::traffic::encode_body(body.to_vec(), "").text;
+        let utf8 = kept(br#"{"access_token":"s3cr3t-at"}"#);
+        // A Korean name as EUC-KR has it.
+        let korean = kept(b"{\"name\":\"\xc8\xab\xb1\xe6\",\"access_token\":\"s3cr3t-at\"}");
+        let packed = kept(b"\x1f\x8b\x08\0s3cr3t-at");
+        // The HAR has its start only, which ends inside a letter.
+        let text = "한".repeat(70_000);
+        let long = kept(format!(r#"{{"access_token":"s3cr3t-at","texts":"{text}"}}"#).as_bytes());
+        let picture = kept(b"\x89PNG\r\n\x1a\n\0\xff");
+        let bodies = [&utf8, &korean, &packed, &long, &picture];
+        for (n, body) in bodies.into_iter().enumerate() {
+            let mut patch = request(&n.to_string(), "https://a.test/api", "GET", "XHR");
+            patch.response_body = Some(body.clone());
+            patch.response_body_base64 = Some(true);
+            put(&ctx, patch, n as u64);
+        }
+        let hidden = [&utf8[..], &korean, &packed, &long[..400]];
+        for (n, body) in hidden.iter().enumerate() {
+            let args = json!({ "requestId": n.to_string(), "full": true });
+            assert_masked_outside(&GetRequest, &ctx, args, &[body]).await;
+        }
+        let har = assert_masked_outside(&crate::har::HarExport, &ctx, json!({}), &hidden).await;
+        assert!(har.contains(&picture), "{har}");
+        // An import takes what is hidden for a part, as it does for a request.
+        let har: serde_json::Value = serde_json::from_str(&har).unwrap();
+        let rows = rever_core::har_import::har_to_entries(&har, "a").unwrap();
+        let cut = rows.entries.iter().map(|row| row.response_body_truncated);
+        let cut: Vec<_> = cut.map(|cut| cut == Some(true)).collect();
+        assert_eq!(cut, [false, true, true, true, true]);
+        let bare = json!({ "includeBodies": false });
+        let bare = rever_tools_api::caller::as_external(call(&crate::har::HarExport, &ctx, bare));
+        assert!(!bare.await.unwrap().contains("****"));
     }
 }

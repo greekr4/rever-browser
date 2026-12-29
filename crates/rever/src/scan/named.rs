@@ -65,6 +65,8 @@ pub(crate) struct Site {
     /// By the method and the address of a write the fields that its thing has in the answers
     /// and that it does not send ([`super::fields::unsent`]).
     pub(crate) unsent: Vec<(String, String, Vec<String>)>,
+    /// A pause of the site began before all its lists were asked.
+    pub(crate) lists_wait: bool,
 }
 
 /// Requests that have a sample, and the letters of what is sent and of what comes back.
@@ -139,6 +141,7 @@ pub(crate) fn read_site(rows: &[Arc<StoredRequest>], target: &str) -> Site {
         samples: samples.filter(|(_, sample)| !sample.is_empty()).collect(),
         fields: Vec::new(),
         unsent: Vec::new(),
+        lists_wait: false,
     }
 }
 

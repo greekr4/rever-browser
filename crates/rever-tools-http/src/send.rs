@@ -87,16 +87,18 @@ pub(crate) fn count_answer(status: u16, whole: bool, case: Option<NoAnswer>) {
         Some(NoAnswer::Certificate) | None => 3,
         Some(NoAnswer::Redirects) => 5,
     };
-    note_answer(silent.then_some(SILENCE[why]));
+    note_answer(silent.then_some(SILENCE[why]), whole && status == 403);
 }
 
 /// Counts for [`with_answers`] a request that a page sent for the work, with the status the
 /// page got: none when its `fetch` failed, and 0 for a redirect that it did not follow.
 pub fn count_answer_of_page(status: Option<u16>) {
-    note_answer(match status {
+    let silence = match status {
         None => Some(SILENCE[3]),
         Some(status) => is_busy(status).then_some(SILENCE[4]),
-    });
+    };
+    // A firewall can let the page in and not this program.
+    note_answer(silence, false);
 }
 
 /// Whether the server had no time for the request.
@@ -110,13 +112,14 @@ fn is_silent(status: u16) -> bool {
 }
 
 /// Outside of [`with_answers`] nobody asks.
-fn note_answer(silence: Option<&'static str>) {
+fn note_answer(silence: Option<&'static str>, refused: bool) {
     let _ = ANSWERS.try_with(|answers| {
         let (answers, stayed) = &mut *answers.borrow_mut();
         if std::mem::take(stayed) {
             return;
         }
         answers.asked += 1;
+        answers.refused += usize::from(refused);
         let Some(why) = silence else { return };
         answers.silent += 1;
         if !answers.reasons.contains(&why) {
@@ -126,13 +129,14 @@ fn note_answer(silence: Option<&'static str>) {
 }
 
 /// Why a request had no answer, as [`Answers::reasons`] says it.
-pub const SILENCE: [&str; 6] = [
+pub const SILENCE: [&str; 7] = [
     "host not found",
     "connection refused",
     "no answer in time",
     "connection failed",
     "HTTP 429 or 502 to 504",
     "too many redirects",
+    "HTTP 403 to everything, maybe from a firewall or for an ended login",
 ];
 
 tokio::task_local! {
@@ -147,6 +151,8 @@ pub struct Answers {
     pub asked: usize,
     /// See [`unanswered_on_this_thread`].
     pub silent: usize,
+    /// Answered with a 403. Whether a firewall says so to everybody is for the check to find out.
+    pub refused: usize,
     /// Of [`SILENCE`], each once.
     pub reasons: Vec<&'static str>,
 }
@@ -321,6 +327,20 @@ pub async fn send_once(spec: &RequestSpec, timeout: Duration) -> SendOutcome {
     send_gated(spec, timeout, false, Redirects::None).await
 }
 
+/// [`send`] beside the work of a check, which follows a redirect only on the same origin and to
+/// an address that `passes`. When a gate holds it, that is no reason to say that the check did
+/// not look: [`take_held`] tells what it told before, or that all stopped.
+pub async fn send_aside(
+    spec: &RequestSpec,
+    timeout: Duration,
+    passes: impl Fn(&str) -> bool + Send + Sync + 'static,
+) -> SendOutcome {
+    let before = take_held();
+    let outcome = send_gated(spec, timeout, false, Redirects::Passing(Box::new(passes))).await;
+    HELD.set(take_held().filter(|why| why == STOPPED).or(before));
+    outcome
+}
+
 /// [`send`] for a request a person sends by hand to any site: the same scope and
 /// fence gates without the rules of the Scope editor, which are for agents, and the server
 /// certificate is checked. A self-signed host fails with a TLS error. It follows a redirect
@@ -453,6 +473,7 @@ async fn send_if_allowed(
     redirects: Redirects,
     fenced: bool,
 ) -> SendOutcome {
+    crate::site_wait::wait().await;
     if let Err(stopped) = not_stopped() {
         return SendOutcome::held(0, stopped);
     }
@@ -496,6 +517,7 @@ async fn send_if_allowed(
     let policy = redirects.policy(admitted.clone());
     let outcome = send_unfenced(spec, timeout, verify_tls, policy).await;
     admitted.answered(outcome.status);
+    crate::site_wait::heard(&outcome);
     outcome
 }
 
@@ -716,6 +738,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_thread_that_was_told_to_stop_sends_nothing_more() {
+        use rever_scope::scope_rules::{ScopeRules, clear_rules, set_rules};
         let _serial = serial();
         // A thread of its own: the stop holds for as long as it lives.
         let stopped = std::thread::spawn(|| {
@@ -738,7 +761,25 @@ pub(crate) mod tests {
             let raw =
                 crate::raw_http::send_raw_over_socket("127.0.0.1", port, payload, false, second);
             assert!(server.accept().is_err(), "a request came");
-            (why, [raw.err(), take_held()], sent_on_this_thread())
+            let held = take_held();
+            // A plain call beside the work leaves what the work was told, and tells of the stop.
+            set_rules(ScopeRules {
+                include: Vec::new(),
+                exclude: vec![format!("localhost:{port}/kept*")],
+            });
+            stop.store(false, Ordering::Relaxed);
+            let kept = spec(&format!("http://127.0.0.1:{port}/kept"), "GET");
+            for before in [None, Some("the fence".to_owned())] {
+                HELD.set(before.clone());
+                let out = runtime.block_on(send_aside(&kept, second, |_| true));
+                assert!(out.error.unwrap().contains("Scope editor"));
+                assert_eq!(take_held(), before);
+            }
+            clear_rules();
+            stop.store(true, Ordering::Relaxed);
+            runtime.block_on(send_aside(&page, second, |_| true));
+            assert_eq!(take_held().as_deref(), Some(STOPPED));
+            (why, [raw.err(), held], sent_on_this_thread())
         });
         let why = || [Some(STOPPED.to_owned()), Some(STOPPED.to_owned())];
         assert_eq!(stopped.join().unwrap(), (why(), why(), 0));
@@ -1265,6 +1306,7 @@ pub(crate) mod tests {
         let _serial = serial();
         let (site, _) = site(|_, path| match path {
             "/busy" => "503 Service Unavailable".to_owned(),
+            "/no" => "403 Forbidden".to_owned(),
             _ => "200 OK".to_owned(),
         });
         let closing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1275,6 +1317,7 @@ pub(crate) mod tests {
         let says_nothing = mute.local_addr().unwrap().port();
         for (port, path, wait, why) in [
             (site, "/", 5_000, None),
+            (site, "/no", 5_000, None),
             (site, "/busy", 5_000, Some(SILENCE[4])),
             (closes, "/", 5_000, Some(SILENCE[3])),
             (says_nothing, "/", 300, Some(SILENCE[2])),
@@ -1292,6 +1335,7 @@ pub(crate) mod tests {
             let expected = Answers {
                 asked: 2,
                 silent: 2 * usize::from(why.is_some()),
+                refused: 2 * usize::from(path == "/no"),
                 reasons: why.into_iter().collect(),
             };
             assert_eq!(answers, expected, "{port}{path}");
@@ -1355,6 +1399,7 @@ pub(crate) mod tests {
             let expected = Answers {
                 asked: 2,
                 silent,
+                refused: 0,
                 reasons: why.into_iter().collect(),
             };
             assert_eq!(answers, expected, "{path}");

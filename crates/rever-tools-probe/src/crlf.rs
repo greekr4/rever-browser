@@ -172,15 +172,20 @@ fn has_crlf(payload: &str) -> bool {
 }
 
 /// Whether `body` begins with the script of the payload that was `sent`, and with what the
-/// payload has between its last line break and that script. The headers end at the empty line, so
-/// what stands behind it is the start of the body. In a page or a list that shows the text
-/// something of the site stands before it, and the line breaks in a text that is said back.
+/// payload has before that script: behind its first empty line, or behind its last line break
+/// when it has none. The headers end at the empty line, so what stands behind it is the start of
+/// the body. In a page or a list that shows the text something of the site stands before it, and
+/// the line breaks in a text that is said back.
 fn begins_body(sent: &Sent, body: &str) -> bool {
+    static EMPTY_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n\r?\n").expect("valid"));
     let text = percent_decode_str(&sent.text).decode_utf8_lossy();
     let Some((before, _)) = text.split_once(&sent.script) else {
         return false;
     };
-    let own = before.rsplit(['\r', '\n']).next().unwrap_or_default();
+    let own = match EMPTY_LINE.find(before) {
+        Some(end) => &before[end.end()..],
+        None => before.rsplit(['\r', '\n']).next().unwrap_or_default(),
+    };
     body.split_once(&sent.script)
         .is_some_and(|(before, _)| before == own)
 }
@@ -503,6 +508,33 @@ mod tests {
                 true,
             ),
             ("%0d%0a%0d%0a<h1>Hi</h1>", "<h1>Hi</h1>", false),
+            // Its body has lines of its own, behind an empty line of any kind.
+            (
+                "\r\n\r\n<p>\r\n<script>alert(1)</script>",
+                "<p>\r\n<script>alert(7)</script>",
+                true,
+            ),
+            (
+                "\r\n\n<p>\n\n<script>alert(1)</script>",
+                "<p>\n\n<script>alert(7)</script>",
+                true,
+            ),
+            (
+                "%0a%0d%0a<p>%0a<script>alert(1)</script>",
+                "<p>\n<script>alert(7)</script>",
+                true,
+            ),
+            (
+                "\n\n<p>\n<script>alert(1)</script>",
+                "<script>alert(7)</script>",
+                false,
+            ),
+            // Without an empty line the text behind the last break is what counts.
+            (
+                "\r\nX: y\r\n<b><script>alert(1)</script>",
+                "<b><script>alert(7)</script>",
+                true,
+            ),
         ] {
             assert_eq!(
                 begins_body(&sent(payload), body),
