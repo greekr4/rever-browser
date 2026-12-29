@@ -24,7 +24,7 @@
 Rever는 탭이 보내는 요청을 모두 기록하는 데스크톱 브라우저입니다. 스캔은 두 가지입니다.
 
 - **API Scan**은 사이트를 클릭하고 입력하며 돌아다니고 그때 나가는 API 호출까지 모두 맵으로 정리합니다. 내 것이 아닌 사이트에서는 데이터를 바꾸는 요청을 기록만 하고 보내지 않습니다. 끝나면 리포트가 열리고 찾은 API는 CLI로 내보낼 수 있습니다.
-- **Red Team**은 사이트의 보안 취약점을 점검하고 결과 보고서를 씁니다. 공격적인 탐침은 내 컴퓨터와 실습 호스트에만 보냅니다. 소유를 확인한 호스트에는 스캔을 시작할 때마다 먼저 묻고 허락한 때만 보냅니다.
+- **Red Team**은 사이트의 보안 취약점을 점검하고 결과 보고서를 씁니다. 공격적인 탐침은 내 컴퓨터와 실습 호스트에만 보냅니다. 소유를 확인한 호스트에는 스캔을 시작할 때마다 먼저 묻고 허락한 때만 보냅니다. 발견 항목마다 코딩 에이전트에게 맡길 수리 작업을 복사하는 버튼이 있습니다.
 
 API Map에는 사이트가 부른 엔드포인트가 모두 모입니다. Repeater에서는 요청을 고쳐 보내고 응답을 봅니다.
 
@@ -68,10 +68,17 @@ Rever가 HTML 리포트를 새 탭에 엽니다. 리포트는 읽기와 쓰기�
 스캔 탭의 **CLI 내보내기**가 엔드포인트마다 명령을 하나씩 담은 `api.json`을 저장하고 앱 안의 실행 파일 `rever`가 실행합니다. 또는 AI 에이전트에게 `api.json`을 바탕으로 만들어 달라고 해도 됩니다. 같은 API를 OpenAPI 3.1 형식으로 적은 `openapi.json`도 함께 저장합니다.
 
 ```bash
+alias rever='"/Applications/Rever Browser.app/Contents/MacOS/rever"'
 rever api call api.json get-w-restphp-v1-search-title --q Rust --limit 3
 ```
 
-`rever api diff <이전> <새것>`은 내보낸 결과 두 개에서 달라진 점을 보여 줍니다.
+스캔을 하지 않아도 됩니다. Chrome 네트워크 패널에서 HAR 파일을 저장하면 명령 하나로 같은 CLI를 만들 수 있습니다.
+
+```bash
+rever api export capture.har
+```
+
+`rever api check api.json`은 읽기 명령만 불러 보고 예전처럼 답하지 않는 명령을 알려 줍니다. `rever api diff <이전> <새것>`은 내보낸 결과 두 개에서 달라진 점을 보여 줍니다. `rever api diff openapi.json api.json`은 내보낸 호출 가운데 사이트의 OpenAPI 파일에 없는 것을 보여 줍니다.
 
 ### 구글 번역은 문장을 번역할 때 무엇을 보낼까?
 
