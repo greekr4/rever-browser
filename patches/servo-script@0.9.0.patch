@@ -98,6 +98,15 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/document/document.rs b/dom/document/document.rs
 --- a/dom/document/document.rs	2006-07-24 10:21:28
 +++ b/dom/document/document.rs	2026-12-22 17:05:33
+@@ -35,7 +35,7 @@
+ use indexmap::IndexSet;
+ use jiff::ZonedDateTime;
+ use js::context::{JSContext, NoGC};
+-use js::jsapi::JSObject;
++use js::jsapi::{JSObject, NotifyAnimationActivity};
+ use js::realm::CurrentRealm;
+ use js::rust::{HandleObject, HandleValue};
+ use layout_api::{
 @@ -598,6 +598,8 @@
      fired_unload: Cell<bool>,
      /// List of responsive images
@@ -107,10 +116,11 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  
      /// [`NavigationTiming`] information for this [`Document`].
      /// <https://html.spec.whatwg.org/multipage/#load-timing-info>
-@@ -1193,6 +1195,16 @@
+@@ -1192,6 +1194,16 @@
+         self.dirty_all_nodes(cx.no_gc());
          self.window().resume(cx);
          media.resume(&client_context_id);
- 
++
 +        // rever: this document was given up when it was left, and the user was back before
 +        // the constellation had closed it. Its sockets and timers are gone: load it again.
 +        if self.fired_unload.get() && !self.salvageable.get() {
@@ -120,10 +130,9 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +                .reload_without_origin_check(cx, &window);
 +            return;
 +        }
-+
+ 
          if self.ready_state.get() != DocumentReadyState::Complete {
              return;
-         }
 @@ -1228,6 +1240,14 @@
                  let event = event.upcast::<Event>();
                  event.set_trusted(true);
@@ -139,10 +148,26 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              }))
      }
  
-@@ -2457,12 +2477,26 @@
-         can_unload
-     }
+@@ -2065,6 +2085,13 @@
+         let timing = self.global().performance(cx).Now();
  
+         let num_callbacks = self.animation_frame_list.borrow().len();
++        if num_callbacks > 0 {
++            // rever: a collection between two frames keeps the compiled code of the page then.
++            #[expect(unsafe_code)]
++            unsafe {
++                NotifyAnimationActivity(cx.global().get());
++            }
++        }
+         for _ in 0..num_callbacks {
+             rooted!(&in(cx) let maybe_callback = self
+                 .animation_frame_list
+@@ -2455,6 +2482,16 @@
+         // Step 10
+         self.decr_ignore_opens_during_unload_counter();
+         can_unload
++    }
++
 +    /// rever: whether the document can wait in the session history and come back as it is.
 +    /// Servo does not pause what is named here when a document is left, or cannot resume
 +    /// it, so a document that has any of it is loaded again on the way back.
@@ -151,11 +176,10 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +            self.iframes().iter().next().is_none() &&
 +            self.active_media_elements.borrow().is_empty() &&
 +            !self.window.as_global_scope().cannot_wait_in_history()
-+    }
-+
+     }
+ 
      /// <https://html.spec.whatwg.org/multipage/#unload-a-document>
-     pub(crate) fn unload(&self, cx: &mut JSContext, recursive_flag: bool) {
-         if self.window_detached() {
+@@ -2463,6 +2500,10 @@
              return;
          }
  
@@ -166,10 +190,13 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          // TODO: Step 1, increase the event loop's termination nesting level by 1.
          // Step 2
          self.incr_ignore_opens_during_unload_counter();
-@@ -3338,6 +3372,66 @@
-         }
-     }
- 
+@@ -3335,7 +3376,67 @@
+     pub(crate) fn react_to_environment_changes(&self, cx: &JSContext) {
+         for image in self.responsive_images.borrow().iter() {
+             image.react_to_environment_changes(cx);
++        }
++    }
++
 +    /// rever: have `img` wait for [`Document::load_lazy_images_near_viewport`].
 +    pub(crate) fn register_lazy_image(&self, img: &HTMLImageElement) {
 +        let mut images = self.lazy_images.borrow_mut();
@@ -200,7 +227,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +        .collect();
 +        if waiting.is_empty() {
 +            return;
-+        }
+         }
 +        let viewport = self.window().viewport_details().size;
 +        let margin = app_units::Au::from_px(1250);
 +        let (width, height) = (
@@ -228,12 +255,10 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +        for image in near {
 +            image.resume_lazy_load(cx);
 +        }
-+    }
-+
-     pub(crate) fn register_responsive_image(&self, img: &HTMLImageElement) {
-         self.responsive_images.borrow_mut().push(Dom::from_ref(img));
      }
-@@ -4474,6 +4568,7 @@
+ 
+     pub(crate) fn register_responsive_image(&self, img: &HTMLImageElement) {
+@@ -4474,6 +4575,7 @@
              active_parser_was_aborted: Cell::new(false),
              fired_unload: Cell::new(false),
              responsive_images: Default::default(),
@@ -565,7 +590,92 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/webgl/webgl2renderingcontext.rs b/dom/webgl/webgl2renderingcontext.rs
 --- a/dom/webgl/webgl2renderingcontext.rs	2006-07-24 10:21:28
 +++ b/dom/webgl/webgl2renderingcontext.rs	2026-12-11 10:34:36
-@@ -3839,6 +3839,121 @@
+@@ -70,7 +70,7 @@
+ use crate::dom::webgl::webglrenderbuffer::{WebGLRenderbuffer, renderbuffer_format};
+ use crate::dom::webgl::webglrenderingcontext::{
+     Operation, TexPixels, TexSource, VertexAttrib, WebGLRenderingContext, bytes_per_pixel,
+-    uniform_get, uniform_typed,
++    uniform_get, uniform_typed, upload_byte_length,
+ };
+ use crate::dom::webgl::webglsampler::{WebGLSampler, WebGLSamplerValue};
+ use crate::dom::webgl::webglshader::WebGLShader;
+@@ -3390,28 +3390,9 @@
+         };
+ 
+         let unpacking_alignment = self.base.texture_unpacking_alignment();
+-        let element_size = data_type.element_size();
+-        let components_per_element = data_type.components_per_element();
+-        let components = format.components();
+         // NOTE: width, height and depth are positive or zero due to validate()
+-        let expected_byte_len = if height == 0 {
+-            0
+-        } else {
+-            // We need to be careful here to not count unpack
+-            // alignment at the end of the image, otherwise (for
+-            // example) passing a single byte for uploading a 1x1x1
+-            // GL_ALPHA/GL_UNSIGNED_BYTE texture would throw an error.
+-            let cpp = element_size * components / components_per_element;
+-            let mut padding_bytes = (cpp * width) % unpacking_alignment;
+-            if padding_bytes > 0 {
+-                padding_bytes = unpacking_alignment - padding_bytes;
+-            }
+-            let bytes_per_row = cpp * width + padding_bytes;
+-            let bytes_last_row = cpp * width;
+-            let bytes_per_image = bytes_per_row * height;
+-            let bytes_last_image = bytes_per_row * (height - 1) + bytes_last_row;
+-            bytes_per_image * (depth - 1) + bytes_last_image
+-        };
++        let cpp = bytes_per_pixel(format, data_type);
++        let expected_byte_len = upload_byte_length(width, height, depth, cpp, unpacking_alignment);
+ 
+         // If srcData is null, a buffer of sufficient size initialized to 0 is passed.
+         let buff = match *src_data {
+@@ -3421,16 +3402,19 @@
+                     width,
+                     height,
+                     Some(depth),
+-                    bytes_per_pixel(format, data_type),
++                    cpp,
+                 ) {
+                     Ok(block) => block,
+                     Err(()) => return Ok(()),
+                 };
+                 GenericSharedMemory::from_bytes(&block)
+             },
+-            None => GenericSharedMemory::from_byte(0, expected_byte_len as usize),
++            None => match self.base.zeroed_upload(expected_byte_len) {
++                Some(zeros) => zeros,
++                None => return Ok(()),
++            },
+         };
+-        if buff.len() < expected_byte_len as usize {
++        if buff.len() < expected_byte_len {
+             return {
+                 self.base.webgl_error(InvalidOperation);
+                 Ok(())
+@@ -3739,7 +3723,11 @@
+ 
+         let unpacking_alignment = self.base.texture_unpacking_alignment();
+ 
+-        let src_elem_size = src_data.get_array_type().byte_size().unwrap();
++        // rever patch: a `DataView` has no element size.
++        let Some(src_elem_size) = src_data.get_array_type().byte_size() else {
++            self.base.webgl_error(InvalidOperation);
++            return Ok(());
++        };
+         let src_byte_offset = src_offset as usize * src_elem_size;
+ 
+         if src_data.len() <= src_byte_offset {
+@@ -3772,7 +3760,7 @@
+             Err(()) => return Ok(()),
+         };
+ 
+-        if expected_byte_length as usize > buff.len() {
++        if expected_byte_length > buff.len() {
+             self.base.webgl_error(InvalidOperation);
+             return Ok(());
+         }
+@@ -3839,6 +3827,109 @@
          )
      }
  
@@ -637,30 +747,18 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +            return Ok(());
 +        }
 +
-+        let cpp = bytes_per_pixel(format, data_type);
 +        let src_data_slice = src_data.as_slice_safe(no_gc).unwrap_or(&[]);
 +        let block = match self.base.unpack_block(
 +            &src_data_slice[src_byte_offset..],
 +            width,
 +            height,
 +            None,
-+            cpp,
++            bytes_per_pixel(format, data_type),
 +        ) {
 +            Ok(block) => block,
 +            Err(()) => return Ok(()),
 +        };
-+        // `block` may go on to the end of `srcData`, the whole WASM heap for CanvasKit. Only
-+        // the rows of this upload are copied, the last one without padding. Counted in
-+        // `usize`: the `u32` of the check above wraps at 4 GiB.
-+        let row = width as usize * cpp as usize;
-+        let rows_before_last = (height as usize).saturating_sub(1);
-+        let needed = row.next_multiple_of(unpacking_alignment as usize) * rows_before_last +
-+            if height == 0 { 0 } else { row };
-+        let Some(pixels) = block.get(..needed) else {
-+            self.base.webgl_error(InvalidOperation);
-+            return Ok(());
-+        };
-+        let buff = GenericSharedMemory::from_bytes(pixels);
++        let buff = GenericSharedMemory::from_bytes(&block);
 +
 +        let (alpha_treatment, y_axis_treatment) =
 +            self.base.get_current_unpack_state(Alpha::NotPremultiplied);
@@ -690,7 +788,78 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/webgl/webglrenderingcontext.rs b/dom/webgl/webglrenderingcontext.rs
 --- a/dom/webgl/webglrenderingcontext.rs	2006-07-24 10:21:28
 +++ b/dom/webgl/webglrenderingcontext.rs	2026-12-11 10:34:36
-@@ -1041,7 +1041,7 @@
+@@ -401,7 +401,19 @@
+             layout.skip_images = 0;
+         }
+         if layout == UnpackLayout::default() {
+-            return Ok(Cow::Borrowed(data));
++            // rever patch: only the bytes of the upload. `data` goes on to the end of the
++            // array, which is the whole WASM heap for a page that passes an offset into it.
++            let needed = upload_byte_length(
++                width,
++                height,
++                depth.unwrap_or(1),
++                cpp,
++                self.texture_unpacking_alignment.get(),
++            );
++            return data
++                .get(..needed)
++                .map(Cow::Borrowed)
++                .ok_or_else(|| self.webgl_error(InvalidOperation));
+         }
+         // <https://registry.khronos.org/webgl/specs/latest/2.0/#PIXEL_STORE_PARAM_CONSTRAINTS>
+         let data_store_width = if layout.row_length > 0 {
+@@ -472,6 +484,16 @@
+             }
+         }
+         Ok(Cow::Owned(block))
++    }
++
++    /// rever patch: the zeros for a texture that a page makes without data. Generates
++    /// `OUT_OF_MEMORY` from 4 GiB on, where the count used to wrap and GL read past the end.
++    pub(crate) fn zeroed_upload(&self, byte_length: usize) -> Option<GenericSharedMemory> {
++        if u32::try_from(byte_length).is_err() {
++            self.webgl_error(OutOfMemory);
++            return None;
++        }
++        Some(GenericSharedMemory::from_byte(0, byte_length))
+     }
+ 
+     pub(crate) fn bound_draw_framebuffer(&self) -> Option<DomRoot<WebGLFramebuffer>> {
+@@ -931,11 +953,7 @@
+         data_type: TexDataType,
+         unpacking_alignment: u32,
+         data: Option<&ArrayBufferView>,
+-    ) -> Result<u32, ()> {
+-        let element_size = data_type.element_size();
+-        let components_per_element = data_type.components_per_element();
+-        let components = format.components();
+-
++    ) -> Result<usize, ()> {
+         // If data is non-null, the type of pixels must match the type of the
+         // data to be read.
+         // If it is UNSIGNED_BYTE, a Uint8Array must be supplied;
+@@ -955,17 +973,8 @@
+         }
+ 
+         // NOTE: width and height are positive or zero due to validate()
+-        if height == 0 {
+-            Ok(0)
+-        } else {
+-            // We need to be careful here to not count unpack
+-            // alignment at the end of the image, otherwise (for
+-            // example) passing a single byte for uploading a 1x1
+-            // GL_ALPHA/GL_UNSIGNED_BYTE texture would throw an error.
+-            let cpp = element_size * components / components_per_element;
+-            let stride = (width * cpp + unpacking_alignment - 1) & !(unpacking_alignment - 1);
+-            Ok(stride * (height - 1) + width * cpp)
+-        }
++        let cpp = bytes_per_pixel(format, data_type);
++        Ok(upload_byte_length(width, height, 1, cpp, unpacking_alignment))
+     }
+ 
+     #[allow(clippy::too_many_arguments)]
+@@ -1041,7 +1050,7 @@
      }
  
      #[allow(clippy::too_many_arguments)]
@@ -699,6 +868,61 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          &self,
          texture: DomRoot<WebGLTexture>,
          target: TexImageTarget,
+@@ -4929,7 +4938,10 @@
+         // If data is null, a buffer of sufficient size
+         // initialized to 0 is passed.
+         let buff = match *pixels {
+-            None => GenericSharedMemory::from_byte(0, expected_byte_length as usize),
++            None => match self.zeroed_upload(expected_byte_length) {
++                Some(zeros) => zeros,
++                None => return Ok(()),
++            },
+             Some(ref data) => {
+                 let block = match self.unpack_block(
+                     data.as_slice_safe(no_gc).unwrap_or_default(),
+@@ -4951,7 +4963,7 @@
+         //      is required by the specified width, height, format,
+         //      type, and pixel storage parameters, generates an
+         //      INVALID_OPERATION error."
+-        if buff.len() < expected_byte_length as usize {
++        if buff.len() < expected_byte_length {
+             return {
+                 self.webgl_error(InvalidOperation);
+                 Ok(())
+@@ -5157,7 +5169,7 @@
+         //      is required by the specified width, height, format,
+         //      type, and pixel storage parameters, generates an
+         //      INVALID_OPERATION error."
+-        if buff.len() < expected_byte_length as usize {
++        if buff.len() < expected_byte_length {
+             return {
+                 self.webgl_error(InvalidOperation);
+                 Ok(())
+@@ -5651,6 +5663,24 @@
+     data_type.element_size() * format.components() / data_type.components_per_element()
+ }
+ 
++/// rever patch: the bytes that GL reads for an upload, as rows padded to `alignment`. The last
++/// row is not padded: a single byte is enough for a 1x1 `ALPHA` texture. Counted in `usize`,
++/// because a `u32` wraps for a large texture.
++pub(crate) fn upload_byte_length(
++    width: u32,
++    height: u32,
++    depth: u32,
++    cpp: u32,
++    alignment: u32,
++) -> usize {
++    if width == 0 || height == 0 || depth == 0 {
++        return 0;
++    }
++    let row = width as usize * cpp as usize;
++    let rows = height as usize * depth as usize;
++    row.next_multiple_of(alignment as usize) * (rows - 1) + row
++}
++
+ /// Checks that `copyTexImage2D` may fill a texture of `destination` format from a color buffer
+ /// of `source` format (OpenGL ES 3.0.6 section 3.8.5); `InvalidOperation` otherwise. Returns the
+ /// type whose table 3.12 row is the new image's effective format, `None` for a sized destination.
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/window/location.rs b/dom/window/location.rs
 --- a/dom/window/location.rs	2006-07-24 10:21:28
 +++ b/dom/window/location.rs	2026-12-11 10:43:20
@@ -720,7 +944,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/event_loop/script_thread.rs b/event_loop/script_thread.rs
 --- a/event_loop/script_thread.rs	2026-12-22 19:00:00
 +++ b/event_loop/script_thread.rs	2026-12-22 19:00:00
-@@ -49,7 +49,7 @@
+@@ -49,16 +49,19 @@
  };
  use encoding_rs::Encoding;
  use fonts::{FontContext, SystemFontServiceProxy, WebFontLoadEvent};
@@ -729,17 +953,116 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  use http::header::REFRESH;
  use hyper_serde::Serde;
  use jiff::ZonedDateTime;
-@@ -1257,6 +1257,9 @@
-             // > doc's relevant global object as the timestamp. [INTERSECTIONOBSERVER]
+ use js::context::{JSContext, NoGC};
+ use js::glue::GetWindowProxyClass;
+-use js::jsapi::{GCReason, JSContext as UnsafeJSContext};
++use js::jsapi::{GCReason, JSContext as UnsafeJSContext, JSGCParamKey};
+ use js::jsval::UndefinedValue;
+ use js::rust::ParentRuntime;
+-use js::rust::wrappers2::{JS_AddInterruptCallback, JS_GC, SetWindowProxyClass};
++use js::rust::wrappers2::{
++    GetGCHeapUsage, JS_AddInterruptCallback, JS_GC, JS_GetGCParameter, JS_MaybeGC,
++    SetWindowProxyClass,
++};
+ use layout_api::{LayoutConfig, LayoutFactory, RestyleReason, ScriptThreadFactory};
+ use media::WindowGLContext;
+ use metrics::MAX_TASK_NS;
+@@ -414,6 +417,14 @@
+     #[no_trace]
+     scheduled_update_the_rendering: RefCell<Option<TimerId>>,
+ 
++    /// rever: the timer of the next collection at rest, when it is due, and the size of the
++    /// script heap when it was set. See `collect_garbage_between_turns`.
++    #[no_trace]
++    collection_at_rest: Cell<Option<(TimerId, Instant, u64)>>,
++
++    /// rever: the size of the script heap after the last collection at rest.
++    settled_script_heap: Cell<u64>,
++
+     /// Whether an animation tick or ScriptThread-triggered rendering update is pending. This might
+     /// either be because the Servo renderer is managing animations and the [`ScriptThread`] has
+     /// received a [`ScriptThreadMessage::TickAllAnimations`] message, because the [`ScriptThread`]
+@@ -1014,6 +1025,8 @@
+                     gpu_id_hub,
+                     layout_factory,
+                     scheduled_update_the_rendering: Default::default(),
++                    collection_at_rest: Default::default(),
++                    settled_script_heap: Default::default(),
+                     needs_rendering_update: Arc::new(AtomicBool::new(false)),
+                     #[cfg(feature = "devtools")]
+                     debugger_global: debugger_global
+@@ -1079,6 +1092,60 @@
+         document.event_handler().handle_pending_input_events(cx);
+     }
+ 
++    /// rever: the engine collects by itself only when an allocation in the middle of a script
++    /// passes its limit. The heap is then up to three times as large as what is in use, and
++    /// the engine keeps the freed memory, because it takes such a collection for a sign that
++    /// it needs the memory again soon. So collect here, a little below that limit, and once
++    /// more when the heap has changed and then stayed the same for five seconds.
++    ///
++    /// The first of the two makes collections more frequent, and nothing is drawn during one.
++    /// It takes 60 ms for 95 MB of objects (their buffers do not count), so a page with many
++    /// objects is left to the limit of the engine.
++    fn collect_garbage_between_turns(&self, cx: &mut JSContext) {
++        const REST: Duration = Duration::from_secs(5);
++        const MB: u64 = 1024 * 1024;
++        const MANY_OBJECTS: u64 = 48 * MB;
++
++        // With the empty blocks of 1 MB that the engine keeps after a collection.
++        let size = |cx: &JSContext| unsafe {
++            GetGCHeapUsage(cx) +
++                u64::from(JS_GetGCParameter(cx, JSGCParamKey::JSGC_UNUSED_CHUNKS)) * MB
++        };
++
++        let objects = unsafe { JS_GetGCParameter(cx, JSGCParamKey::JSGC_BYTES) };
++        if u64::from(objects) < MANY_OBJECTS {
++            unsafe { JS_MaybeGC(cx) };
++        }
++
++        let used = size(cx);
++        match self.collection_at_rest.get() {
++            None => {
++                let settled = self.settled_script_heap.get();
++                if used.abs_diff(settled) < (settled / 8).max(16 * MB) {
++                    return;
++                }
++            },
++            Some((timer, due, seen)) => {
++                if used.abs_diff(seen) < MB {
++                    if Instant::now() >= due {
++                        unsafe { JS_GC(cx, GCReason::API) };
++                        self.settled_script_heap.set(size(cx));
++                        self.collection_at_rest.set(None);
++                    }
++                    return;
++                }
++                self.timer_scheduler.borrow_mut().cancel_timer(timer);
++            },
++        }
++        let due = Instant::now() + REST;
++        // The timer has nothing to do but to start a turn of the event loop.
++        let timer = self.schedule_timer(TimerEventRequest {
++            callback: Box::new(|| {}),
++            duration: REST,
++        });
++        self.collection_at_rest.set(Some((timer, due, used)));
++    }
++
+     fn cancel_scheduled_update_the_rendering(&self) {
+         if let Some(timer_id) = self.scheduled_update_the_rendering.borrow_mut().take() {
+             self.timer_scheduler.borrow_mut().cancel_timer(timer_id);
+@@ -1258,6 +1325,9 @@
              // TODO(stevennovaryo): The time attribute should be relative to the time origin of the global object
              document.update_intersection_observer_steps(cx, CrossProcessInstant::now());
-+
+ 
 +            // rever: lazy images are observed the same way, at the same point.
 +            document.load_lazy_images_near_viewport(cx);
- 
++
              // See <https://github.com/whatwg/html/issues/12704>.
              // Unspecified, but necessary: Any of the previous callbacks may have put the
-@@ -1301,18 +1304,24 @@
+             // document into a render-blocked state. If that's the case, then abort the
+@@ -1301,18 +1371,24 @@
          &self,
          no_gc: &NoGC,
          built_any_display_lists: bool,
@@ -766,12 +1089,10 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  
          // If we are not running animations and no rendering update is
          // necessary, just exit early and schedule the next rendering update
-@@ -1326,6 +1335,28 @@
-         // next animation tick / rendering opportunity.
-         if running_animations && built_any_display_lists {
+@@ -1328,6 +1404,28 @@
              return;
-+        }
-+
+         }
+ 
 +        // rever: with the pointer over a page, the renderer asks for the cursor again for
 +        // every frame it is about to paint, and the tick follows that paint. The request
 +        // alone must not start an update sooner: the embedder slows the frames of a window
@@ -792,10 +1113,12 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +            if tick_follows {
 +                return;
 +            }
-         }
- 
++        }
++
          // There are two possibilities: rendering needs to be updated or we are
-@@ -1433,6 +1464,19 @@
+         // scheduling a new animation tick because animations are running, but
+         // not changing the DOM. In the later case we can wait a bit longer
+@@ -1433,6 +1531,19 @@
                  None => break,
              }
          }
@@ -815,15 +1138,18 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  
          debug!("Processing {} messages", sequential.len());
          for message in sequential.drain(..) {
-@@ -1471,6 +1515,7 @@
+@@ -1471,7 +1582,10 @@
          self.maybe_schedule_rendering_opportunity_after_ipc_message(
              cx.no_gc(),
              built_any_display_lists,
 +            &cursor_refreshes,
          );
++
++        self.collect_garbage_between_turns(cx);
  
          ControlFlow::Continue(())
-@@ -3186,9 +3231,11 @@
+     }
+@@ -3186,9 +3300,11 @@
  
      /// Window was resized, but this script was not active, so don't reflow yet
      fn handle_resize_inactive_msg(&self, id: PipelineId, new_viewport_details: ViewportDetails) {
@@ -838,7 +1164,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      }
  
      /// We have received notification that the response associated with a load has completed.
-@@ -3746,6 +3793,17 @@
+@@ -3746,6 +3862,17 @@
              .into();
          document.set_referrer_policy(referrer_policy);
  
@@ -856,10 +1182,11 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          self.documents
              .borrow_mut()
              .insert(incomplete.pipeline_id, &document);
-@@ -4205,6 +4263,16 @@
+@@ -4204,6 +4331,16 @@
+             .0
              .borrow_mut()
              .push((incomplete.pipeline_id, context));
- 
++
 +        // rever: the constellation sees that this thread takes up new pages. It asks for
 +        // nothing that is not so already.
 +        let _ = self.senders.pipeline_to_constellation_sender.send((
@@ -869,10 +1196,9 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +                embedder_traits::AnimationState::NoAnimationsPresent,
 +            ),
 +        ));
-+
+ 
          let request_builder = incomplete.request_builder();
          incomplete.controller = FetchController::new(
-             request_builder.id,
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/event_loop/timers.rs b/event_loop/timers.rs
 --- a/event_loop/timers.rs	2026-12-22 19:00:00
 +++ b/event_loop/timers.rs	2026-12-22 19:00:00

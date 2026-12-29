@@ -5076,6 +5076,8 @@ pub(crate) mod tests {
         a_script_before_the_first_document_is_tried_again(&mut page);
         a_certificate_nobody_vouches_for_is_taken_on_this_computer_only(&mut page);
         a_texture_upload_reads_only_its_bytes_from_the_offset(&mut page);
+        the_script_heap_goes_back_to_the_system_while_a_page_runs(&mut page);
+        the_script_heap_goes_back_to_the_system_at_rest(&mut page);
         crate::shell::find::tests::finds_text_on_a_page(&mut page);
         crate::shell::page::tests::a_function_key_has_its_name_and_types_nothing(&mut page);
         crate::shell::page::tests::hangul_goes_to_the_tab_it_was_typed_in(&mut page);
@@ -7581,8 +7583,101 @@ pub(crate) mod tests {
         ticks * 2 > slowed * 3
     }
 
-    /// WebGL2's `texSubImage2D(…, srcData, srcOffset)`, which our servo-script patch adds.
-    /// The page uploads, reads the texture back and compares with the bytes that the
+    /// The bytes of the script heap that the page opened last has from the system.
+    fn script_heap(page: &mut Headless) -> usize {
+        use servo::profile_traits::mem::MemoryReportResult;
+        let address = page.engine.page(page.tab).unwrap().webview.url().unwrap();
+        let answer = Arc::new(Mutex::new(None));
+        let slot = answer.clone();
+        let answered = servo_base::generic_channel::GenericCallback::new(
+            move |result: Result<MemoryReportResult, _>| {
+                let Ok(result) = result else { return };
+                let bytes = result
+                    .results
+                    .into_iter()
+                    .flat_map(|process| process.reports)
+                    .filter(|report| {
+                        matches!(report.path.as_slice(), [url, .., heap, kind]
+                            if url.contains(address.as_str())
+                                && heap == "gc-heap"
+                                && kind != "decommitted")
+                            || matches!(report.path.as_slice(), [url, .., heap]
+                                if url.contains(address.as_str()) && heap == "malloc-heap")
+                    })
+                    .map(|report| report.size)
+                    .sum();
+                *slot.lock().unwrap() = Some(bytes);
+            },
+        )
+        .unwrap();
+        page.engine.servo.create_memory_report(answered);
+        assert!(
+            page.spin(|_| answer.lock().unwrap().is_some()),
+            "no memory report"
+        );
+        answer.lock().unwrap().take().unwrap()
+    }
+
+    /// CanvasKit empties an array and fills it again for each call, and the engine takes the
+    /// old buffers back only in a full collection. With 128 MB of WebAssembly memory it waited
+    /// for 243 MB of them, and it kept all that memory from the system for as long as the page
+    /// was open.
+    fn the_script_heap_goes_back_to_the_system_while_a_page_runs(page: &mut Headless) {
+        page.open(
+            r"<!doctype html><script>
+            const memory = new WebAssembly.Memory({initial: 2048}), list = [];
+            let turns = 0;
+            // 448 bytes for each round of the loop, 8 MB for each turn, 272 MB in all.
+            const turn = () => {
+                for (let i = 0; i < 18000; i++) { list.length = 1; for (let j = 0; j < 29; j++) list.push(j); }
+                if (++turns < 34) setTimeout(turn, 50); else window.first = 'done';
+            };
+            turn();
+            </script>",
+        );
+        assert_eq!(first_read(page), r#"Ok(String("done"))"#);
+        let heap = script_heap(page) >> 20;
+        assert!(heap < 128, "the script heap holds {heap} MB");
+        page.engine.close(page.tab);
+    }
+
+    /// 25 MB of the same garbage are too little for the engine to collect by itself. After
+    /// 250 MB it has just collected, but kept the memory, as the collections came fast. The
+    /// page does nothing for five seconds each time, and then the memory has to go back.
+    fn the_script_heap_goes_back_to_the_system_at_rest(page: &mut Headless) {
+        page.open(
+            r"<!doctype html><script>
+            const list = [];
+            const turn = left => {
+                for (let i = 0; i < 20000; i++) { list.length = 1; for (let j = 0; j < 29; j++) list.push(j); }
+                if (left > 1) setTimeout(turn, 50, left - 1); else window.first = 'done';
+            };
+            window.first = 'ready';
+            </script>",
+        );
+        assert_eq!(first_read(page), r#"Ok(String("ready"))"#);
+        for turns in [3, 30] {
+            page.evaluate(&format!("window.first = 0; turn({turns})"));
+            assert_eq!(first_read(page), r#"Ok(String("done"))"#);
+            let before = script_heap(page) >> 20;
+            assert!(before >= 24 || turns == 30, "only {before} MB");
+            let started = std::time::Instant::now();
+            let mut heap = before;
+            while heap >= 16 && started.elapsed() < std::time::Duration::from_secs(10) {
+                let asked = std::time::Instant::now();
+                page.spin(|_| asked.elapsed() > std::time::Duration::from_millis(500));
+                heap = script_heap(page) >> 20;
+            }
+            assert!(
+                heap < 16,
+                "after {turns} turns the script heap still holds {heap} of {before} MB"
+            );
+        }
+        page.engine.close(page.tab);
+    }
+
+    /// `texImage2D`, `texSubImage2D` and `texImage3D` with an array, with and without an offset
+    /// into it. The page uploads, reads the texture back and compares with the bytes that the
     /// specification names. CanvasKit passes its whole heap for every glyph, so the size of
     /// the array must not matter for the time either.
     fn a_texture_upload_reads_only_its_bytes_from_the_offset(page: &mut Headless) {
@@ -7602,19 +7697,27 @@ pub(crate) mod tests {
                 g.readPixels(0, 0, w, h, g.RGBA, g.UNSIGNED_BYTE, out);
                 return out;
             };
+            // Without an offset the array itself starts at the first byte.
+            const uploads = {
+                'texSubImage2D with an offset': (w, h, array, offset) => g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, w, h, g.RED, g.UNSIGNED_BYTE, array, offset),
+                'texSubImage2D': (w, h, array, offset) => g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, w, h, g.RED, g.UNSIGNED_BYTE, array.subarray(offset)),
+                'texImage2D with an offset': (w, h, array, offset) => g.texImage2D(g.TEXTURE_2D, 0, g.R8, w, h, 0, g.RED, g.UNSIGNED_BYTE, array, offset),
+                'texImage2D': (w, h, array, offset) => g.texImage2D(g.TEXTURE_2D, 0, g.R8, w, h, 0, g.RED, g.UNSIGNED_BYTE, array.subarray(offset)),
+            };
             // One byte for each pixel. `layout` is alignment, row length, skipped rows and pixels.
-            const red = (name, offset, w, h, fits, layout = [4, 0, 0, 0], flip = false) => {
-                texture(g.R8, w, h);
+            const red = (name, offset, w, h, fits, layout = [4, 0, 0, 0], flip = false) => Object.keys(uploads).forEach(upload => {
+                g.bindTexture(g.TEXTURE_2D, g.createTexture());
+                g.texImage2D(g.TEXTURE_2D, 0, g.R8, w, h, 0, g.RED, g.UNSIGNED_BYTE, null);
                 settings.forEach((key, i) => g.pixelStorei(g[key], layout[i]));
                 g.pixelStorei(g.UNPACK_FLIP_Y_WEBGL, flip);
-                g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, w, h, g.RED, g.UNSIGNED_BYTE, heap, offset);
+                uploads[upload](w, h, heap, offset);
                 const error = g.getError(), [align, length, rows, pixels] = layout;
                 const stride = Math.ceil((length || w) / align) * align, out = read(w, h), want = [];
                 for (let y = 0; y < h; y++) for (let x = 0; x < w; x++)
                     want.push(fits ? heap[offset + (rows + (flip ? h - 1 - y : y)) * stride + pixels + x] : 0);
                 const got = want.map((_, i) => out[i * 4]);
-                if (error !== (fits ? 0 : g.INVALID_OPERATION) || '' + got !== '' + want) wrong.push([name, error, got, want].join(' / '));
-            };
+                if (error !== (fits ? 0 : g.INVALID_OPERATION) || '' + got !== '' + want) wrong.push([upload, name, error, got, want].join(' / '));
+            });
             red('start', 0, 4, 4, true);
             red('middle', 101, 4, 4, true);
             red('ends with the array', 200 - 16, 4, 4, true);
@@ -7628,6 +7731,46 @@ pub(crate) mod tests {
             red('row length one byte too far', 200 - 28, 3, 3, false, [4, 7, 1, 2]);
             settings.forEach((key, i) => g.pixelStorei(g[key], [1, 0, 0, 0][i]));
             g.pixelStorei(g.UNPACK_FLIP_Y_WEBGL, false);
+            // Two layers of two rows with 3 bytes, padded to `align`. The last row needs no padding.
+            const layers = (array, align = 4) => {
+                g.pixelStorei(g.UNPACK_ALIGNMENT, align);
+                g.texImage3D(g.TEXTURE_3D, 0, g.R8, 3, 2, 2, 0, g.RED, g.UNSIGNED_BYTE, array);
+            };
+            for (const [offset, fits] of [[0, true], [101, true], [200 - 15, true], [200 - 14, false]]) {
+                const volume = g.createTexture(), got = [], want = [];
+                g.bindTexture(g.TEXTURE_3D, volume);
+                layers(null);
+                layers(heap.subarray(offset));
+                const error = g.getError();
+                g.bindFramebuffer(g.FRAMEBUFFER, g.createFramebuffer());
+                for (let row = 0; row < 4; row++) {
+                    g.framebufferTextureLayer(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, volume, 0, row >> 1);
+                    const out = new Uint8Array(12);
+                    g.readPixels(0, row & 1, 3, 1, g.RGBA, g.UNSIGNED_BYTE, out);
+                    for (let x = 0; x < 3; x++) got.push(out[x * 4]), want.push(fits ? heap[offset + row * 4 + x] : 0);
+                }
+                if (error !== (fits ? 0 : g.INVALID_OPERATION) || '' + got !== '' + want) wrong.push(['texImage3D ' + offset, error, got, want].join(' / '));
+            }
+            // 4 GiB, which a count in 32 bits takes for nothing. Without data there would be that
+            // many zeros to make, so it is refused. No depth is no error and no data.
+            const float = (...data) => g.texImage2D(g.TEXTURE_2D, 0, g.RGBA32F, 16384, 16384, 0, g.RGBA, g.FLOAT, ...data);
+            const deep = data => g.texImage3D(g.TEXTURE_3D, 0, g.R8, 2048, 2048, 1024, 0, g.RED, g.UNSIGNED_BYTE, data);
+            const flat = data => g.texImage3D(g.TEXTURE_3D, 0, g.R8, 3, 2, 0, 0, g.RED, g.UNSIGNED_BYTE, data);
+            for (const [name, call, error] of [
+                ['texImage2D without data', () => float(null), g.OUT_OF_MEMORY],
+                ['texImage2D', () => float(new Float32Array(4)), g.INVALID_OPERATION],
+                ['texImage2D with an offset', () => float(new Float32Array(4), 1), g.INVALID_OPERATION],
+                ['texImage3D without data', () => deep(null), g.OUT_OF_MEMORY],
+                ['texImage3D', () => deep(heap), g.INVALID_OPERATION],
+                ['texImage3D of no depth without data', () => flat(null), 0],
+                ['texImage3D of no depth', () => flat(heap), 0],
+            ]) {
+                g.bindTexture(g.TEXTURE_2D, g.createTexture());
+                call();
+                const got = g.getError();
+                if (got !== error) wrong.push(['size of ' + name, got, error].join(' / '));
+            }
+            g.pixelStorei(g.UNPACK_ALIGNMENT, 1);
             // The offset counts elements: two bytes each here.
             for (const [offset, fits] of [[0, true], [40, true], [96, true], [97, false], [4294967295, false]]) {
                 texture(g.RGB565, 2, 2);
@@ -7669,20 +7812,30 @@ pub(crate) mod tests {
             }
             g.pixelStorei(g.UNPACK_FLIP_Y_WEBGL, false);
             texture(g.RGBA8, 1, 1);
-            g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, 1, 1, g.RGBA, g.UNSIGNED_BYTE, new DataView(new ArrayBuffer(4)), 0);
-            if (g.getError() !== g.INVALID_OPERATION) wrong.push('a DataView is taken');
+            const view = new DataView(new ArrayBuffer(4));
+            g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, 1, 1, g.RGBA, g.UNSIGNED_BYTE, view, 0);
+            if (g.getError() !== g.INVALID_OPERATION) wrong.push('texSubImage2D takes a DataView');
+            g.bindTexture(g.TEXTURE_2D, g.createTexture());
+            g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, 1, 1, 0, g.RGBA, g.UNSIGNED_BYTE, view, 0);
+            if (g.getError() !== g.INVALID_OPERATION) wrong.push('texImage2D takes a DataView');
             // The lowest of five runs counts, so that a busy machine does not fail it.
-            const large = new Uint8Array(64 << 20), time = offset => Math.min(...[1, 2, 3, 4, 5].map(() => {
+            const large = new Uint8Array(64 << 20), time = upload => Math.min(...[1, 2, 3, 4, 5].map(() => {
                 const start = performance.now();
-                for (let i = 0; i < 40; i++) {
-                    g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, 4, 4, g.RED, g.UNSIGNED_BYTE, large, offset);
+                for (let i = 0; i < 10; i++) {
+                    upload();
                     g.finish();
                 }
                 return performance.now() - start;
             }));
-            texture(g.R8, 4, 4);
-            const [before, all] = [time(large.length - 16), time(0)];
-            if (all > 10 * before + 20) wrong.push(`64 MB behind the offset: ${all} ms, none: ${before} ms`);
+            uploads['texImage3D'] = (w, h, array, offset) => layers(array.subarray(offset), 1);
+            while (g.getError());
+            for (const name in uploads) {
+                g.bindTexture(g.TEXTURE_2D, g.createTexture());
+                g.texImage2D(g.TEXTURE_2D, 0, g.R8, 4, 4, 0, g.RED, g.UNSIGNED_BYTE, null);
+                const [before, all] = [large.length - 16, 0].map(offset => time(() => uploads[name](4, 4, large, offset)));
+                if (all > 10 * before + 5) wrong.push(`${name}: 64 MB behind the upload take ${all} ms, none ${before} ms`);
+                if (g.getError()) wrong.push(`${name}: the upload that is timed fails`);
+            }
             window.first = wrong.join('; ') || 'right';
             </script>",
         );
