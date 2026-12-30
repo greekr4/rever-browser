@@ -232,7 +232,9 @@ fn open(user: &User, origin: &Url, path: &str, query: &str) -> Option<Opened> {
         header: None,
     };
     let refused = ask(&plain).filter(is_refused)?;
-    let folder = path.trim_end_matches('/').rsplit_once('/')?.0;
+    // The first page of a site is in no folder.
+    let folder = path.trim_end_matches('/').rsplit_once('/');
+    let folder = folder.map_or("", |(folder, _)| folder);
     let nobody = format!("{folder}/{}", random_nonce());
     let nobody_else = format!("{folder}/{}", random_nonce());
     let absent = [ways(origin, &nobody), ways(origin, &nobody_else)];
@@ -532,6 +534,14 @@ mod tests {
             _ => (404, "<p>No such page</p>".to_owned()),
         });
         assert_eq!(opens(&front), Some("X-Rewrite-URL"));
+        // The first page itself, which has no other spelling.
+        let first = serve(|path, head| match path {
+            "/" if head.contains("X-Forwarded-For: 127.0.0.1") => (200, LIST.to_owned()),
+            "/" => (401, REFUSED.to_owned()),
+            _ => (404, "<p>No such page</p>".to_owned()),
+        });
+        let open_first = open(&user, &address(&first), "/", "");
+        assert_eq!(open_first.map(|open| open.way.how), Some("X-Forwarded-For"));
         // One page for all, with the address in it and with other entries at each call.
         let all = serve(|path, _| {
             static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(7);

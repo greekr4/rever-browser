@@ -6,11 +6,11 @@
 
 use std::fmt;
 
-use rever_cli_spec::cli_spec::{CliCommand, CliEffect, Record, effect_of};
+use rever_cli_spec::cli_spec::{CliCommand, CliEffect, Record, counted, effect_of};
 use rever_core::call_kind::CallKind;
 use serde::Serialize;
 use serde_json::{Value, json};
-use url::{Position, Url};
+use url::Url;
 
 use crate::bundle::{ApiBundle, ApiEndpoint};
 use crate::call::{Answer, CallError, Request, Runner, reads_as};
@@ -194,8 +194,12 @@ impl Rule {
         let Ok(url) = Url::parse(address) else {
             return Some("its address cannot be read".to_owned());
         };
+        let query: Vec<String> = url
+            .query_pairs()
+            .map(|(name, value)| format!("{name}={}", counted(&value, strict)))
+            .collect();
         let sent = CliCommand {
-            path: url[Position::BeforePath..Position::AfterQuery].to_owned(),
+            path: format!("{}?{}", url.path(), query.join("&")),
             ..self.command.clone()
         };
         names_a_method(url.query_pairs().map(|(name, _)| name))
@@ -1218,6 +1222,7 @@ mod tests {
     #[case::a_write_that_begins_a_word("/deleteuser", false)]
     #[case::a_write_that_ends_a_word("/userdelete", false)]
     #[case::a_write_in_the_middle_of_a_word("/userdeleteall", false)]
+    #[case::a_write_behind_the_word_of_a_form("/users/7/edit.delete", false)]
     #[tokio::test]
     async fn a_command_that_the_user_names_is_asked_in_doubt(
         #[case] path: &str,
@@ -1228,6 +1233,29 @@ mod tests {
             let bundle = bundle_with(SITE, vec![endpoint("get-it", "GET", path)]);
             let runner = Runner::new(bundle, Credentials::None, fake.clone());
             let report = check(runner, &Record::new(), only, |_| {}).await;
+            assert_eq!(!fake.sent().is_empty(), is_asked, "{only:?} {report:?}");
+        }
+    }
+
+    /// The name of an action is one word, so a search text is asked. One that deletes is not.
+    #[rstest]
+    #[case::a_text("food like mom", true)]
+    #[case::a_text_that_deletes("delete account 7", false)]
+    #[tokio::test]
+    async fn a_search_text_is_asked_only_when_the_user_names_the_command(
+        #[case] text: &str,
+        #[case] is_asked: bool,
+    ) {
+        let query = json!({ "q": { "kind": "string", "required": false } });
+        for (only, is_asked) in [(Some("search"), is_asked), (None, false)] {
+            let fake = Arc::new(Fake::answering(ok("[]")));
+            let bundle = bundle_with(
+                SITE,
+                vec![with("search", "/search", "query", query.clone())],
+            );
+            let runner = Runner::new(bundle, Credentials::None, fake.clone());
+            let values = [("search".to_owned(), flags(&[("q", text)]))];
+            let report = check(runner, &values.into_iter().collect(), only, |_| {}).await;
             assert_eq!(!fake.sent().is_empty(), is_asked, "{only:?} {report:?}");
         }
     }

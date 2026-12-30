@@ -130,7 +130,7 @@ fn an_api_json_of_0_3_7_loads_whole_and_runs_none_of_its_writes() {
             .collect();
         match runner.plan(endpoint, &filled) {
             Ok(_) => ran.push(command.name.as_str()),
-            Err(CallError::WritesDisabled) => assert_ne!(command.effect, CliEffect::Read),
+            Err(CallError::WritesDisabled(_)) => assert_ne!(command.effect, CliEffect::Read),
             // A socket, an open stream and a multipart form.
             Err(error) => assert!(endpoint.not_callable().is_some(), "{error}"),
         }

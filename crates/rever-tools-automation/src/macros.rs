@@ -357,8 +357,9 @@ tool!(
             };
             // A missing CLI must not let the nested call run: no answer counts
             // as not a read.
-            let effect = |id: &str, command: &str| {
-                let effect = ask(ctx, "cli:effect", json!({ "id": id, "command": command }));
+            let effect = |id: &str, command: &str, inputs: Option<&Value>| {
+                let asked = json!({ "id": id, "command": command, "inputs": inputs });
+                let effect = ask(ctx, "cli:effect", asked);
                 serde_json::from_value::<CliEffect>(effect.ok()?).ok()
             };
             let effect: &CliEffectLookup = &effect;
@@ -424,14 +425,17 @@ tool!(
         // Screen every batch: the agent's consent
         // prompt looks at the outer tool only, so a risky step would slip past it.
         let mut resolve = |_: &str| -> Result<Vec<MacroStep>, String> { Ok(Vec::new()) };
-        let effect = |id: &str, command: &str| {
-            let effect = ask(ctx, "cli:effect", json!({ "id": id, "command": command }));
+        let effect = |id: &str, command: &str, inputs: Option<&Value>| {
+            let asked = json!({ "id": id, "command": command, "inputs": inputs });
+            let effect = ask(ctx, "cli:effect", asked);
             serde_json::from_value::<CliEffect>(effect.ok()?).ok()
         };
         screen_macro_run(&guard_steps(&steps), &mut resolve, &[], Some(&effect))?
             .map_err(|refusal| refusal.replacen("run_macro", "run_steps", 1))?;
 
-        let results = run_workflow(ctx, &steps, &mut |_| {}, &apart()).await;
+        let (mut quiet, opts) = (|_: StepProgress| {}, apart());
+        let run = run_workflow(ctx, &steps, &mut quiet, &opts);
+        let results = AGENT_RUN.scope((), run).await;
         // The outputs share one answer: each step gets an equal part of the budget.
         let share = RUN_STEPS_BUDGET / results.len().max(1);
         let shown: Vec<Value> = results
@@ -1094,6 +1098,67 @@ mod tests {
             call(&RunMacro, &ctx, json!({ "id": writes })).await,
             Err(macro_run_refusal(0, "cli_writes"))
         );
+    }
+
+    /// The user said yes to the macro, which does not name what its steps change.
+    #[tokio::test]
+    async fn a_macro_of_an_agent_runs_no_saved_read_that_changes_something() {
+        let ctx = with_tools();
+        capture_shop(&ctx);
+        let made = json!({ "requestIds": ["r1"], "names": { "r1": "search" } });
+        let cli = call_json(&crate::cli::CliCompile, &ctx, made).await;
+        let cli = cli["id"].as_str().unwrap();
+        // With writes on only the check before the run holds it back.
+        ask(&ctx, "cli:set-writes", json!({ "id": cli, "writes": true })).unwrap();
+        let sender = crate::test_support::FakeSender::body(&ctx, 200, "{}");
+        for (word, refused) in [("shoes", false), ("deleteuser", true)] {
+            let input = json!({ "id": cli, "command": "search", "inputs": { "q": word } });
+            let steps = json!([{ "tool": "cli_run", "input": input }]);
+            let id = create(&ctx, word, steps.clone()).await;
+            let macro_run = call(&RunMacro, &ctx, json!({ "id": id })).await;
+            let batch = call(&RunSteps, &ctx, json!({ "steps": steps })).await;
+            for ran in [macro_run, batch] {
+                assert_eq!(ran.is_err(), refused, "{word}: {ran:?}");
+            }
+            let sent = crate::lock(&sender.sent).drain(..).count();
+            assert_eq!(sent, if refused { 0 } else { 2 }, "{word}");
+        }
+    }
+
+    /// The check before the run cannot see what an earlier step gives.
+    #[tokio::test]
+    async fn an_agent_sends_no_change_that_an_earlier_step_filled_in() {
+        let ctx = with_tools();
+        capture_shop(&ctx);
+        let made = json!({ "requestIds": ["r1"], "names": { "r1": "search" } });
+        let cli = call_json(&crate::cli::CliCompile, &ctx, made).await;
+        let cli = cli["id"].as_str().unwrap();
+        ask(&ctx, "cli:set-writes", json!({ "id": cli, "writes": true })).unwrap();
+        let sender = crate::test_support::FakeSender::body(&ctx, 200, "{}");
+        for (word, refused) in [("shoes", false), ("deleteuser", true)] {
+            // The name of the value is no part of it.
+            let input = json!({ "id": cli, "command": "search", "inputs": { "q": "{{login}}" } });
+            let steps = json!([
+                { "tool": "echo", "input": { "word": word }, "saveAs": "login" },
+                { "tool": "cli_run", "input": input },
+            ]);
+            let id = create(&ctx, word, steps.clone()).await;
+            let macro_run = call(&RunMacro, &ctx, json!({ "id": id })).await;
+            let batch = call(&RunSteps, &ctx, json!({ "steps": steps })).await;
+            for ran in [macro_run, batch] {
+                assert_eq!(ran.is_err(), refused, "{word}: {ran:?}");
+                let text = ran.unwrap_or_else(|text| text);
+                assert_eq!(text.contains("--q holds"), refused, "{text}");
+                assert!(!text.contains("Allow writes"), "{text}");
+            }
+            let sent = crate::lock(&sender.sent).drain(..).count();
+            assert_eq!(sent, if refused { 0 } else { 2 }, "{word}");
+            // The user starts it in the panel, where the switch for writes decides.
+            let steps = run_steps(&json!({ "steps": steps })).unwrap();
+            let done = run_workflow(&ctx, &steps, &mut |_| {}, &RunOptions::default()).await;
+            assert_eq!(done[1].status, StepStatus::Done, "{:?}", done[1]);
+            assert_eq!(crate::lock(&sender.sent).drain(..).count(), 1, "{word}");
+        }
     }
 
     #[tokio::test]

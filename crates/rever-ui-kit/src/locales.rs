@@ -1690,6 +1690,51 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "그 뒤에도 사이트가 같은 응답을 했지만 스캔은 계속했습니다.",
     ),
     (
+        "scan.start.asked",
+        "The start page asked for a sign-in ({answer}).",
+        "시작 페이지가 로그인을 요구했습니다({answer}).",
+    ),
+    (
+        "scan.start.basic",
+        "Rever shows no sign-in window for Basic. Add a Match & Replace rule that sets the Authorization header to Basic and the base64 of name:password, with this site as its URL filter. Then scan again.",
+        "Rever는 Basic 로그인 창을 띄우지 않습니다. Match & Replace에 Authorization 헤더 규칙을 만드세요. 값에는 Basic 뒤에 이름:비밀번호를 base64로 바꿔 적고 URL 필터에는 이 사이트 주소를 적으세요. 그런 다음 다시 스캔하세요.",
+    ),
+    (
+        "scan.start.ended",
+        "If you were signed in before, that login may have ended.",
+        "전에 로그인했다면 그 로그인이 끝났을 수 있습니다.",
+    ),
+    (
+        "scan.start.ifSignIn",
+        "If the page needs a sign-in, sign in to the site in a tab and scan again.",
+        "로그인이 필요한 페이지라면 탭에서 로그인한 뒤 다시 스캔하세요.",
+    ),
+    (
+        "scan.start.noPages",
+        "No other page of the site opened, so this report covers almost nothing of the site.",
+        "사이트의 다른 페이지가 하나도 열리지 않아 이 보고서는 사이트를 거의 다루지 못했습니다.",
+    ),
+    (
+        "scan.start.pages",
+        "Other pages of the site that opened: {n}. The report covers only what the scan could reach.",
+        "열린 다른 페이지는 {n}개입니다. 이 보고서는 스캔이 볼 수 있었던 부분만 다룹니다.",
+    ),
+    (
+        "scan.start.refused",
+        "The site refused the start page ({answer}).",
+        "사이트가 시작 페이지를 거부했습니다({answer}).",
+    ),
+    (
+        "scan.start.signIn",
+        "Sign in to the site in a tab and scan again.",
+        "탭에서 이 사이트에 로그인한 뒤 다시 스캔하세요.",
+    ),
+    (
+        "scan.start.unsupported",
+        "Rever cannot answer {scheme}. Start the scan at a page of the site that opens without a sign-in.",
+        "Rever는 {scheme} 로그인을 지원하지 않습니다. 이 사이트에서 로그인 없이 열리는 페이지로 스캔을 시작하세요.",
+    ),
+    (
         "scan.status.collecting",
         "redteam: collecting endpoints",
         "redteam: 엔드포인트 수집",

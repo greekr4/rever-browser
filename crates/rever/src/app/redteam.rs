@@ -159,12 +159,14 @@ impl ScanTarget {
 }
 
 /// What the HTML report of a finished Red Team scan shows. The scan's notes
-/// ([`crate::scan::ScanRun::notes`]) are in its Markdown report, which the HTML includes.
+/// ([`crate::scan::ScanRun::notes`]) are in its Markdown report, which the HTML includes below
+/// its map. That the site refused the start page stands above the map too.
 fn red_team_input(
     scan: &crate::scan::ScanRun,
     captured: &[rever_ui_apimap::api_map_panel::ApiEndpoint],
     shelf: &[rever_cli_spec::shelf::ShelfSite],
     findings: Vec<rever_tools_redteam::findings::Finding>,
+    lang: rever_ui_kit::i18n::Lang,
 ) -> rever_scan_report::ReportInput {
     let mut meta = crate::scan_report::report_meta(
         scan.target(),
@@ -175,7 +177,7 @@ fn red_team_input(
         now_ms(),
     );
     meta.model = scan.answered_by();
-    crate::scan_report::report_input(
+    let mut input = crate::scan_report::report_input(
         meta,
         scan.target(),
         &scan.capture.lock().unwrap().map.sorted(),
@@ -183,7 +185,9 @@ fn red_team_input(
         shelf,
         findings,
         scan.report.clone(),
-    )
+    );
+    input.notes.extend(scan.start_note(lang));
+    input
 }
 
 /// The address a scan of what stands in the target `field` runs on. Without a scheme
@@ -217,6 +221,10 @@ fn red_team_scan(
     if answer == Some(true) {
         scan.allow_own_site();
     }
+    let traffic = ctx.traffic.lock();
+    let rows = traffic.unwrap_or_else(|p| p.into_inner()).live_snapshot();
+    let fetches = ctx.state::<rever_tools_api::sent::PageFetches>().all();
+    scan.leave_out_searches(&rows, &fetches);
     rever_tools_api::caller::set_scan_stop(scan.stop_of_checks());
     scan
 }
@@ -833,12 +841,14 @@ impl Browser {
             crate::scan::fields::Fields::new(scan.stop_of_checks(), scan.site_pause.clone())
         });
         let context = self.tool_context.clone();
+        let searched = scan.searched_before.clone();
         scan.read_site_with(move || {
             let rows = {
                 let store = traffic
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let rows = store.live_snapshot().into_iter();
+                let rows = rows.filter(|row| !searched.contains(&row.request_id));
                 let rows = rows.map(|row| match row.resource_type == "WebSocket" {
                     true => std::sync::Arc::new(store.with_messages(&row)),
                     false => row,
@@ -1172,8 +1182,10 @@ impl Browser {
                 hidden: 0,
                 ..scan.pages_left_out()
             };
-            input.notes = crate::scan_report::report_notes(&hosts, &left_out, self.lang, false);
-            input.notes.extend(scan.notes(self.lang));
+            // Above those about hosts, as in the Markdown.
+            input.notes = scan.notes(self.lang);
+            let of_hosts = crate::scan_report::report_notes(&hosts, &left_out, self.lang, false);
+            input.notes.extend(of_hosts);
             // The static pass runs at every API scan end, Explore or not. No model.
             // The rows are copied out first, so the network tap does not wait on the
             // traffic lock while the pass scans.
@@ -1207,6 +1219,7 @@ impl Browser {
             captured.entries(),
             self.stores.client.read(cx).shelf().sites(),
             self.scan_findings(scan),
+            self.lang,
         )
     }
 
@@ -1511,9 +1524,11 @@ impl Browser {
         // What the store holds: for the discovery scope follow-up, and so each
         // probe is told the id of the request it works on.
         let copies = std::cell::OnceCell::<Vec<crate::scan::CapturedRequest>>::new();
+        let searched = scan.searched_before.clone();
         let copy = || {
             let rows = self.stores.traffic.lock().unwrap().live_snapshot();
             rows.iter()
+                .filter(|row| !searched.contains(&row.request_id))
                 .map(|row| crate::scan::CapturedRequest::from(row.as_ref()))
                 .collect()
         };
@@ -2927,7 +2942,8 @@ mod slot_tests {
             let mut scan = crate::scan::ScanRun::new("http://localhost:8099/", 1, "full");
             scan.ui_shot_notes();
             scan.set_report(Ok("# Findings".to_owned()), lang);
-            let html = rever_scan_report::render(&red_team_input(&scan, &[], &[], Vec::new()));
+            let html =
+                rever_scan_report::render(&red_team_input(&scan, &[], &[], Vec::new(), lang));
             let notes = scan.notes(lang);
             assert_eq!(notes.len(), 3);
             for note in notes {
@@ -2936,6 +2952,28 @@ mod slot_tests {
             for note in scan.notes(other) {
                 assert!(!html.contains(&note), "{note}");
             }
+        }
+    }
+
+    #[test]
+    fn a_red_team_page_says_above_its_map_that_the_site_refused_the_start_page() {
+        let target = "http://localhost:8099/";
+        for lang in [Lang::Ko, Lang::En] {
+            let scan = crate::scan::ScanRun::new(target, 1, "full");
+            let row = rever_core::traffic::StoredRequest {
+                method: "GET".to_owned(),
+                url: target.to_owned(),
+                resource_type: "Document".to_owned(),
+                status: Some(401),
+                started_at: now_ms() + 1,
+                tab_id: Some(7),
+                ..Default::default()
+            };
+            scan.hear_answers(&[&row], &[7].into());
+            let html =
+                rever_scan_report::render(&red_team_input(&scan, &[], &[], Vec::new(), lang));
+            let note = html.find(&scan.start_note(lang).unwrap());
+            assert!(note.is_some() && note < html.find("<section id=\"map\">"));
         }
     }
 
@@ -3867,10 +3905,12 @@ mod start_tests {
     use std::sync::Arc;
 
     use gpui::TestAppContext;
-    use rever_tools_api::tool::NoBrowser;
+    use rever_core::traffic::RequestPatch;
+    use rever_tools_api::tool::{BoxFuture, Browser, NoBrowser};
     use rever_tools_redteam::findings::{MachineFinding, list_findings, persist_machine_findings};
     use rever_ui_kit::text_input::TextInput;
     use rstest::rstest;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::scan::{ScanRun, Scratch};
@@ -3951,5 +3991,99 @@ mod start_tests {
             (scan.fenced(), scan.target()),
             (false, format!("http://{typed}").as_str())
         );
+    }
+
+    /// The page in front, which sends what a tool fetches in it, and calls of its own meanwhile.
+    struct Front {
+        traffic: Arc<std::sync::Mutex<rever_core::traffic::TrafficStore>>,
+        asked: std::sync::atomic::AtomicU64,
+    }
+
+    impl Front {
+        /// The page signs in to its calls, and a tool does not.
+        fn sends(&self, id: String, url: &str, tab: u64) {
+            let own = id.starts_with("page");
+            let token = ("Authorization".to_owned(), "Bearer test".to_owned());
+            let patch = RequestPatch {
+                request_id: id,
+                status: Some(if own { 200 } else { 404 }),
+                request_headers: own.then(|| [token].into()),
+                method: Some("GET".to_owned()),
+                url: Some(url.to_owned()),
+                resource_type: Some("XHR".to_owned()),
+                tab_id: Some(tab),
+                ..RequestPatch::default()
+            };
+            self.traffic.lock().unwrap().upsert(patch, now_ms());
+        }
+    }
+
+    impl Browser for Front {
+        fn evaluate<'a>(&'a self, script: &'a str) -> BoxFuture<'a, Result<Value, String>> {
+            let n = self.asked.fetch_add(1, Ordering::Relaxed);
+            // The user goes to another tab after some addresses.
+            let tab = 3 + u64::from(n > 2);
+            let asked = script.split('"').nth(1).unwrap();
+            self.sends(format!("tool-{n}"), asked, tab);
+            let own = match n {
+                0 => "api/orders",
+                2 => "health",
+                4 => "admin",
+                _ if asked.ends_with("/status") => "status",
+                _ => "",
+            };
+            if !own.is_empty() {
+                self.sends(format!("page-{n}"), &format!("{SITE}{own}"), 3);
+            }
+            Box::pin(async { Ok(Value::Null) })
+        }
+    }
+
+    const SITE: &str = "http://127.0.0.1:8099/";
+
+    #[test]
+    fn a_scan_leaves_out_what_a_search_before_it_sent_and_nothing_the_pages_sent() {
+        let _serial = crate::intercept::fence_serial();
+        let dir = Scratch::new("searched-before");
+        let traffic: Arc<std::sync::Mutex<rever_core::traffic::TrafficStore>> = Arc::default();
+        let front = Arc::new(Front {
+            traffic: traffic.clone(),
+            asked: Default::default(),
+        });
+        let ctx = ToolContext::new(traffic, front.clone(), dir.path().to_owned());
+        let tool = tool_registry().find("path_probe").unwrap();
+        let search = |args: Value| {
+            let runtime = tokio::runtime::Builder::new_current_thread().build();
+            runtime.unwrap().block_on(tool.call(&ctx, args));
+        };
+        front.sends("page-before".to_owned(), &format!("{SITE}healthz"), 3);
+        // Words of the caller alone. The page asks for /health in the same moment.
+        let words = ["old-desk", "health", "admin/", ".git/HEAD", "backup"];
+        search(json!({ "baseUrl": SITE, "wordlist": words, "useDefault": false }));
+        // The builtin list below a folder and at another host.
+        search(json!({ "baseUrl": format!("{SITE}app/") }));
+        search(json!({ "baseUrl": "http://127.0.0.1:8100" }));
+        for path in ["status", "admin", "api/health/"] {
+            front.sends(format!("page-after-{path}"), &format!("{SITE}{path}"), 4);
+        }
+
+        let scan = started(&ctx, SITE);
+        let rows = ctx.traffic.lock().unwrap().live_snapshot();
+        let of_tool = |row: &&Arc<rever_core::traffic::StoredRequest>| row.status == Some(404);
+        let stay = rows
+            .iter()
+            .filter(|row| !scan.searched_before.contains(&row.request_id));
+        let (guessed, own): (Vec<_>, Vec<_>) = stay.partition(of_tool);
+        assert!(own.iter().all(|row| row.request_headers.is_some()));
+        let mut own: Vec<&str> = own.iter().map(|row| row.url.as_str()).collect();
+        own.sort_unstable();
+        let calls = "admin admin api/health/ api/orders health healthz status status status";
+        let calls = calls.split(' ').map(|path| format!("{SITE}{path}"));
+        assert_eq!(own, calls.collect::<Vec<_>>());
+        // The search asked for /health in the same moment, so that row stays too.
+        let guessed: Vec<&str> = guessed.iter().map(|row| row.url.as_str()).collect();
+        assert_eq!(guessed, [format!("{SITE}health")]);
+        let left_out = scan.searched_before.len() as u64;
+        assert_eq!(left_out + 1, front.asked.load(Ordering::Relaxed));
     }
 }

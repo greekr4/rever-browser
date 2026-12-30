@@ -30,6 +30,7 @@ use super::endpoints::{
 use super::named::{Named, NamedBy, Site, is_root, sample};
 use super::prompts::{END_PROMPT, TOOLS};
 use super::proofs::Task;
+use super::start_page::is_refused;
 use super::{
     FRONTIER_LINKS, Job, LINKS_READ, LineKind, Phase, ScanAction, ScanPurpose, ScanRun, TabStatus,
     Turn, worker_name,
@@ -135,7 +136,7 @@ pub(super) struct Book {
     /// Pages that were open when it last read.
     read_after: Option<usize>,
     /// Pages that were open long enough.
-    looked: usize,
+    pub(super) looked: usize,
     since: Option<Instant>,
     checked: Option<Instant>,
     /// The calls that a session has, or had.
@@ -153,6 +154,8 @@ pub(super) struct Book {
     worked: HashMap<usize, u64>,
     /// The requests that the sessions sent from their tabs.
     own: HashSet<String>,
+    /// Requests of the search for paths and the like, which are no calls of a page.
+    aside: HashSet<String>,
     /// Pages that wait until the other areas of the site were opened, and those that stay
     /// closed when a scan has all the pages it may open.
     later: Vec<String>,
@@ -664,7 +667,10 @@ fn site_calls(
         let written = |call: &Named| {
             matches!(call.by, NamedBy::Page(_)) && turned(key_of("GET", &call.url)) == key
         };
-        let page = request.is_some_and(|row| row.resource_type == "Document" && method == "GET");
+        // A page that the site refused is only among the calls when the scan starts with it.
+        let page = request.is_some_and(|row| {
+            row.resource_type == "Document" && method == "GET" && !(row.is_call && is_refused(row))
+        });
         if page && !named.is_empty() && !named.iter().any(written) {
             continue;
         }
@@ -1211,6 +1217,71 @@ impl ScanRun {
         }
     }
 
+    /// Takes out of what the site names the pages and the forms that only a session opened. Those
+    /// of the pages of the scan stay, and what a session had.
+    fn leave_out_pages_of_sessions(&mut self) {
+        let own: HashSet<String> = self.links.iter().map(|page| page_key(page)).collect();
+        let site = &self.book.site;
+        let forms = site.forms.iter();
+        let forms = forms.filter(|(_, _, page)| own.contains(&page_key(page)));
+        let forms: HashSet<Key> = forms
+            .map(|(method, url, _)| key_of(method, url, site))
+            .collect();
+        let stays = |call: &&Named| {
+            let key = key_of(&call.method, &call.url, site);
+            self.book.taken.contains(&key)
+                || match call.by {
+                    NamedBy::Page(_) => own.contains(&page_key(&call.url)),
+                    NamedBy::Form { .. } => forms.contains(&key),
+                    _ => true,
+                }
+        };
+        self.book.site.named = site.named.iter().filter(stays).cloned().collect();
+    }
+
+    /// Opens the pages that the site showed to the search for paths although it refused the
+    /// start page. Once in a scan, when that search and all other sessions are over: what they
+    /// still ask for would look like calls of these pages.
+    pub(super) fn open_found_pages<'a>(&mut self, captured: &dyn Fn() -> &'a [CapturedRequest]) {
+        let busy = !self.pool.is_empty()
+            || !self.queue.is_empty()
+            || self.pages_left() > 0
+            || self.book.open > 0;
+        if !self.by_calls() || !self.swept || busy {
+            return;
+        }
+        let known = self.links.iter().chain(&self.book.later);
+        let known: HashSet<String> = known.map(|page| page_key(page)).collect();
+        let mut found = parse_links(&self.take_found_pages(), &self.site(), LINKS_READ);
+        found.retain(|page| !known.contains(&page_key(page)));
+        if self.links.len() >= self.link_cap() {
+            // The report counts them among the pages that stayed closed.
+            self.book.later.extend(found);
+            return;
+        }
+        // What the search and the sessions called is no call of a page. The calls of the site are
+        // counted anew once these pages are read.
+        let Some(all) = self.book.all.take_if(|_| !found.is_empty()) else {
+            return;
+        };
+        let is_page = |row: &CapturedRequest| row.resource_type == "Document";
+        let others = captured().iter().filter(|row| row.is_call || is_page(row));
+        let others = others.filter(|row| {
+            let key = key_of(&row.method, &row.url, &self.book.site);
+            !all.iter().any(|known| is_try_of(known, &key))
+        });
+        let others: Vec<String> = others.map(|row| row.request_id.clone()).collect();
+        self.book.aside.extend(others);
+        let searched = self.searched();
+        self.book.aside.extend(searched);
+        // Their calls were left over by nobody.
+        self.book.late = 0;
+        let line = format!("{} page(s) that the search for paths found", found.len());
+        self.log(LineKind::Phase, line, None);
+        self.book.later.extend(found);
+        self.open_the_rest();
+    }
+
     /// How many pages the scan opens at most.
     pub(super) fn link_cap(&self) -> usize {
         self.pages.map_or(FRONTIER_LINKS, |max| max as usize)
@@ -1308,6 +1379,9 @@ impl ScanRun {
             if let Some(site) = read {
                 self.book.learn(site);
                 self.book.reading = None;
+                if self.followed_found_pages() {
+                    self.leave_out_pages_of_sessions();
+                }
             }
             return;
         }
@@ -1371,9 +1445,8 @@ impl ScanRun {
         let captured = captured();
         self.follow_hosts(captured);
         self.queue_second_user(captured);
-        let of_pages = captured
-            .iter()
-            .filter(|row| !self.book.own.contains(&row.request_id));
+        let by_session = |id: &String| self.book.own.contains(id) || self.book.aside.contains(id);
+        let of_pages = captured.iter().filter(|row| !by_session(&row.request_id));
         let of_pages: Vec<CapturedRequest> = of_pages.cloned().collect();
         let mut all = site_calls(&of_pages, &self.site(), &self.book.site, &self.book.later);
         self.hear_of_fields(&all);
@@ -2649,6 +2722,326 @@ mod tests {
             row.pump();
         }
         assert_eq!((row.loaded.len(), left(&row)), (1, false));
+    }
+
+    /// What the tab 7 of a scan loaded or fetched just now.
+    fn in_tab(id: &str, kind: &str, path: &str, status: u16, mime: &str) -> StoredRequest {
+        StoredRequest {
+            request_id: id.to_owned(),
+            method: "GET".to_owned(),
+            url: format!("{LAB}{path}"),
+            resource_type: kind.to_owned(),
+            status: Some(status),
+            mime_type: Some(mime.to_owned()),
+            started_at: crate::app::now_ms() + 1,
+            tab_id: Some(7),
+            ..StoredRequest::default()
+        }
+    }
+
+    /// The scan starts with this answer in place of its page, and a page names a form.
+    fn started_with(start: &StoredRequest) -> Row {
+        let form = NamedBy::Form {
+            fields: vec!["mail".into()],
+            odd: String::new(),
+        };
+        let captured = vec![CapturedRequest::from(start)];
+        let named = vec![named("POST", "session", form)];
+        let row = Row::with(None, vec![LAB.to_owned()], captured, named);
+        row.scan.hear_answers(&[start], &[7].into());
+        row
+    }
+
+    #[test]
+    fn a_refused_start_page_goes_to_a_session_and_to_the_checks_like_a_call() {
+        for (status, is_call) in [(401, true), (403, true), (200, false)] {
+            let mut start = in_tab("s", "Document", "", status, "text/html");
+            start.request_headers = Some([("cookie".to_owned(), "a=b".to_owned())].into());
+            start.response_headers = Some([("location".to_owned(), "/welcome".to_owned())].into());
+            let mut row = started_with(&start);
+            for _ in 0..12 {
+                row.pump();
+            }
+            let named = row.opened.contains(&format!("{LAB}welcome"));
+            assert_eq!(named, is_call, "{status}: {:?}", row.opened);
+            let line = format!("GET / (요청 s, HTTP {status})");
+            let handed = row.prompts.iter().any(|prompt| prompt.contains(&line));
+            assert_eq!(handed, is_call, "{status}: {:#?}", row.prompts);
+            let endpoint = format!("GET {LAB}");
+            let mut plans = row.scan.probe_plan.iter();
+            let checked = plans.any(|plan| plan.endpoint == endpoint);
+            assert_eq!(checked, is_call, "{status}");
+            // Who may read a refusal is no question.
+            let mut checks = row.checks.iter().flat_map(|(_, probes)| probes);
+            let of_start = |probe: &Probe| probe.check == "cors" && probe.args["requestId"] == "s";
+            assert!(!checks.any(of_start), "{status}");
+        }
+    }
+
+    /// Somebody was signed in at the start page before the scan, and that login ended.
+    #[test]
+    fn what_the_start_page_answered_before_does_not_stand_in_for_its_refusal() {
+        let start = in_tab("s", "Document", "", 401, "text/html");
+        let mut row = started_with(&start);
+        let mut before = in_tab("old", "Document", "", 200, "text/html");
+        before.started_at = 1;
+        before.request_headers = Some([("cookie".to_owned(), "a=b".to_owned())].into());
+        row.captured.push(CapturedRequest::from(&before));
+        for _ in 0..12 {
+            row.pump();
+        }
+        let prompts = row.prompts.concat();
+        assert!(prompts.contains("GET / (요청 s, HTTP 401)"), "{prompts}");
+        let mut checks = row.checks.iter().flat_map(|(_, probes)| probes);
+        assert!(!checks.any(|probe| probe.args["requestId"] == "old"));
+    }
+
+    /// The search for paths got two pages of a site that refused its start page. They are read
+    /// like any page, and what the search itself asked for is no call of theirs.
+    #[test]
+    fn a_page_that_the_search_for_paths_got_is_opened_and_the_scan_goes_on_with_its_calls() {
+        let start = in_tab("s", "Document", "", 401, "text/html");
+        let mut row = started_with(&start);
+        row.captured.push(call("o", "GET", "api/orders/7"));
+        row.scan.links.push(format!("{LAB}help"));
+        row.works = Some(working_cli());
+        let searches = |row: &Row| {
+            let mut prompts = row.prompts.iter();
+            prompts.any(|prompt| prompt.starts_with("path_probe("))
+        };
+        for _ in 0..12 {
+            row.pump();
+        }
+        assert!(searches(&row), "{:#?}", row.prompts);
+        let absent = format!("{}x1", rever_core::sweep::ABSENT_MARKER);
+        let search = [
+            in_tab("a", "Fetch", &absent, 401, "text/plain"),
+            in_tab("b", "Fetch", "status", 200, "text/html; charset=utf-8"),
+            in_tab("c", "Fetch", "metrics", 200, "text/plain"),
+            in_tab("d", "Fetch", "admin/", 401, "text/html"),
+            // It looks like one more item of a known call.
+            in_tab("e", "Fetch", "api/orders/old2", 401, "text/plain"),
+            // The scan had this page.
+            in_tab("f", "Fetch", "help", 200, "text/html"),
+        ];
+        row.captured
+            .extend(search.iter().map(CapturedRequest::from));
+        let rows: Vec<&StoredRequest> = search.iter().collect();
+        row.scan.hear_answers(&rows, &[7].into());
+        row.pump();
+        let status = format!("{LAB}status");
+        assert!(!row.opened.contains(&status), "while a session goes on");
+        row.scan.book.late = LATE;
+        while !row.scan.pool.is_empty() {
+            row.end_session(None);
+            row.scan.reap_pool();
+        }
+        row.pump();
+        assert_eq!(row.opened.last(), Some(&status), "{:?}", row.opened);
+        assert_eq!(row.scan.phase, Phase::Workers);
+        row.captured.push(call("p", "GET", "api/parts"));
+        let before = row.prompts.len();
+        for _ in 0..12 {
+            row.pump();
+            row.end_session(None);
+        }
+        let later = row.prompts[before..].concat();
+        assert!(
+            later.contains("GET /api/parts (요청 p, HTTP 200)"),
+            "{later}"
+        );
+        for id in ["a", "b", "c", "d", "e", "f"] {
+            assert!(!later.contains(&format!("요청 {id},")), "{id}: {later}");
+        }
+        assert!(!row.opened.contains(&format!("{LAB}help")), "it was open");
+        // Once, and then the scan goes on to its checks.
+        assert_eq!(row.opened.iter().filter(|page| **page == status).count(), 1);
+        assert_eq!(row.scan.phase, Phase::Probing);
+    }
+
+    /// A session looks at pages by itself and tries addresses. What it opened is no page of the
+    /// scan, and a form of it only counts when a page of the scan has it too.
+    #[test]
+    fn the_pages_and_the_forms_that_only_a_session_opened_are_no_calls() {
+        let html = |id: &str, path: &str, forms: &[&str]| {
+            let form = |to: &&str| {
+                format!("<form method=post action='/{to}'><input name=a><button>Go</button></form>")
+            };
+            let forms: String = forms.iter().map(form).collect();
+            let text = format!("The desk has {path}. ").repeat(20);
+            let mut page = in_tab(id, "Document", path, 200, "text/html");
+            page.response_body = Some(format!("<html><p>{text}</p>{forms}</html>"));
+            page
+        };
+        // The frame that a script fills in names nothing.
+        let mut frame = in_tab("z", "Document", "status", 200, "text/html");
+        frame.response_body = Some("<html><p id=app></p></html>".to_owned());
+        let parts = in_tab("p", "Fetch", "api/parts", 200, "application/json");
+        for (found, calls) in [
+            (
+                vec![html("z", "status", &["note", "enter"])],
+                vec!["GET /status (", "POST /note (", "POST /enter ("],
+            ),
+            (vec![frame, parts], vec!["GET /api/parts ("]),
+        ] {
+            let start = in_tab("s", "Document", "", 401, "text/html");
+            let mut row = started_with(&start);
+            let rows = Arc::new(Mutex::new(vec![Arc::new(start)]));
+            let store = rows.clone();
+            let read = move || super::super::named::read_site(&store.lock().unwrap(), LAB);
+            row.scan.read_site_with(read);
+            row.works = Some(working_cli());
+            for _ in 0..12 {
+                row.pump();
+            }
+            let absent = format!("{}x1", rever_core::sweep::ABSENT_MARKER);
+            let search = [
+                in_tab("a", "Fetch", &absent, 401, "text/plain"),
+                in_tab("b", "Fetch", "status", 200, "text/html"),
+            ];
+            row.scan.hear_answers(&search.each_ref(), &[7].into());
+            let came = |row: &mut Row, page: StoredRequest| {
+                row.captured.insert(0, CapturedRequest::from(&page));
+                rows.lock().unwrap().insert(0, Arc::new(page));
+            };
+            let attack = "seek?q=%3Cscript%3E1%3C/script%3E";
+            came(&mut row, html("x", "gate", &["enter", "lost"]));
+            came(&mut row, html("y", attack, &["seek-more"]));
+            while !row.scan.pool.is_empty() {
+                row.end_session(None);
+                row.scan.reap_pool();
+            }
+            row.pump();
+            let status = format!("{LAB}status");
+            assert_eq!(row.opened.last(), Some(&status), "{:?}", row.opened);
+            for page in found {
+                came(&mut row, page);
+            }
+            let before = row.prompts.len();
+            for _ in 0..12 {
+                row.pump();
+                row.end_session(None);
+            }
+            let later = row.prompts[before..].concat();
+            for call in calls {
+                assert!(later.contains(call), "{call}: {later}");
+            }
+            for call in ["/gate", "/seek", "/lost"] {
+                assert!(!later.contains(call), "{call}: {later}");
+            }
+        }
+    }
+
+    /// The store holds the searches for paths of the agent in the chat and of the first scan.
+    #[test]
+    fn a_second_scan_has_the_calls_of_the_first_and_none_that_a_search_sent() {
+        type Rows = Arc<Mutex<Vec<Arc<StoredRequest>>>>;
+        let html = |id: &str, path: &str| {
+            let mut page = in_tab(id, "Document", path, 200, "text/html");
+            let text = format!("The desk has {path}. ").repeat(20);
+            page.response_body = Some(format!("<html><p>{text}</p></html>"));
+            page
+        };
+        // What a page or a tool fetches is of this type in the engine.
+        let json = |id: String, path: &str, status: u16| {
+            in_tab(&id, "XHR", path, status, "application/json")
+        };
+        let came = |rows: &Rows, new: Vec<StoredRequest>| {
+            let new = new.into_iter().map(Arc::new);
+            rows.lock().unwrap().splice(0..0, new.rev());
+        };
+        let (rows, mut fetches) = (Rows::default(), Vec::new());
+        let mut search = |by: &str| {
+            let absent = format!("{}{by}", rever_core::sweep::ABSENT_MARKER);
+            let words = [absent.as_str(), "old-desk"].into_iter();
+            let words = words.chain(rever_core::sweep::WORDLIST.iter().copied());
+            let sent = words.enumerate().map(|(n, word)| StoredRequest {
+                tab_id: Some(3),
+                ..json(format!("{by}{n}"), word, 403)
+            });
+            let sent: Vec<StoredRequest> = sent.collect();
+            fetches.extend(sent.iter().map(|row| rever_tools_api::sent::PageFetch {
+                url: row.url.clone(),
+                from: row.started_at,
+                until: row.started_at,
+            }));
+            (sent, fetches.clone())
+        };
+        let scan = |fetches: &[rever_tools_api::sent::PageFetch]| {
+            let links = ["", "help"].map(|page| format!("{LAB}{page}")).to_vec();
+            let mut row = Row::with(None, links, Vec::new(), Vec::new());
+            let before = rows.lock().unwrap().clone();
+            row.scan.leave_out_searches(&before, fetches);
+            let (rows, left_out) = (rows.clone(), row.scan.searched_before.clone());
+            let read = move || {
+                let mut rows = rows.lock().unwrap().clone();
+                rows.retain(|row| !left_out.contains(&row.request_id));
+                rows
+            };
+            let of_site = read.clone();
+            row.scan
+                .read_site_with(move || super::super::named::read_site(&of_site(), LAB));
+            row.works = Some(working_cli());
+            for _ in 0..12 {
+                let captured = read();
+                let captured = captured.iter().map(|row| CapturedRequest::from(&**row));
+                row.captured = captured.collect();
+                row.pump();
+                row.end_session(None);
+            }
+            let calls = row.scan.book.all.iter().flatten();
+            let calls = calls.map(|(method, place)| {
+                let (_, path) = place.split_once('/').unwrap();
+                format!("{method} /{path}")
+            });
+            calls.collect::<BTreeSet<String>>()
+        };
+
+        // The user opened a page whose address is a word of the list, and it calls another.
+        let of_user = vec![html("u1", "admin"), json("u2".to_owned(), "health", 200)];
+        came(&rows, of_user);
+        let (sent, fetches) = search("chat");
+        came(&rows, sent);
+        let parts = json("p3".to_owned(), "api/parts?shelf=3", 200);
+        came(&rows, vec![html("p1", ""), html("p2", "help"), parts]);
+        let calls = ["/", "/admin", "/api/parts", "/health", "/help"];
+        let mut calls: BTreeSet<String> = calls.map(|path| format!("GET {path}")).into();
+        assert_eq!(scan(&fetches), calls);
+        let (sent, fetches) = search("scan");
+        came(&rows, sent);
+        // The page of the user went on.
+        came(&rows, vec![json("u3".to_owned(), "status", 200)]);
+        calls.insert("GET /status".to_owned());
+        assert_eq!(scan(&fetches), calls);
+    }
+
+    #[test]
+    fn a_page_that_the_search_for_paths_got_stays_closed_at_the_page_limit() {
+        let start = in_tab("s", "Document", "", 401, "text/html");
+        let mut row = started_with(&start);
+        row.scan.pages = Some(1);
+        row.works = Some(working_cli());
+        for _ in 0..12 {
+            row.pump();
+        }
+        assert!(row.scan.swept && !row.scan.pool.is_empty());
+        let absent = format!("{}x1", rever_core::sweep::ABSENT_MARKER);
+        let search = [
+            in_tab("a", "Fetch", &absent, 401, "text/plain"),
+            in_tab("b", "Fetch", "status", 200, "text/html"),
+        ];
+        row.scan.hear_answers(&search.each_ref(), &[7].into());
+        for _ in 0..12 {
+            row.end_session(None);
+            row.pump();
+        }
+        assert!(!row.opened.contains(&format!("{LAB}status")));
+        let mut log = row.scan.log.iter();
+        assert!(!log.any(|line| line.text.contains("search for paths found")));
+        let notes = row.scan.notes(rever_ui_kit::i18n::Lang::En).concat();
+        let closed = "Pages found and not opened: 1. The page limit is 1.";
+        assert!(notes.contains(closed), "{notes}");
+        assert_eq!(row.scan.phase, Phase::Probing);
     }
 
     /// The scan closes the tab of a page that was read when another page waits, the start page

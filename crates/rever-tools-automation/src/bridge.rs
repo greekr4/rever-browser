@@ -10,7 +10,7 @@ use crate::lock;
 
 tokio::task_local! {
     static WORKFLOW_STEP: ();
-    /// Set while a macro the agent runs is at its steps.
+    /// Set while a macro or a batch the agent runs is at its steps.
     pub(crate) static AGENT_RUN: ();
 }
 
@@ -18,7 +18,12 @@ tokio::task_local! {
 /// panel. A macro inside a macro the agent runs is screened again when its turn comes: the
 /// step gives it variables, and an earlier step may have changed it.
 pub(crate) fn is_agent_run() -> bool {
-    WORKFLOW_STEP.try_with(|_| ()).is_err() || AGENT_RUN.try_with(|_| ()).is_ok()
+    WORKFLOW_STEP.try_with(|_| ()).is_err() || in_agent_run()
+}
+
+/// Whether this call is a step of a macro or a batch the agent runs.
+pub(crate) fn in_agent_run() -> bool {
+    AGENT_RUN.try_with(|_| ()).is_ok()
 }
 
 /// The registry workflows run their steps through.

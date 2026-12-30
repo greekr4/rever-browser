@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use rever_core::sweep::{ABSENT_MARKER, WORDLIST as DEFAULT_WORDLIST};
 use rever_scope::scope::scope_block_for_url;
+use rever_tools_api::sent::Fetching;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use rever_tools_http::{build_request_spec, count_answer_of_page, restore_marker, send};
@@ -171,24 +172,26 @@ async fn sweep(
     })
 }
 
-/// `fetch(u, {credentials:'include', redirect:'manual'})` in the page, returning
+/// `fetch(u, {cache:'no-store', credentials:'include', redirect:'manual'})` in the page, returning
 /// the status only (0 when the fetch fails), used for the baseline. `Err` when the page gave no
-/// answer.
+/// answer. What the cache has would come back as a 304 without a type in the captured traffic.
 async fn fetch_status(ctx: &ToolContext, url: &str) -> Result<u64, String> {
     let expr = format!(
-        "(async()=>{{try{{const r=await fetch({},{{credentials:'include',redirect:'manual'}});await r.arrayBuffer();return r.status}}catch(e){{return null}}}})()",
+        "(async()=>{{try{{const r=await fetch({},{{cache:'no-store',credentials:'include',redirect:'manual'}});await r.arrayBuffer();return r.status}}catch(e){{return null}}}})()",
         json_str(url)
     );
+    let _noted = Fetching::begin(ctx, url);
     let value = ctx.browser.evaluate(&expr).await?;
     Ok(status_of(&value))
 }
 
-/// `fetch` in the page returning `{status, length, ct}`. `Err` when the page gave no answer.
+/// The same `fetch` returning `{status, length, ct}`. `Err` when the page gave no answer.
 async fn fetch_probe(ctx: &ToolContext, url: &str) -> Result<(u64, u64, String), String> {
     let expr = format!(
-        "(async()=>{{try{{const r=await fetch({},{{credentials:'include',redirect:'manual'}});const buf=await r.arrayBuffer();return {{status:r.status,length:buf.byteLength,ct:r.headers.get('content-type')||''}}}}catch(e){{return null}}}})()",
+        "(async()=>{{try{{const r=await fetch({},{{cache:'no-store',credentials:'include',redirect:'manual'}});const buf=await r.arrayBuffer();return {{status:r.status,length:buf.byteLength,ct:r.headers.get('content-type')||''}}}}catch(e){{return null}}}})()",
         json_str(url)
     );
+    let _noted = Fetching::begin(ctx, url);
     let value = ctx.browser.evaluate(&expr).await?;
     Ok((
         status_of(&value["status"]),
@@ -285,6 +288,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use rever_tools_api::sent::PageFetches;
     use rever_tools_api::tool::Browser;
 
     use super::*;
@@ -301,6 +305,60 @@ mod tests {
                     .ok_or_else(|| "the tab is closed".to_owned())
             })
         }
+    }
+
+    /// A page that keeps the scripts it is asked to run.
+    #[derive(Default)]
+    struct Scripts(std::sync::Mutex<Vec<String>>);
+
+    impl Browser for Scripts {
+        fn evaluate<'a>(&'a self, script: &'a str) -> BoxFuture<'a, Result<Value, String>> {
+            self.0.lock().unwrap().push(script.to_owned());
+            Box::pin(async { Ok(Value::Null) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_path_is_asked_of_the_site_and_not_of_the_cache() {
+        let page = Arc::new(Scripts::default());
+        let ctx = ToolContext::new(Arc::default(), page.clone(), std::env::temp_dir());
+        let url = "https://a.test/status";
+        assert_eq!(fetch_status(&ctx, url).await, Ok(0));
+        assert_eq!(fetch_probe(&ctx, url).await, Ok((0, 0, String::new())));
+        let scripts = page.0.lock().unwrap();
+        let asks = |script: &&String| script.contains("cache:'no-store'");
+        assert_eq!((scripts.len(), scripts.iter().filter(asks).count()), (2, 2));
+    }
+
+    /// A scan that begins later tells these from the calls of the page.
+    #[tokio::test]
+    async fn a_search_notes_every_address_it_had_the_page_ask_for() {
+        // The page answers for the measure and is left then.
+        let ctx = with_page(1);
+        let args = json!({ "baseUrl": "https://a.test/app", "wordlist": ["old", "https://b.test/x"], "useDefault": false });
+        PathProbe.call(&ctx, args).await;
+        let noted = ctx.state::<PageFetches>().all().into_iter();
+        let noted: Vec<String> = noted.map(|fetch| fetch.url).collect();
+        assert!(noted[0].starts_with(&format!("https://a.test/app/{ABSENT_MARKER}")));
+        assert_eq!(noted[1..], ["https://a.test/app/old", "https://b.test/x"]);
+
+        // The user stops the agent while the page has not answered.
+        struct Silent;
+        impl Browser for Silent {
+            fn evaluate<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Value, String>> {
+                Box::pin(std::future::pending())
+            }
+        }
+        let ctx = ToolContext::new(Arc::default(), Arc::new(Silent), std::env::temp_dir());
+        let mut call = Box::pin(fetch_probe(&ctx, "https://a.test/env"));
+        let mut waits = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(call.as_mut().poll(&mut waits).is_pending());
+        drop(call);
+        let kept = ctx.state::<PageFetches>().all();
+        assert_eq!(
+            (kept.len(), kept[0].url.as_str()),
+            (1, "https://a.test/env")
+        );
     }
 
     fn with_page(scripts: usize) -> ToolContext {
