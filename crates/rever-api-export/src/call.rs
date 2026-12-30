@@ -2207,6 +2207,12 @@ mod tests {
             Some("its address holds \"delete\"")
         )]
         #[case::an_action_of_one_word("GET", "/ajax.php", "save", Some("--q holds \"save\""))]
+        #[case::a_change_in_two_parts(
+            "GET",
+            "/cart/clear",
+            "7",
+            Some("its address holds \"clear\"")
+        )]
         #[case::a_text_that_deletes(
             "GET",
             "/search",
@@ -2222,6 +2228,7 @@ mod tests {
         #[case::a_text("GET", "/search", "food like mom", None)]
         #[case::a_read("GET", "/users", "7", None)]
         #[case::a_state("GET", "/orders/cancelled", "7", None)]
+        #[case::a_clear_day("GET", "/weather/clear", "7", None)]
         fn what_the_file_calls_a_read_is_judged_again_with_its_values(
             #[case] method: &str,
             #[case] path: &str,

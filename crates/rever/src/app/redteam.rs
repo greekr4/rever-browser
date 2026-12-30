@@ -225,6 +225,7 @@ fn red_team_scan(
     let rows = traffic.unwrap_or_else(|p| p.into_inner()).live_snapshot();
     let fetches = ctx.state::<rever_tools_api::sent::PageFetches>().all();
     scan.leave_out_searches(&rows, &fetches);
+    scan.session_calls = ctx.state();
     rever_tools_api::caller::set_scan_stop(scan.stop_of_checks());
     scan
 }
@@ -4040,6 +4041,15 @@ mod start_tests {
     }
 
     const SITE: &str = "http://127.0.0.1:8099/";
+
+    #[test]
+    fn a_scan_knows_what_the_sessions_of_the_one_before_it_sent() {
+        let _serial = crate::intercept::fence_serial();
+        let dir = Scratch::new("sent-before");
+        let ctx = context(&dir);
+        let [first, second] = [(); 2].map(|()| started(&ctx, SITE).session_calls);
+        assert!(Arc::ptr_eq(&first, &second));
+    }
 
     #[test]
     fn a_scan_leaves_out_what_a_search_before_it_sent_and_nothing_the_pages_sent() {

@@ -18,6 +18,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
+use rever_cli_spec::cli_spec::{operation_takes_a_thing_away, takes_a_thing_away};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -37,7 +38,7 @@ pub enum FenceReason {
     /// request may reach (private ranges, cloud metadata, ...).
     ForbiddenIp,
     /// A path that reads like it deletes or cancels something, held at any method
-    /// while the strict fence is held ([`DESTRUCTIVE_PATH`]).
+    /// while the strict fence is held ([`takes_away`]).
     DestructivePath,
     /// A WebSocket handshake while the strict fence is held: frames never pass the
     /// request hook, so the socket is not opened at all.
@@ -710,7 +711,7 @@ pub struct Sender {
 
 /// Why the request hook answers a scan's request with a 204 while the strict fence
 /// is held: a WebSocket handshake, whose frames would never pass the hook, or a
-/// page request to a destructive path ([`DESTRUCTIVE_PATH`]) at any method. The
+/// page request to a destructive path ([`takes_away`]) at any method. The
 /// owner's own tabs, loopback and lab hosts pass.
 ///
 /// A request that signs out is held on every host: without its session an exploring scan sees
@@ -728,7 +729,7 @@ pub fn strict_hold_reason(url: &str, sender: Sender) -> Option<FenceReason> {
     if sender.websocket {
         return Some(FenceReason::WebSocket);
     }
-    (sender.page_request && DESTRUCTIVE_PATH.is_match(&path_and_query(url)))
+    (sender.page_request && takes_away(&path_and_query(url)))
         .then_some(FenceReason::DestructivePath)
 }
 
@@ -788,9 +789,10 @@ pub fn beyond_a_yes(method: &str, url: &str) -> Option<FenceReason> {
 
 /// [`beyond_a_yes`] for the name of an operation at an address that takes many.
 pub fn operation_beyond_a_yes(name: &str) -> bool {
-    [&SIGNS_OUT, &DESTRUCTIVE_PATH, &PAYS_OR_REACHES_PEOPLE]
-        .iter()
-        .any(|pattern| pattern.is_match(name))
+    operation_takes_a_thing_away(name)
+        || [&SIGNS_OUT, &DESTRUCTIVE_PATH, &PAYS_OR_REACHES_PEOPLE]
+            .iter()
+            .any(|pattern| pattern.is_match(name))
 }
 
 /// Whether the address of `url` takes many operations, so that only the request says which
@@ -899,9 +901,21 @@ pub fn says_sign_out(text: &str) -> bool {
 }
 
 /// Whether the request reads like it deletes or cancels something, by its method or its
-/// address.
+/// address. On loopback and a lab host `/cart/clear` does not: the checks try it there. An agent
+/// that marks the user's own site a lab target opens nothing.
 pub fn deletes(method: &str, url: &str) -> bool {
-    method.eq_ignore_ascii_case("DELETE") || DESTRUCTIVE_PATH.is_match(&path_and_query(url))
+    let address = path_and_query(url);
+    let lab = is_loopback_host(url) || (is_session_lab_host(url) && !is_verified_owned_host(url));
+    method.eq_ignore_ascii_case("DELETE")
+        || DESTRUCTIVE_PATH.is_match(&address)
+        || (!lab && takes_a_thing_away(&address))
+}
+
+/// Whether `address`, a path with its query, reads like it deletes or cancels something, or
+/// clears, empties or erases a thing: `/cart/clear`. `clear` alone says nothing
+/// (`/weather/clear`).
+fn takes_away(address: &str) -> bool {
+    DESTRUCTIVE_PATH.is_match(address) || takes_a_thing_away(address)
 }
 
 /// The path and the query of `url` percent-decoded, as the server reads them.
@@ -1761,6 +1775,101 @@ mod tests {
                 Some(FenceReason::DestructivePath),
                 "{url}"
             );
+        }
+    }
+
+    /// Addresses that clear, empty or erase a thing.
+    const TAKES_A_THING_AWAY: [&str; 18] = [
+        "/clear-cart",
+        "/clearCart",
+        "/clear_cart",
+        "/clearcart.php",
+        "/cart-clear",
+        "/cart/clear",
+        "/cart/7/clear",
+        "/cart/clear/7",
+        "/cart/clear.json",
+        "/cart/clear.js",
+        "/clear/cart",
+        "/%63art/clear",
+        "/trash/empty",
+        "/mail/emptyTrash",
+        "/account/erase",
+        "/erase-account",
+        "/history/clear",
+        "/ajax.php?action=clear_cart",
+    ];
+
+    #[test]
+    fn the_strict_fence_holds_an_address_that_takes_a_thing_away() {
+        let _clean = isolated(reset);
+        set_lab_hosts(&["lab.example.org"]);
+        acquire_strict_fence();
+        let held = |url: &str| strict_hold_reason(url, SCAN_PAGE);
+        for path in TAKES_A_THING_AWAY {
+            let there = held(&format!("https://shop.example.com{path}"));
+            assert_eq!(there, Some(FenceReason::DestructivePath), "{path}");
+            for open in ["http://127.0.0.1:8099", "https://lab.example.org"] {
+                assert_eq!(held(&format!("{open}{path}")), None, "{open}{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_strict_fence_lets_a_page_with_a_form_or_a_usual_name_through() {
+        let _clean = isolated(reset);
+        acquire_strict_fence();
+        for path in [
+            "/account/reset",
+            "/password/reset",
+            "/reset-password",
+            "/password/change",
+            "/cart/add",
+            "/items/create",
+            "/posts/7/edit",
+            "/drafts/save",
+            "/profile/update",
+            "/users/7/unblock",
+            "/clear",
+            "/empty",
+            "/clearance",
+            "/weather/clear",
+            "/catalog/clear",
+            // Goods of a shop, and a text.
+            "/clear-bags",
+            "/bags/clear",
+            "/collections/clear/products",
+            "/clear-cart-policy",
+            // A piece of a script that the scan reads.
+            "/static/js/EmptyCart.1a2b3c4d.chunk.js",
+            "/_next/static/chunks/app/cart/empty/page-1a2b.js",
+            "/cart?clear=1",
+            "/cart?sort=clear",
+        ] {
+            let url = format!("https://shop.example.com{path}");
+            assert_eq!(strict_hold_reason(&url, SCAN_PAGE), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_yes_does_not_cover_an_address_or_an_operation_that_takes_a_thing_away() {
+        let _clean = isolated(reset);
+        set_owned_hosts(&["own.example.com"]);
+        // An agent that marks the own host a lab target opens nothing.
+        set_lab_hosts(&["own.example.com", "lab.example.org"]);
+        for path in TAKES_A_THING_AWAY {
+            let held = |site: &str| beyond_a_yes("GET", &format!("{site}{path}"));
+            let own = held("https://own.example.com");
+            assert_eq!(own, Some(FenceReason::DestructivePath), "{path}");
+            for lab in ["http://127.0.0.1:8099", "https://lab.example.org"] {
+                assert_eq!(held(lab), None, "{lab}{path}");
+            }
+        }
+        for name in ["ClearCart", "emptyTrash", "eraseAccount", "cart.clear"] {
+            assert!(operation_beyond_a_yes(name), "{name}");
+        }
+        for name in ["ClearWeather", "ResetFilters", "CartItems", "isCartEmpty"] {
+            assert!(!operation_beyond_a_yes(name), "{name}");
         }
     }
 
