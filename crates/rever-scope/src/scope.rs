@@ -16,6 +16,7 @@
 
 use std::sync::Mutex;
 
+use rever_core::address::normalize_address;
 use rever_tool_profile::risky_tools::ALWAYS_RISKY_TOOLS;
 use serde::Serialize;
 use url::Url;
@@ -268,6 +269,12 @@ pub fn begin_scan_scope<S: AsRef<str>>(hosts: &[S]) {
 /// The scan the user started is of `target`, also one that has no limit. `None` at its end.
 pub fn set_scan_target(target: Option<&str>) {
     *lock(&SCAN) = target.map(|target| (target.to_owned(), Vec::from_iter(port_key(target))));
+}
+
+/// The address the user started the running scan at, whole.
+pub(crate) fn scan_target() -> Option<String> {
+    let target = lock(&SCAN).as_ref().map(|(target, _)| target.clone())?;
+    Some(normalize_address(&target))
 }
 
 /// Whether [`begin_scan_scope`] can hold the site of `url`: its key is an entry of a scope

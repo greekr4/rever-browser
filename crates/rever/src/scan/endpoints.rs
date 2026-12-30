@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
-use rever_analysis::endpoint_template::{fold_items, is_id};
+use rever_analysis::endpoint_template::{fold_items, is_file_address, is_id};
 use rever_core::traffic::{is_plain_mark, only_missing, site_call};
 use rever_scope::fence::{self, is_loopback_host};
 use rever_scope::scope::{open_to_scan, port_key, scope_key};
@@ -80,13 +81,19 @@ pub(super) fn page_key(address: &str) -> String {
 /// Same-site absolute page URLs from the discovery turn's JSON array, each without a
 /// plain anchor ([`without_anchor`]). One that a rule of the Scope editor keeps out is no
 /// page of the scan. An entry is an address, or an address and the text of the row it stands
-/// in: of a list, rows that differ come first ([`varied`]).
-pub fn parse_links(text: &str, site: &str, cap: usize) -> Vec<String> {
-    parse_varied_links(text, site, cap).0
+/// in: of a list, rows that differ come first ([`varied`]). `wide` is that of [`takes_away`], and
+/// what a closed link opens instead is said by [`page_of_link`].
+pub fn parse_links(text: &str, site: &str, cap: usize, wide: bool) -> Vec<String> {
+    parse_varied_links(text, site, cap, wide).0
 }
 
 /// [`parse_links`], and those of them that stand for a kind of row of their list.
-pub(super) fn parse_varied_links(text: &str, site: &str, cap: usize) -> (Vec<String>, Vec<String>) {
+pub(super) fn parse_varied_links(
+    text: &str,
+    site: &str,
+    cap: usize,
+    wide: bool,
+) -> (Vec<String>, Vec<String>) {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for item in json_array(text).unwrap_or_default() {
@@ -106,7 +113,14 @@ pub(super) fn parse_varied_links(text: &str, site: &str, cap: usize) -> (Vec<Str
         if is_non_page_asset(url) || ends_session(url, part(2)) {
             continue;
         }
-        out.push((url.to_owned(), part(1).unwrap_or_default().to_owned()));
+        let Some(page) = page_of_link(url, wide) else {
+            continue;
+        };
+        // The page can have a link of its own.
+        if page != url && !seen.insert(page.to_string()) {
+            continue;
+        }
+        out.push((page.into_owned(), part(1).unwrap_or_default().to_owned()));
     }
     let (mut links, others) = varied(out);
     links.truncate(cap);
@@ -118,16 +132,58 @@ fn ends_session(url: &str, text: Option<&str>) -> bool {
     fence::signs_out(url) || text.is_some_and(fence::says_sign_out)
 }
 
+/// Whether the address `url` reads like it takes something away, so that no scan opens a link to
+/// it: by the `wide` rule when the request hook goes by that (`ScanRun::holds_wide`), or else by
+/// the narrow one. Not on loopback and a lab host: the checks need such pages, and nothing there
+/// has to stay.
+pub(super) fn takes_away(url: &str, wide: bool) -> bool {
+    let rule = match wide {
+        true => fence::names_a_deletion,
+        false => fence::takes_away,
+    };
+    !fence::is_disposable(url) && rule(url)
+}
+
+/// The page that a link to `url` opens: `url`, or when [`takes_away`] keeps that closed by the
+/// `wide` rule only, the page without what names a deletion. `None` when it opens none. A file is
+/// asked for and never opened in a tab, so a link to one stays closed.
+pub(super) fn page_of_link(url: &str, wide: bool) -> Option<Cow<'_, str>> {
+    if !takes_away(url, wide) {
+        return Some(url.into());
+    }
+    let page = fence::page_without_names(url)?;
+    (open_to_scan(&page) && !is_file_address(&page)).then(|| page.into())
+}
+
+/// Whether `url` would be a page of the scan if [`takes_away`] did not keep it closed.
+pub(super) fn stays_closed(url: &str, wide: bool) -> bool {
+    takes_away(url, wide) && !is_non_page_asset(url) && open_to_scan(url)
+}
+
 /// The links of the site among those of `text` ([`parse_links`]) that end the session.
 pub(super) fn parse_ends(text: &str, site: &str) -> Vec<String> {
+    links_that(text, site, ends_session)
+}
+
+/// The links of the site among those of `text` that only [`stays_closed`] keeps from being pages.
+/// One that ends the session is told as that: `/logout?cancel_url=/home`.
+pub(super) fn parse_takes(text: &str, site: &str, wide: bool) -> Vec<String> {
+    links_that(text, site, |url, text| {
+        stays_closed(url, wide) && !ends_session(url, text)
+    })
+}
+
+/// The links of the site among those of `text` of which `so` is true, by address and text.
+fn links_that(text: &str, site: &str, so: impl Fn(&str, Option<&str>) -> bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for item in json_array(text).unwrap_or_default() {
         let part = |at: usize| item.get(at).and_then(Value::as_str);
         let Some(url) = item.as_str().or_else(|| part(0)).map(without_anchor) else {
             continue;
         };
-        let known = out.iter().any(|known| known == url);
-        if ends_session(url, part(2)) && port_key(url).as_deref() == Some(site) && !known {
+        if port_key(url).as_deref() == Some(site) && so(url, part(2)) && seen.insert(url.to_owned())
+        {
             out.push(url.to_owned());
         }
     }
@@ -864,13 +920,121 @@ mod tests {
         ])
         .to_string();
         let site = port_key("https://a.test").unwrap();
-        assert_eq!(parse_links(&text, &site, 9), ["https://a.test/orders"]);
+        assert_eq!(
+            parse_links(&text, &site, 9, false),
+            ["https://a.test/orders"]
+        );
         let ends = [
             "https://a.test/account/leave.aspx",
             "https://a.test/logoff",
             "https://a.test/logout?to=/",
         ];
         assert_eq!(parse_ends(&text, &site), ends);
+    }
+
+    /// Links that read like they take something away, by the path and by the query.
+    const TAKES: [&str; 8] = [
+        "/account/delete",
+        "/cart/clear",
+        "/clear-cart",
+        "/orders/7/cancel",
+        "/newsletter/unsubscribe?of=7",
+        "/list.php?action=delete&id=7",
+        "/list.php?mode=del&id=7",
+        "/ajax.php?do=clear_cart",
+    ];
+
+    /// A list that names what was taken away.
+    const FILTER: &str = "/orders?status=cancelled";
+
+    /// The pages and the links left out of a page of `host` that has [`TAKES`] among others.
+    fn read_beside_takes(host: &str, wide: bool) -> (Vec<String>, Vec<String>) {
+        let others = [
+            "/cart",
+            "/weather/clear",
+            FILTER,
+            "/logout",
+            "/logout?cancel_url=/home",
+            "/img/delete.png",
+            "/help",
+        ];
+        let links = others.iter().chain(&TAKES);
+        let links: Vec<String> = links.map(|path| format!("{host}{path}")).collect();
+        let text = Value::from(links).to_string();
+        let site = port_key(host).unwrap();
+        let pages = parse_links(&text, &site, 99, wide);
+        (pages, parse_takes(&text, &site, wide))
+    }
+
+    #[test]
+    fn a_link_that_reads_like_it_takes_something_away_is_no_page() {
+        let host = "https://a.test";
+        let on = |paths: &[&str]| paths.iter().map(|path| format!("{host}{path}")).collect();
+        let mut pages: Vec<String> = on(&["/cart", "/weather/clear", FILTER, "/help"]);
+        let mut left_out: Vec<String> = on(TAKES.as_slice());
+        assert_eq!(
+            read_beside_takes(host, false),
+            (pages.clone(), left_out.clone())
+        );
+        // The request hook of an exploring scan would hold the page of the filter, so the page
+        // without it comes in its place.
+        pages[2] = format!("{host}/orders");
+        left_out.insert(0, format!("{host}{FILTER}"));
+        assert_eq!(read_beside_takes(host, true), (pages, left_out));
+    }
+
+    #[test]
+    fn a_link_that_only_names_a_deletion_opens_its_page_once() {
+        let host = "https://a.test";
+        let links = [
+            "/index.php?page=orders&status=cancelled",
+            "/search?q=cancel",
+            "/orders?status=cancelled",
+            "/orders",
+            "/me",
+            "/me?tab=cancel",
+            // A file, and one whose path says it too.
+            "/orders/export?status=cancelled",
+            "/orders/7/cancel?status=cancelled",
+        ];
+        let links = links.map(|path| format!("{host}{path}"));
+        let text = Value::from(links.to_vec()).to_string();
+        let read = |wide| parse_links(&text, &port_key(host).unwrap(), 99, wide);
+        let pages = ["/index.php?page=orders", "/search", "/orders", "/me"];
+        assert_eq!(read(true), pages.map(|path| format!("{host}{path}")));
+        assert_eq!(read(false), links[..7]);
+    }
+
+    /// The Scope editor can keep a page out by its query, and then the link to it says more.
+    #[test]
+    fn a_link_that_only_names_a_deletion_opens_no_page_that_the_user_excluded() {
+        use rever_scope::scope::set_scan_target;
+        use rever_scope::scope_rules::{ScopeRules, clear_rules, set_rules};
+        let _serial = crate::intercept::fence_serial();
+        set_scan_target(Some("https://a.test"));
+        set_rules(ScopeRules {
+            include: Vec::new(),
+            exclude: vec!["/ruled-out.php?page=orders".to_owned()],
+        });
+        let host = "https://a.test/ruled-out.php";
+        let of = |page: &str| {
+            let link = format!("{host}?status=cancelled&page={page}");
+            page_of_link(&link, true).map(Cow::into_owned)
+        };
+        let pages = [of("orders"), of("team")];
+        set_scan_target(None);
+        clear_rules();
+        assert_eq!(pages, [None, Some(format!("{host}?page=team"))]);
+    }
+
+    #[test]
+    fn on_loopback_and_a_lab_host_such_a_link_is_a_page() {
+        let _lab = crate::scan::lab_hosts_for_test(&["takes.lab-site.test"]);
+        for host in ["http://127.0.0.1:8099", "https://takes.lab-site.test"] {
+            let (pages, left_out) = read_beside_takes(host, true);
+            assert_eq!(pages.len(), 4 + TAKES.len(), "{pages:?}");
+            assert!(left_out.is_empty(), "{left_out:?}");
+        }
     }
 
     #[test]
@@ -886,7 +1050,8 @@ mod tests {
         entries.extend((1..=9).map(entry));
         entries.push("https://a.test/help".into());
         let text = Value::from(entries).to_string();
-        let (links, kinds) = parse_varied_links(&text, &port_key("https://a.test").unwrap(), 5);
+        let site = port_key("https://a.test").unwrap();
+        let (links, kinds) = parse_varied_links(&text, &site, 5, false);
         let page = |name: &str| format!("https://a.test/{name}");
         // Most were paid, then comes one that waits and then one that was refused.
         let first = [
@@ -902,7 +1067,7 @@ mod tests {
         let plain: Vec<String> = (1..=9).map(|n| page(&format!("orders/no-{n}"))).collect();
         let text = Value::from(plain.clone()).to_string();
         assert_eq!(
-            parse_links(&text, &port_key("https://a.test").unwrap(), 20),
+            parse_links(&text, &port_key("https://a.test").unwrap(), 20, false),
             plain
         );
     }

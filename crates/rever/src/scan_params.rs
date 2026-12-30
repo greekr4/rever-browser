@@ -445,9 +445,10 @@ pub(crate) fn mark(hosts: &mut ApiHosts, rows: &[StoredRequest], seen: &[ApiEndp
             .map(|ep| ep.command.name.clone())
             .collect();
         for ep in &mut host.site.endpoints {
-            let newest = index
-                .all_calls(&ep.command.method, base, &ep.command.path)
-                .next();
+            let calls = || index.all_calls(&ep.command.method, base, &ep.command.path);
+            // The app answered what it held, not the site.
+            let answered = calls().find(|row| !row.kept_back());
+            let newest = answered.or_else(|| calls().next());
             // Only the report's command copy supplies the summary's evidence.
             ep.command.evidence_request_ids.clear();
             if let Some(row) = newest {
@@ -1748,6 +1749,26 @@ mod tests {
         assert_eq!(input.endpoints.len(), 3);
         assert!(input.endpoints.iter().all(|e| !e.earlier_session));
         assert_eq!(scan.api_seen().len(), 3);
+    }
+
+    #[test]
+    fn a_held_call_is_the_example_of_an_endpoint_only_when_the_site_answered_none() {
+        let (listed, taken) = ("/api/orders", "/api/cart/clear");
+        let mut hosts = hosts(vec![structure("GET", listed), structure("GET", taken)]);
+        let held = format!("{}7", rever_core::traffic::HOOK_ID);
+        let row = |id: &str, address: &str, status| StoredRequest {
+            request_id: id.to_owned(),
+            ..call("GET", &format!("{BASE}{address}"), None, status, "")
+        };
+        let rows = [
+            row(&held, "/api/orders?act=delete", 204),
+            row("real", listed, 200),
+            row(&held, taken, 204),
+        ];
+        mark(&mut hosts, &rows, &[]);
+        let examples = hosts.full[0].site.endpoints.iter();
+        let examples: Vec<_> = examples.map(ShelfEndpoint::example_request_id).collect();
+        assert_eq!(examples, [Some("real"), Some(&*held)]);
     }
 
     #[test]

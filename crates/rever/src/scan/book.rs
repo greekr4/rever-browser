@@ -1214,7 +1214,7 @@ impl ScanRun {
         for area in self.links.iter().filter_map(|page| area_of(page)) {
             *areas.entry(area).or_default() += 1;
         }
-        let found = parse_links(text, &self.site(), LINKS_READ);
+        let found = parse_links(text, &self.site(), LINKS_READ, self.holds_wide());
         // Seven sections with the same pages would take the place of the areas behind them: one
         // page each of three is enough to see that they are alike.
         let pages = self.links.iter().chain(&self.book.later).chain(&found);
@@ -1316,7 +1316,8 @@ impl ScanRun {
         }
         let known = self.links.iter().chain(&self.book.later);
         let known: HashSet<String> = known.map(|page| page_key(page)).collect();
-        let mut found = parse_links(&self.take_found_pages(), &self.site(), LINKS_READ);
+        let (site, wide) = (self.site(), self.holds_wide());
+        let mut found = parse_links(&self.take_found_pages(), &site, LINKS_READ, wide);
         found.retain(|page| !known.contains(&page_key(page)));
         if self.links.len() >= self.link_cap() {
             // The report counts them among the pages that stayed closed.

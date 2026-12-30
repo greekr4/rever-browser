@@ -18,7 +18,6 @@ use rever_analysis::source_scan::SourceEndpoint;
 use rever_chat_core::acp_permission::{RequestPermissionOutcome, RequestPermissionResponse};
 use rever_chat_core::format_error::{TurnTrouble, turn_trouble};
 use rever_chat_core::provider_notice::Refusal;
-use rever_cli_spec::cli_spec::takes_a_thing_away;
 use rever_core::call_kind::call_kind;
 use rever_core::traffic::{SCAN_ENTRIES, StoredRequest, TrafficStore};
 use rever_scope::fence::is_loopback_host;
@@ -39,7 +38,7 @@ use serde_json::{Value, json};
 
 use crate::agent::{AgentEvent, AgentSession};
 use crate::scan_analysts::{Answers, add_calls, add_suspicions};
-use crate::scan_report::{md_text, scrub, seen_in, sent_calls};
+use crate::scan_report::{md_text, scrub, seen_in, sent_calls, takes_row};
 
 mod activity;
 mod again;
@@ -84,8 +83,8 @@ use book::{Foreign, Held, LOADS, LetIn, names_note};
 use checks::{MACHINE_CHECKS, checklist_for, checklist_keeping};
 use endpoints::{
     KINDS_OF_ROWS, api_endpoints, calls_of, capture_note, captures_of, connected_hosts,
-    is_signed_in, merge_query_endpoints, page_key, page_templates, parse_ends, parse_varied_links,
-    path_of, template_masks,
+    is_signed_in, merge_query_endpoints, page_key, page_templates, parse_ends, parse_takes,
+    parse_varied_links, path_of, takes_away, template_masks,
 };
 use leads::{Lead, SecondRound, Walked};
 use log::{
@@ -408,31 +407,6 @@ fn is_for_visitors(link: &str) -> bool {
     let name = last.split('.').next().unwrap_or(last).to_lowercase();
     let name: String = name.chars().filter(|c| c.is_alphanumeric()).collect();
     NAMES.contains(&name.as_str())
-}
-
-/// Whether the address `link` says in its query that it deletes something or clears a thing: a page
-/// of an older site does that at once, `list.php?action=delete&id=7`, `ajax.php?do=clear_cart`.
-fn takes_something_away(link: &str) -> bool {
-    const WORDS: [&str; 8] = [
-        "cancel",
-        "del",
-        "delete",
-        "destroy",
-        "drop",
-        "purge",
-        "remove",
-        "unsubscribe",
-    ];
-    let Ok(url) = url::Url::parse(link) else {
-        return false;
-    };
-    let mut values = url.query_pairs().map(|(_, value)| value.to_lowercase());
-    let clears = |query| takes_a_thing_away(&format!("?{query}"));
-    url.query().is_some_and(clears)
-        || values.any(|value| {
-            let mut words = value.split(|c: char| !c.is_alphanumeric());
-            words.any(|word| WORDS.contains(&word))
-        })
 }
 
 /// The shape of a page without the names of its query, but for what names its screen. `None` when
@@ -1425,6 +1399,10 @@ pub struct ScanRun {
     changes: usize,
     /// The links that end the session, each with the page it stands on. No worker opens one.
     ends: std::collections::BTreeMap<String, String>,
+    /// One link of each row of the report ([`takes_row`]) that reads like it takes something away
+    /// ([`takes_away`]), by its origin and that row, with the page it stands on. The scan opens
+    /// none.
+    takes: std::collections::BTreeMap<(String, String), (String, String)>,
     /// What the elements of the pages loaded from addresses that end like no file: their
     /// origin and path, with the requests and their answers.
     loads: std::collections::BTreeMap<(String, String), Loads>,
@@ -1749,6 +1727,7 @@ impl ScanRun {
             walk_counts: Default::default(),
             changes: 0,
             ends: Default::default(),
+            takes: Default::default(),
             loads: Default::default(),
             taken_forms: None,
             files: Vec::new(),
@@ -1974,6 +1953,13 @@ impl ScanRun {
         self.explore
     }
 
+    /// Whether the request hook of this scan also holds a page whose query only names a deletion
+    /// ([`rever_scope::fence::names_a_deletion`]): that of an exploring scan does, and on the user's
+    /// own site that of every scan. A tab with a link to it would stay empty.
+    fn holds_wide(&self) -> bool {
+        self.explore || is_own_site(&self.target)
+    }
+
     /// Whether this scan holds writes back while it runs: an API scan of a public host, or
     /// of the user's own site without a yes to its question.
     pub fn holds_fence(&self) -> bool {
@@ -2053,7 +2039,7 @@ impl ScanRun {
     /// The same-site pages besides the target in one read of the target's links.
     fn start_pages(&self, text: &str) -> Vec<String> {
         let site = self.site();
-        parse_links(text, &site, LINKS_READ)
+        parse_links(text, &site, LINKS_READ, self.holds_wide())
             .into_iter()
             .filter(|link| page_key(link) != page_key(&self.target) && !self.is_file(link))
             .collect()
@@ -2134,7 +2120,8 @@ impl ScanRun {
         if self.is_loading(&self.target) {
             return;
         }
-        self.start_kinds = parse_varied_links(text, &self.site(), FRONTIER_LINKS).1;
+        let (site, wide) = (self.site(), self.holds_wide());
+        self.start_kinds = parse_varied_links(text, &site, FRONTIER_LINKS, wide).1;
         let pages = self.start_pages(text);
         let now = Instant::now();
         // A page can put more links in after it loaded. It has the time to, unless there is
@@ -2435,6 +2422,9 @@ impl ScanRun {
         for url in parse_ends(text, &self.site()) {
             self.ends.entry(url).or_insert_with(|| page.clone());
         }
+        for url in parse_takes(text, &self.site(), self.holds_wide()) {
+            self.note_takes(url, &page);
+        }
         if self.phase == Phase::ApiDiscover {
             self.start_read(text);
             return;
@@ -2450,7 +2440,7 @@ impl ScanRun {
         // lands on another registrable domain queues none of its pages. Add the landed
         // site here (and to check_explore's left-site test) when that case matters.
         let site = self.site();
-        let (links, kinds) = parse_varied_links(text, &site, LINKS_READ);
+        let (links, kinds) = parse_varied_links(text, &site, LINKS_READ, self.holds_wide());
         let found = links
             .into_iter()
             .filter(|link| self.queue_new_page(link))
@@ -2503,7 +2493,8 @@ impl ScanRun {
         let full = |max: u32| self.explore_queued >= max as usize;
         let full = self.pages.is_some_and(full);
         let opens = !rever_scope::fence::signs_out(link)
-            && !takes_something_away(link)
+            && !rever_scope::fence::query_takes_away(link)
+            && !takes_away(link, self.holds_wide())
             && open_to_scan(link);
         let Some(shape) = shape_of(link).filter(|_| opens) else {
             return false;
@@ -3579,6 +3570,24 @@ impl ScanRun {
         self.ends
             .iter()
             .map(|(url, page)| (url.as_str(), page.as_str()))
+    }
+
+    /// Keep the link to `url` on `page`, which stays closed ([`takes_away`]). The page that the scan
+    /// was started at has a tab.
+    fn note_takes(&mut self, url: String, page: &str) {
+        if page_key(&url) == page_key(&self.target) {
+            return;
+        }
+        if let Ok(link) = url::Url::parse(&url) {
+            let row = (link.origin().ascii_serialization(), takes_row(&link));
+            self.takes.entry(row).or_insert((url, page.to_owned()));
+        }
+    }
+
+    /// The links that read like they take something away, one of each row with its page.
+    pub(crate) fn takes(&self) -> impl Iterator<Item = (&str, &str)> {
+        let links = self.takes.values();
+        links.map(|(url, page)| (url.as_str(), page.as_str()))
     }
 
     /// The page that is read once as somebody without a session sees it: a new account and a
@@ -4962,7 +4971,7 @@ impl ScanRun {
                     .filter(|request| page_key(&request.url) == page_key(&self.target))
                     .find_map(|request| request.moved_to.clone());
                 let site = self.site();
-                let mut links = parse_links(&text, &site, LINKS_READ);
+                let mut links = parse_links(&text, &site, LINKS_READ, self.holds_wide());
                 self.limit_pages(&mut links);
                 self.links = links;
                 if self.links.is_empty() {
@@ -7022,13 +7031,16 @@ mod tests {
         let site = scope_key("https://shop.example.test/a").unwrap();
         let text = r#"설명 ["https://shop.example.test/a","https://shop.example.test/b?x=1","https://other.test/c","https://shop.example.test/logo.png","https://shop.example.test/a"]"#;
         assert_eq!(
-            parse_links(text, &site, 10),
+            parse_links(text, &site, 10, false),
             vec![
                 "https://shop.example.test/a".to_owned(),
                 "https://shop.example.test/b?x=1".to_owned()
             ]
         );
-        assert_eq!(parse_links("배열 없음", &site, 10), Vec::<String>::new());
+        assert_eq!(
+            parse_links("배열 없음", &site, 10, false),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -7036,7 +7048,7 @@ mod tests {
         let site = scope_key("http://127.0.0.1:8120/").unwrap();
         let text = r##"["http://127.0.0.1:8120/#archive","http://127.0.0.1:8120/","http://127.0.0.1:8120/shop#top","http://127.0.0.1:8120/shop","http://127.0.0.1:8120/#","http://127.0.0.1:8120/#/cart","http://127.0.0.1:8120/#!/orders"]"##;
         assert_eq!(
-            parse_links(text, &site, 10),
+            parse_links(text, &site, 10, false),
             vec![
                 "http://127.0.0.1:8120/".to_owned(),
                 "http://127.0.0.1:8120/shop".to_owned(),
@@ -10769,6 +10781,67 @@ mod api_scan_tests {
                 ScanAction::OpenTab("https://shop.example.test/me".to_owned()),
             ]
         );
+    }
+
+    /// The tabs that a scan of `target` without a worker opens when its page has links that read
+    /// like they take something away among others, and what it says of those.
+    fn watched(target: &str) -> (Vec<String>, Vec<String>) {
+        let mut scan = ScanRun::api_scan(target, 9);
+        let paths = [
+            "cart",
+            "cart/clear",
+            "list.php?mode=del&id=7",
+            "list.php?mode=del&id=8",
+            "list.php?mode=cancel&id=7",
+            "orders?status=cancelled",
+            "me",
+        ];
+        let links: Vec<String> = paths.map(|path| format!("{target}{path}")).to_vec();
+        let links = serde_json::to_string(&links).unwrap();
+        let mut spawned = 0;
+        let mut actions = pump(&mut scan, &mut spawned);
+        scan.tab_opened(target, Some(3));
+        scan.links_collected(3, &links);
+        actions.extend(pump(&mut scan, &mut spawned));
+        let opened = actions.into_iter().map(|action| match action {
+            ScanAction::OpenTab(url) => url,
+            other => panic!("{other:?}"),
+        });
+        let opened = opened.collect();
+        assert!(!scan.explores());
+        let told = scan.takes().map(|(url, page)| format!("{url} on {page}"));
+        let told = told.collect();
+        (opened, told)
+    }
+
+    #[test]
+    fn a_scan_that_only_watches_opens_no_link_that_takes_something_away() {
+        let on = |paths: &[&str]| -> Vec<String> {
+            paths.iter().map(|path| format!("{TARGET}{path}")).collect()
+        };
+        let (opened, told) = watched(TARGET);
+        assert_eq!(opened, on(&["", "cart", "orders?status=cancelled", "me"]));
+        // One for each row of the report: the second `mode=del` has the same.
+        let left_out = on(&[
+            "cart/clear",
+            "list.php?mode=cancel&id=7",
+            "list.php?mode=del&id=7",
+        ]);
+        let told_of = |url: &String| format!("{url} on {TARGET}");
+        assert_eq!(told, left_out.iter().map(told_of).collect::<Vec<_>>());
+        // On this computer such a page is one of those to look at.
+        let (opened, told) = watched("http://127.0.0.1:8099/");
+        assert_eq!(told, [""; 0]);
+        let clears = |url: &String| url.ends_with("/cart/clear");
+        assert!(opened.iter().any(clears), "{opened:?}");
+        // On the user's own site the request hook would hold the page of the filter, so the page
+        // without it opens.
+        let _own = own_hosts_for_test(&["notes.own-site.test"]);
+        let site = "https://notes.own-site.test/";
+        let (opened, told) = watched(site);
+        let pages = ["", "cart", "orders", "me"].map(|path| format!("{site}{path}"));
+        assert_eq!(opened, pages);
+        assert_eq!(told.len(), left_out.len() + 1, "{told:?}");
     }
 
     #[test]

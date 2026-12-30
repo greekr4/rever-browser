@@ -93,6 +93,7 @@ pub(crate) fn compile_captured_counted(
                 .unwrap_or_default(),
             resource_type: Some(row.resource_type.clone()),
             status: row.status,
+            held: row.kept_back(),
             mime_type: row.mime_type.clone(),
             request_headers: headers.map(|headers| headers.clone().into_iter().collect()),
             request_post_data: body_to_compile(row),

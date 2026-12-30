@@ -320,7 +320,8 @@ pub fn on_load(
         // the crawl's own report draws the same line. The strict fence of an
         // exploring scan holds the writes outside the scope too, and for the scan's
         // own requests WebSocket handshakes (their frames would never pass this
-        // hook) and destructive paths. The rules of the Scope editor hold for what an
+        // hook) and destructive paths. A scan that only watches holds these paths in
+        // its tabs too. The rules of the Scope editor hold for what an
         // agent or a scan makes a page send, whatever the fences do.
         let page = load.request.referrer_url.as_ref().map(|page| page.as_str());
         let sender = fence::Sender {
@@ -336,9 +337,13 @@ pub fn on_load(
             held.leaves_page(tab);
         }
         let method = load.request.method.as_str();
+        let first = first.as_ref().and_then(|first| first.to_str().ok());
+        // A page that goes on by a script or a `<meta>` starts anew: only the referrer names it.
+        let led_from = [first, page.filter(|_| leaves)];
         let reason = fence::rule_hold_reason(tab, page, &url, sender, leaves)
             .or_else(|| fence::hold_reason(method, &url))
             .or_else(|| fence::strict_hold_reason(&url, sender))
+            .or_else(|| fence::watch_hold_reason(tab, &url, led_from, sender))
             .or_else(|| own_site_hold(method, &url, &load.request.headers, body.as_ref(), sender))
             // Its body is spent: whatever the rule says by now, it cannot be sent.
             .or_else(|| {
@@ -359,7 +364,6 @@ pub fn on_load(
             fence::agent_page(tab, &url);
         }
         // A tool that fetches from this page cannot tell our 204 from an answer of the site.
-        let first = first.as_ref().and_then(|first| first.to_str().ok());
         let stops = first.map(|first| stops_page_fetch(tab, first, &url, reason.is_some()));
         if stops.unwrap_or(reason.is_some()) {
             if let Some(reason) = reason {

@@ -2,6 +2,7 @@
 //! that ends the session is only listed, and one to a file is asked once, without a model and
 //! without a tab.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -107,13 +108,17 @@ impl ScanRun {
     /// Take up what the pages showed since the last call. Pages among it wait for
     /// [`Self::queue_seen_pages`]: the links of a page are chosen from when all are read.
     fn read_seen_links(&mut self) {
-        let site = Some(self.site());
+        let (site, wide) = (Some(self.site()), self.holds_wide());
         for link in self.share.take_links() {
             if port_key(&link.url) != site {
                 continue;
             }
             if fence::signs_out(&link.url) || fence::says_sign_out(&link.text) {
                 self.ends.entry(link.url).or_insert(link.page);
+            } else if super::endpoints::stays_closed(&link.url, wide) {
+                let page = super::endpoints::page_of_link(&link.url, wide);
+                self.seen_pages.extend(page.map(Cow::into_owned));
+                self.note_takes(link.url, &link.page);
             } else if link.download || is_file_address(&link.url) {
                 self.note_file(link.url, link.page);
             } else {
@@ -411,6 +416,60 @@ mod tests {
         ] {
             assert_eq!(turn(url), first, "{url}");
         }
+    }
+
+    #[test]
+    fn a_link_that_reads_like_a_deletion_is_told_and_never_queued() {
+        let mut scan = ScanRun::api_scan("https://a.test/remove-background", None);
+        scan.set_explore(true, true);
+        scan.share.start();
+        let page = "https://a.test/cart";
+        let shown = serde_json::json!({ "links": [
+            ["https://a.test/orders", "Orders"],
+            ["https://a.test/orders/7/cancel", "Cancel"],
+            ["https://a.test/orders/8/cancel", "Cancel"],
+            ["https://a.test/orders?status=cancelled", "Cancelled"],
+            ["https://a.test/img/delete.png", ""],
+            ["https://a.test/remove-background", "Start"],
+            ["https://b.test/cart/clear", "Clear"],
+        ] });
+        scan.share.saw_links(1, page, &shown);
+        scan.queue_seen_pages();
+        // A page that no link showed, such as one that a script names.
+        assert!(!scan.queue_new_page("https://a.test/cart/clear"));
+        let queued: Vec<&str> = scan.queue.iter().map(|job| job.url.as_str()).collect();
+        assert_eq!(queued, ["https://a.test/orders"]);
+        let told: Vec<(&str, &str)> = scan.takes().collect();
+        // The request hook of an exploring scan would hold the page of the filter.
+        let closed = [
+            "https://a.test/orders/7/cancel",
+            "https://a.test/orders?status=cancelled",
+        ];
+        assert_eq!(told, closed.map(|url| (url, page)));
+    }
+
+    /// No other link leads to these pages. The page of the last one is known.
+    #[test]
+    fn a_shown_link_that_only_names_a_deletion_queues_its_page() {
+        let mut scan = ScanRun::api_scan("https://a.test", None);
+        scan.set_explore(true, true);
+        scan.share.start();
+        let named = [
+            "https://a.test/index.php?page=orders&status=cancelled",
+            "https://a.test/orders?status=cancelled",
+            "https://a.test/orders?tab=cancel",
+        ];
+        let shown = serde_json::json!({ "links": named.map(|url| [url, "Cancelled"]) });
+        scan.share.saw_links(1, "https://a.test/", &shown);
+        assert_eq!(scan.queue_seen_pages(), 2);
+        let queued: Vec<&str> = scan.queue.iter().map(|job| job.url.as_str()).collect();
+        let pages = [
+            "https://a.test/index.php?page=orders",
+            "https://a.test/orders",
+        ];
+        assert_eq!(queued, pages);
+        let told: Vec<&str> = scan.takes().map(|(url, _)| url).collect();
+        assert_eq!(told, named);
     }
 
     #[test]

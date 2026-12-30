@@ -51,7 +51,7 @@ If Rever is not running, `revb` starts it. Run `revb upgrade` yourself when a ne
 
 <a href="./docs/media/readme/api-scan.png"><img src="./docs/media/readme/api-scan.gif" alt="Rever's API Scan on Wikipedia with five agents exploring pages side by side, an activity log of their clicks, and the page and endpoint counters in the header." width="800" /></a>
 
-Five agents walked through Wikipedia and found `GET /w/api.php` and `GET /w/rest.php/v1/search/title`, and page previews came from `GET /api/rest_v1/page/summary/<title>`. The safety fence was on, so requests that would change data were recorded but not sent.
+Five agents walked through Wikipedia and found `GET /w/api.php` and `GET /w/rest.php/v1/search/title`, and page previews came from `GET /api/rest_v1/page/summary/<title>`. The safety fence was on, so requests with a writing method were recorded but not sent.
 
 ### What do I get when the scan ends?
 
