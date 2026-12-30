@@ -9,12 +9,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rever_core::traffic::StoredRequest;
 
 use crate::caller;
+use crate::tool::ToolContext;
 
 /// How many requests are kept, and how many bytes of their bodies together.
 const MAX_ROWS: usize = 2_000;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 /// How much of one answer is kept.
 const MAX_BODY: usize = 512 * 1024;
+/// How many fetches of a page are kept.
+const MAX_FETCHES: usize = 4_000;
 
 /// The kind of a row that is no answer of the site: Rever wrote down what it saw in a page.
 pub const SEEN_IN_PAGE: &str = "SeenInPage";
@@ -29,6 +32,11 @@ struct Rows {
     rows: VecDeque<Arc<StoredRequest>>,
     bytes: usize,
     seq: u64,
+}
+
+fn now_ms() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |at| at.as_millis() as u64)
 }
 
 fn weight(row: &StoredRequest) -> usize {
@@ -57,8 +65,7 @@ impl SentLog {
         }
         cut(&mut row.response_body);
         cut(&mut row.request_post_data);
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        row.started_at = now.map_or(0, |at| at.as_millis() as u64);
+        row.started_at = now_ms();
         let mut log = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         log.seq += 1;
         row.request_id = format!("sent-{}", log.seq);
@@ -81,6 +88,55 @@ impl SentLog {
     pub fn rows(&self) -> Vec<Arc<StoredRequest>> {
         let log = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         log.rows.iter().rev().cloned().collect()
+    }
+}
+
+/// A GET that a tool had a page send. The capture has it as a call of that page.
+#[derive(Clone, Debug)]
+pub struct PageFetch {
+    pub url: String,
+    /// Just before it and just after it, in epoch milliseconds.
+    pub from: u64,
+    pub until: u64,
+}
+
+/// The fetches of one app, oldest first, in `ctx.state::<PageFetches>()`.
+#[derive(Default)]
+pub struct PageFetches(Mutex<VecDeque<PageFetch>>);
+
+impl PageFetches {
+    pub fn all(&self) -> Vec<PageFetch> {
+        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.iter().cloned().collect()
+    }
+}
+
+/// Notes a fetch when it is dropped, so one that got no answer or was stopped is noted too.
+pub struct Fetching(Arc<PageFetches>, PageFetch);
+
+impl Fetching {
+    /// To be called just before the page fetches `url`.
+    pub fn begin(ctx: &ToolContext, url: &str) -> Self {
+        let (url, from) = (url.to_owned(), now_ms());
+        Self(
+            ctx.state(),
+            PageFetch {
+                url,
+                from,
+                until: from,
+            },
+        )
+    }
+}
+
+impl Drop for Fetching {
+    fn drop(&mut self) {
+        self.1.until = now_ms();
+        let mut kept = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept.len() == MAX_FETCHES {
+            kept.pop_front();
+        }
+        kept.push_back(self.1.clone());
     }
 }
 
@@ -143,5 +199,20 @@ mod tests {
         })
         .await;
         assert_eq!(log.rows().len(), MAX_BYTES / MAX_BODY);
+    }
+
+    #[test]
+    fn a_fetch_is_kept_with_its_time_and_the_oldest_goes_when_there_are_too_many() {
+        let ctx = ToolContext::for_tests();
+        let slow = Fetching::begin(&ctx, "https://a.test/slow");
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        drop(slow);
+        let kept = || ctx.state::<PageFetches>().all();
+        assert!(kept()[0].from > 0 && kept()[0].until >= kept()[0].from + 2);
+        for n in 1..=MAX_FETCHES {
+            drop(Fetching::begin(&ctx, &format!("https://a.test/{n}")));
+        }
+        assert_eq!(kept().len(), MAX_FETCHES);
+        assert_eq!(kept()[0].url, "https://a.test/1");
     }
 }

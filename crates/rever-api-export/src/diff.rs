@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use rever_cli_spec::cli_spec::{CliParam, Record};
+use rever_cli_spec::cli_spec::{CliEffect, CliParam, Record, saved_effect};
 use url::Url;
 
 use crate::bundle::{ApiBundle, ApiEndpoint};
@@ -31,6 +31,9 @@ pub struct ApiDiff {
     pub sign_in: Vec<String>,
     /// Why the sign-in, or a header of it, was not compared: only one export can name it.
     pub sign_in_not_compared: Option<String>,
+    /// The new writes that are not counted as a change: the old export may only have missed a
+    /// word in a value, and no export has a value to judge again.
+    pub effect_not_compared: Option<String>,
     /// How many endpoints of both are the same with the same number of calls. The app
     /// counts on from one export to the next, so no page may have called them since.
     pub not_called_again: usize,
@@ -51,17 +54,35 @@ pub fn compare(old: &ApiBundle, new: &ApiBundle) -> ApiDiff {
     let every_type = [old, new]
         .iter()
         .all(|bundle| version(bundle).is_some_and(|it| it >= [0, 3, 9]));
+    let every_word = version(old).is_some_and(|it| it >= [0, 3, 12]);
+    let mut in_doubt = Vec::new();
     for (endpoint, partner) in new.endpoints.iter().zip(&partners) {
         let Some(older) = partner.map(|at| &old.endpoints[at]) else {
             diff.new.push(line(endpoint));
             continue;
         };
-        let changes = changes(older, endpoint, every_type);
+        let mut changes = changes(older, endpoint, every_type);
+        let (before, now) = (
+            saved_effect(&older.command),
+            saved_effect(&endpoint.command),
+        );
+        let doubt = !every_word && (before, now) == (CliEffect::Read, CliEffect::Write);
+        if doubt {
+            in_doubt.push(line(endpoint));
+        } else if before != now {
+            changes.insert(0, format!("effect: {now}, was {before}"));
+        }
         if !changes.is_empty() {
             diff.changed.push((line(endpoint), changes));
-        } else if older.calls == endpoint.calls {
+        } else if !doubt && older.calls == endpoint.calls {
             diff.not_called_again += 1;
         }
+    }
+    if !in_doubt.is_empty() {
+        diff.effect_not_compared = Some(format!(
+            "The old export calls these a read and the new one a write. A Rever before 0.3.12 knew fewer words of a write, so this is not counted as a change:\n  {}",
+            in_doubt.join("\n  ")
+        ));
     }
     diff.gone = old
         .endpoints
@@ -153,10 +174,11 @@ impl fmt::Display for ApiDiff {
             .collect();
         list("Changed endpoints", &changed);
         list("Changed sign-in", &self.sign_in);
-        if self.is_same() && self.hosts.is_none() {
+        if self.is_same() && self.hosts.is_none() && self.effect_not_compared.is_none() {
             blocks.push("No endpoint, flag, effect or credential header changed.".to_owned());
         }
         blocks.extend(self.sign_in_not_compared.clone());
+        blocks.extend(self.effect_not_compared.clone());
         if !self.gone.is_empty() && self.hosts.is_none() {
             blocks.push(
                 "An export has what pages called. An endpoint that is not in it may still be there."
@@ -255,12 +277,9 @@ fn same_types(was: &[&str], now: &[&str], every_type: bool) -> bool {
 
 /// What the endpoint `new` does otherwise than `old`, a line for each. `every_type` says
 /// that both exports name each type a flag was seen with, and the form beside a JSON body.
+/// The effect is not among them.
 fn changes(old: &ApiEndpoint, new: &ApiEndpoint, every_type: bool) -> Vec<String> {
     let mut changes = Vec::new();
-    let (before, now) = (old.command.effect, new.command.effect);
-    if before != now {
-        changes.push(format!("effect: {now}, was {before}"));
-    }
     let (mut before, mut now) = (flags(old), flags(new));
     // A Rever before 0.3.9 wrote no form for a call that also takes JSON.
     let has =
@@ -366,6 +385,13 @@ mod tests {
 
     fn flag(kind: &str) -> Value {
         json!({ "kind": kind, "required": false })
+    }
+
+    /// The bundle of `endpoints` that `generator` wrote.
+    fn signed_by(generator: &str, endpoints: Vec<Value>) -> ApiBundle {
+        let mut bundle = bundle_with(SITE, endpoints);
+        bundle.generator = generator.to_owned();
+        bundle
     }
 
     /// What an endpoint that differs is listed with.
@@ -494,7 +520,7 @@ mod tests {
         #[case] expected: ApiDiff,
     ) {
         assert_eq!(
-            compare(&bundle_with(SITE, old), &bundle_with(SITE, new)),
+            compare(&signed_by("rever 0.3.12", old), &bundle_with(SITE, new)),
             expected
         );
     }
@@ -559,6 +585,46 @@ mod tests {
         for (old, new) in [(&old, &new), (&new, &old)] {
             assert_eq!(compare(old, new).is_same(), same);
         }
+    }
+
+    /// The site did not change: only a Rever after 0.3.11 knows a change in a joined word.
+    #[rstest]
+    #[case::in_the_path(endpoint("ask-it", "GET", "/deleteuser"))]
+    #[case::in_the_name_of_an_input(with(
+        endpoint("ask-it", "GET", "/ajax.php"),
+        "/command/query",
+        json!({ "deleteuser": flag("string") })
+    ))]
+    fn a_write_that_an_older_export_calls_a_read_is_no_change(#[case] old: Value) {
+        let new = with(old.clone(), "/command/effect", json!("write"));
+        let old = signed_by("rever 0.3.11", vec![old]);
+        let diff = compare(&old, &bundle_with(SITE, vec![new]));
+        assert!(diff.is_same(), "{diff}");
+    }
+
+    /// No export says which value made the call a write.
+    #[rstest]
+    #[case::an_older_one_may_have_missed_it("rever 0.3.11", true)]
+    #[case::one_without_a_version_is_older("", true)]
+    #[case::one_that_knows_every_word("rever 0.3.12", false)]
+    fn a_write_by_a_value_is_no_change_when_the_old_export_may_have_missed_it(
+        #[case] generator: &str,
+        #[case] missed: bool,
+    ) {
+        let old = signed_by(generator, vec![item(3)]);
+        let new = with(item(3), "/command/effect", json!("write"));
+        let diff = compare(&old, &bundle_with(SITE, vec![new]));
+        assert_eq!(diff.is_same(), missed, "{diff}");
+        assert_eq!(diff.not_called_again, 0, "{diff}");
+        let text = diff.to_string();
+        assert_eq!(text.contains("effect: write, was read"), !missed, "{text}");
+        // The note names an effect, so nothing above it says that none changed.
+        assert!(!text.contains("No endpoint, flag, effect"), "{text}");
+        assert_eq!(
+            text.contains("not counted as a change:\n  GET "),
+            missed,
+            "{text}"
+        );
     }
 
     #[rstest]
@@ -682,7 +748,8 @@ mod tests {
             endpoint("get-me", "GET", "/me"),
             endpoint("post-orders", "POST", "/orders"),
         ];
-        let text = compare(&bundle_with(SITE, old), &bundle_with(SITE, new)).to_string();
+        let old = signed_by("rever 0.3.12", old);
+        let text = compare(&old, &bundle_with(SITE, new)).to_string();
         assert_eq!(
             text,
             "New endpoints: 1\n  POST /orders  post-orders\n\n\

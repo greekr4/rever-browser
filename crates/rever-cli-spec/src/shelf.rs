@@ -12,8 +12,8 @@ use url::{Url, form_urlencoded};
 
 use crate::cli_spec::{
     BodyKind, CapturedCall, CliBody, CliCommand, CliEffect, CliParam, CliParamKind, CompileOptions,
-    Record, compile_shaped, fetched_asset, fold_values, observed, path_params, slugify,
-    template_of,
+    Record, compile_shaped, fetched_asset, fold_values, observed, path_params, saved_effect,
+    slugify, template_of,
 };
 use crate::messages::Messages;
 
@@ -694,7 +694,8 @@ impl Shelf {
 
     /// A shelf read back from disk, each site [tidied](ShelfSite::tidy). A request id
     /// belongs to the session that captured it, so the ids of an earlier session are
-    /// dropped.
+    /// dropped. An older Rever knew fewer words of a write, so what it calls a read is judged
+    /// again.
     pub fn from_saved(mut sites: Vec<ShelfSite>) -> Self {
         for site in &mut sites {
             site.tidy();
@@ -702,6 +703,9 @@ impl Shelf {
         sites.retain(|site| !site.endpoints.is_empty() || !site.saved.is_empty());
         for endpoint in sites.iter_mut().flat_map(|site| &mut site.endpoints) {
             endpoint.command.evidence_request_ids.clear();
+            if saved_effect(&endpoint.command) == CliEffect::Write {
+                endpoint.command.effect = CliEffect::Write;
+            }
         }
         Self {
             sites,
@@ -1870,6 +1874,20 @@ mod tests {
                 assert_eq!(login.effect, CliEffect::Write, "{captures:?}");
             }
         }
+    }
+
+    /// The file of 0.3.11 calls it a read, and an export copies the label of the shelf.
+    #[test]
+    fn a_joined_change_is_a_write_on_the_shelf_of_an_older_rever_too() {
+        let seen = [call("1", "GET", "https://a.test/deleteuser?id=7")];
+        let mut shelf = Shelf::default();
+        shelf.ingest(&seen, 1_000);
+        let mut old = shelf.sites()[0].clone();
+        assert_eq!(old.endpoints[0].command.effect, CliEffect::Write);
+        old.endpoints[0].command.effect = CliEffect::Read;
+        let shelf = Shelf::from_saved(vec![old]);
+        let effect = shelf.sites()[0].endpoints[0].command.effect;
+        assert_eq!(effect, CliEffect::Write);
     }
 
     /// What the file of 0.3.7 says of a page of the router: a query made it a write, sent by

@@ -11,7 +11,8 @@ use rever_cli_spec::calls::body_to_compile;
 use rever_cli_spec::cli_spec::{
     CapturedCall, CliCommand, CliData, CliEffect, CliExtract, CompileOptions, ExtractSpec,
     OUTCOME_UNKNOWN, Record, body_kind, build_cli_request, build_extract_expression,
-    compile_counted, parse_extract, present_raw_body, run_gate, scrub_extract_items, scrub_secrets,
+    compile_counted, parse_extract, present_raw_body, run_effect, run_gate, scrub_extract_items,
+    scrub_secrets,
 };
 use rever_core::call_kind::{CallKind, call_kind};
 use rever_core::traffic::{ListFilter, MAX_ENTRIES, site_call};
@@ -437,11 +438,15 @@ pub struct CliRun<'a> {
     pub inputs: &'a Record<String>,
 }
 
+/// What a refused write says after its reason.
+pub(crate) const HOW_TO_SEND: &str = "To send it, turn on Allow writes in the Workflows panel. An agent can call cli_writes once the user agrees.";
+
 pub async fn execute_cli(ctx: &ToolContext, input: CliRun<'_>) -> CliRunResult {
     let command = input.command;
-    if let Some(blocked) = run_gate(command.effect, input.writes) {
-        return CliRunResult::failed(blocked);
+    if let Some(blocked) = run_gate(command, input.inputs, input.writes) {
+        return CliRunResult::failed(format!("{blocked}. {HOW_TO_SEND}"));
     }
+    let effect = run_effect(command, input.inputs);
     let built = match build_cli_request(input.base_url, command, input.inputs) {
         Ok(built) => built,
         Err(error) => return CliRunResult::failed(error),
@@ -494,7 +499,7 @@ pub async fn execute_cli(ctx: &ToolContext, input: CliRun<'_>) -> CliRunResult {
             body,
             extract,
         };
-        execute_extract(page.as_ref(), command.effect, &spec).await
+        execute_extract(page.as_ref(), effect, &spec).await
     } else {
         let request = SendRequest {
             url: built.url,
@@ -504,7 +509,7 @@ pub async fn execute_cli(ctx: &ToolContext, input: CliRun<'_>) -> CliRunResult {
         };
         let sender = ctx.state::<SenderSlot>().get();
         match sender.send(page.as_ref(), &request).await {
-            Ok(response) => raw_result(response, command.effect),
+            Ok(response) => raw_result(response, effect),
             Err(error) => CliRunResult::failed(error),
         }
     };
@@ -1025,7 +1030,7 @@ mod tests {
         let result = run(&ctx, &data, "create", false, &[("title", "Boot")]).await;
         assert_eq!(
             serde_json::to_value(&result).unwrap(),
-            json!({ "ok": false, "error": WRITES_DISABLED })
+            json!({ "ok": false, "error": format!("{WRITES_DISABLED}. {HOW_TO_SEND}") })
         );
         assert!(lock(&sender.sent).is_empty());
 
@@ -1041,6 +1046,48 @@ mod tests {
                 ("x-csrf-token", "tok2")
             ])
         );
+    }
+
+    /// A list saved by an older Rever calls both commands a read.
+    #[tokio::test]
+    async fn a_saved_read_that_changes_something_is_sent_with_writes_on_only() {
+        let ctx = shop_tab();
+        for (id, path) in [("d", "deleteuser?id=7"), ("a", "ajax.php?action=list")] {
+            capture(
+                &ctx,
+                id,
+                "GET",
+                &format!("https://shop.test/{path}"),
+                |_| {},
+            );
+        }
+        let ids = ["d", "a"].map(str::to_owned);
+        let named = names(&[("d", "delete-user"), ("a", "ajax")]);
+        let mut data = compile_captured(&ctx, &ids, &named).unwrap();
+        for command in &mut data.commands {
+            command.effect = CliEffect::Read;
+        }
+        let gone = SendResponse {
+            error: Some("Failed to fetch".to_owned()),
+            ..SendResponse::default()
+        };
+        let sender = FakeSender::answering(&ctx, Ok(gone));
+        for (name, given, place) in [
+            ("delete-user", [("id", "7")], "its address"),
+            ("ajax", [("action", "deleteuser")], "--action"),
+        ] {
+            let held = run(&ctx, &data, name, false, &given).await;
+            let why = format!(
+                "writes disabled for this CLI: this looks like a write, since {place} holds \"delete\". To send it, turn on Allow writes in the Workflows panel. An agent can call cli_writes once the user agrees."
+            );
+            assert_eq!(held.error, Some(why), "{name}");
+            assert!(lock(&sender.sent).is_empty(), "{name}");
+            let sent = run(&ctx, &data, name, true, &given).await;
+            assert_eq!(sent.error.as_deref(), Some(OUTCOME_UNKNOWN), "{name}");
+            assert_eq!(lock(&sender.sent).drain(..).count(), 1, "{name}");
+        }
+        let list = run(&ctx, &data, "ajax", false, &[("action", "list")]).await;
+        assert_eq!(list.error.as_deref(), Some("Failed to fetch"));
     }
 
     #[tokio::test]

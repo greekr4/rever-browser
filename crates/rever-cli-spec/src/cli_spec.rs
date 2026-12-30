@@ -702,9 +702,8 @@ const MAY_CHANGE: &[&str] = &[
 ];
 
 /// The [`CHANGES`] words that take something away and stay clear when they are written
-/// together with another word ([`joins_change`]). The others do not, since usual names hold
+/// together with another word ([`joined_change`]). The others do not, since usual names hold
 /// them by chance: `address`, `createdat`, `dispatch`, `camerasettings` (erase), `logoffset`.
-/// For a check too.
 const CLEAR_CHANGES: &[&str] = &[
     "delete",
     "remove",
@@ -774,6 +773,18 @@ static ENDING_RE: LazyLock<Regex> = LazyLock::new(|| {
         r"|ad[oa]s?|at[aeio]|amentos?|acao|acoes|aci(?:on(?:es)?)?|azion[ei])$",
     ))
 });
+/// The things that a [`PAIR_VERBS`] verb changes when they follow it to the end of a word, as in
+/// `clearcartitems` and `additemtocart`. Behind `createuserid` and `resetpasswordtoken` stands a
+/// field.
+static THINGS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    fixed_regex(concat!(
+        r"^(?:(?:to)?(?:account|bag|basket|cart|comment|customer|file|item|member|order|password",
+        r"|product|profile|session|trash|user|wishlist)s?)+$",
+    ))
+});
+/// What an earlier step of a macro fills in, as in `{{login}}` and `{{ found.id }}`.
+static STEP_VALUE_RE: LazyLock<Regex> =
+    LazyLock::new(|| fixed_regex(r"\{\{\s*[A-Za-z0-9_.-]+\s*\}\}"));
 static PLACEHOLDER_RE: LazyLock<Regex> = LazyLock::new(|| fixed_regex(r"\{([^}]+)\}"));
 
 /// JavaScript's whitespace set (`String.prototype.trim`).
@@ -1037,6 +1048,13 @@ fn routed<'a>(path: &str, mut query: impl Iterator<Item = &'a str>) -> bool {
     path.starts_with("/_next/data/") || query.any(|key| key == "_rsc")
 }
 
+/// The verbs that name a change in one word only at its start and right before a thing
+/// ([`THINGS_RE`]), as `clearcart` does: `address`, `clearance` and `settings` hold them too.
+const PAIR_VERBS: &[&str] = &[
+    "add", "change", "clear", "create", "edit", "empty", "erase", "logoff", "reset", "save",
+    "update",
+];
+
 /// Sign-out and mark-as-read spellings that split into more than one word.
 const CHANGE_PHRASES: &[&str] = &[
     "sign-out",
@@ -1057,42 +1075,144 @@ fn decoded(text: &str) -> String {
         .collect()
 }
 
-/// Whether `value` holds a [`CHANGES`] word or a [`CHANGE_PHRASES`] phrase, past camel
-/// case, separators and percent encoding.
+/// Whether `value` holds a [`CHANGES`] word, a clear change in a joined word
+/// ([`joined_change`]) or a [`CHANGE_PHRASES`] phrase, past camel case, separators and
+/// percent encoding.
 pub fn dangerous_intent(value: &str) -> bool {
-    names_change(&decoded(value))
+    change_in(&decoded(value)).is_some()
 }
 
 /// Whether what is sent along, `raw` as it goes out, holds a GraphQL mutation or what
 /// [`dangerous_intent`] looks for.
 fn acts(raw: &str) -> bool {
-    let sent = decoded(raw);
-    MUTATION_RE.is_match(&sent) || names_change(&sent)
+    act_in(&decoded(raw)).is_some()
 }
 
-/// Whether `value` holds a change that [`dangerous_intent`] does not see: one in a joined word
-/// ([`joins_change`]), and when `strict` also a word that only may name one ([`MAY_CHANGE`],
-/// the forms of [`CLEAR_CHANGES`]).
-fn may_change(value: &str, strict: bool) -> bool {
-    let in_doubt = |word: &str| {
-        MAY_CHANGE.contains(&word) || CLEAR_CHANGES.iter().any(|change| word.starts_with(change))
-    };
-    words_of(&decoded(value))
-        .iter()
-        .any(|word| joins_change(word) || (strict && in_doubt(word)))
+/// The word in `text`, one without percent encoding, that [`acts`] looks for.
+fn act_in(text: &str) -> Option<&'static str> {
+    let mutation = MUTATION_RE.is_match(text).then_some("mutation");
+    mutation.or_else(|| change_in(text))
 }
 
-/// Whether `word` names a change in one word with something else, as `deleteuser`, `userdelete`
-/// and `userdeleteall` do. The rule: a [`CLEAR_CHANGES`] word anywhere in it is a change, unless
-/// nothing but an ending of its own follows ([`ENDING_RE`]), as in `cancelled` and `isdeleted`.
-/// `deletedocument` begins like `deleted` and deletes, so `deleteditems` counts too.
-fn joins_change(word: &str) -> bool {
-    // The usual words of the dictionary that hold a clear one by chance.
-    !matches!(word, "deleterious" | "determinate" | "indeterminate")
-        && CLEAR_CHANGES.iter().any(|change| {
+/// What counts of a `value` that goes out. The name of an action is one word, so of a text
+/// with a space in it only a GraphQL mutation and the [`CLEAR_CHANGES`] do, alone or joined:
+/// `food like mom` is a search. JSON is no such text, and a [`random_token`] is judged like one.
+/// When `strict` all of it counts.
+pub fn counted(value: &str, strict: bool) -> String {
+    counted_between(value, strict, char::is_whitespace)
+}
+
+/// [`counted`] for the input `name` of a command at `path`. In a slot of the path several words
+/// are a text whatever stands between them, since they are the name of a page or of a file:
+/// `how-to-create-an-app`, `src/update.rs`.
+fn counted_at(path: &str, name: &str, value: &str, strict: bool) -> String {
+    match fills_slot(path, name) {
+        true => counted_between(value, strict, |c| !c.is_alphanumeric()),
+        false => counted(value, strict),
+    }
+}
+
+/// Whether the input `name` fills a slot of `path`, as `id0` does in `/posts/{id0}`.
+fn fills_slot(path: &str, name: &str) -> bool {
+    path.contains(&format!("{{{name}}}"))
+}
+
+fn counted_between(value: &str, strict: bool, between: fn(char) -> bool) -> String {
+    let text = decoded(value);
+    // A server reads `save` with a space around it as one word too.
+    let within = text.trim_matches(|c: char| c.is_whitespace() || "=&".contains(c));
+    let is_text = within.contains(between) && !within.starts_with(['{', '[']);
+    if strict || !(is_text || random_token(within)) {
+        return value.to_owned();
+    }
+    let mutation = MUTATION_RE.is_match(&text).then_some("mutation");
+    let words = words_of(&text);
+    let clear = words.iter().filter_map(|word| joined_change(word));
+    mutation
+        .into_iter()
+        .chain(clear)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Whether `value` is a cursor, a state or a signature: long, in both cases and with digits.
+/// Between them `Pay` and `Add` stand by chance. About half of its letters are capitals, and in
+/// the name of an action such as `UpdateShippingAddressV2` one per word is.
+fn random_token(value: &str) -> bool {
+    let count = |of: fn(&char) -> bool| value.chars().filter(of).count();
+    let (upper, lower) = (
+        count(char::is_ascii_uppercase),
+        count(char::is_ascii_lowercase),
+    );
+    value.len() >= 20
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+        && value.contains(|c: char| c.is_ascii_digit())
+        && lower > 0
+        && upper * 3 >= upper + lower
+}
+
+/// Whether `value` holds a word that only may name a change: [`MAY_CHANGE`] and the forms of
+/// [`CLEAR_CHANGES`].
+fn may_change(value: &str) -> bool {
+    words_of(&decoded(value)).iter().any(|word| {
+        MAY_CHANGE.contains(&word.as_str())
+            || CLEAR_CHANGES.iter().any(|change| word.starts_with(change))
+    })
+}
+
+/// The change that `word` names alone or in one word with something else, as `deleteuser`,
+/// `userdelete` and `userdeleteall` do. The rule: a [`CLEAR_CHANGES`] word anywhere in it is a
+/// change, unless nothing but an ending of its own follows ([`ENDING_RE`]), as in `cancelled`
+/// and `isdeleted`. `deletedocument` begins like `deleted` and deletes, so `deleteditems`
+/// counts too. A [`PAIR_VERBS`] verb counts right before a thing.
+fn joined_change(word: &str) -> Option<&'static str> {
+    // The usual words of the dictionary that hold a clear one by chance. The last two lines are
+    // Italian for stationery, gates and a registrar.
+    if matches!(
+        word,
+        "deleterious"
+            | "determinate"
+            | "indeterminate"
+            | "cancelleria"
+            | "cancellerie"
+            | "cancello"
+            | "cancelli"
+            | "cancelletto"
+            | "cancelletti"
+            | "cancelliere"
+            | "cancellieri"
+    ) {
+        return None;
+    }
+    let mut clear = CLEAR_CHANGES.iter().copied();
+    clear
+        .find(|change| {
             let mut behind = word.split(change).skip(1);
             behind.any(|rest| !ENDING_RE.is_match(rest))
         })
+        .or_else(|| verb_and_thing(word))
+}
+
+/// The [`PAIR_VERBS`] verb at the start of `word` when a thing follows it.
+fn verb_and_thing(word: &str) -> Option<&'static str> {
+    let mut verbs = PAIR_VERBS.iter().copied();
+    verbs.find(|verb| {
+        let thing = word.strip_prefix(verb);
+        thing.is_some_and(|thing| THINGS_RE.is_match(thing))
+    })
+}
+
+/// [`verb_and_thing`] for two words next to each other in one name, as in `clear-cart`,
+/// `clear_cart` and `clearCart`. In `/clear/cart` and `clear=1&cart=7` they are two names.
+fn split_verb_and_thing(text: &str) -> Option<&'static str> {
+    let mut names = text.split(|c: char| !(c.is_ascii_alphanumeric() || "-_".contains(c)));
+    names.find_map(|name| {
+        let words = words_of(name);
+        let mut pairs = words.windows(2);
+        pairs.find_map(|pair| verb_and_thing(&pair.concat()))
+    })
 }
 
 /// The words of `text` in lower case, past camel case and separators.
@@ -1114,14 +1234,21 @@ fn words_of(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// [`dangerous_intent`] of a text without percent encoding.
-fn names_change(text: &str) -> bool {
+/// The word in `text`, one without percent encoding, that [`dangerous_intent`] looks for.
+fn change_in(text: &str) -> Option<&'static str> {
     let words = words_of(text);
-    if words.iter().any(|word| CHANGES.contains(&word.as_str())) {
-        return true;
-    }
-    let joined = words.join("-");
-    CHANGE_PHRASES.iter().any(|phrase| joined.contains(phrase))
+    let change = |word: &String| {
+        let mut changes = CHANGES.iter().copied();
+        changes
+            .find(|change| word == change)
+            .or_else(|| joined_change(word))
+    };
+    let alone = words.iter().find_map(change);
+    alone.or_else(|| split_verb_and_thing(text)).or_else(|| {
+        let joined = words.join("-");
+        let mut phrases = CHANGE_PHRASES.iter().copied();
+        phrases.find(|phrase| joined.contains(phrase))
+    })
 }
 
 pub fn secret_field(key: &str) -> bool {
@@ -1200,8 +1327,80 @@ pub fn scrub_secrets(text: &str) -> String {
     JWT_RE.replace_all(&bearer, "****").into_owned()
 }
 
-pub fn run_gate(effect: CliEffect, writes: bool) -> Option<&'static str> {
-    (effect != CliEffect::Read && !writes).then_some(WRITES_DISABLED)
+/// What a run of the stored `command` with the values `given` does. What its file calls a read
+/// is judged again ([`effect_of`]): an older Rever knew fewer words, a file can be edited, and
+/// a value can name a change. What the file calls no read stays none.
+pub fn run_effect(command: &CliCommand, given: &Record<String>) -> CliEffect {
+    match command.effect {
+        CliEffect::Read => effect_of(command, given, false),
+        said => said,
+    }
+}
+
+/// [`run_effect`] for a step of a macro that has not run yet, with the `inputs` as they are
+/// written there. The name of what an earlier step fills in is no value, the text around it is.
+pub fn step_effect(command: &CliCommand, inputs: &Record<String>) -> CliEffect {
+    let known = |value: &String| STEP_VALUE_RE.replace_all(value, "-").into_owned();
+    let given = inputs
+        .iter()
+        .map(|(name, value)| (name.clone(), known(value)))
+        .collect();
+    run_effect(command, &given)
+}
+
+/// Why `command` does not run with the values `given`: it is no read ([`run_effect`]) and
+/// `writes` are off.
+pub fn run_gate(command: &CliCommand, given: &Record<String>, writes: bool) -> Option<String> {
+    if writes || run_effect(command, given) == CliEffect::Read {
+        return None;
+    }
+    let method = command.method.to_ascii_uppercase();
+    let may_read = matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
+    let places = match may_read {
+        true => changes_named(command, given),
+        false => Vec::new(),
+    };
+    let why = match command.effect {
+        _ if !places.is_empty() => {
+            format!(": this looks like a write, since {}", places.join(" and "))
+        }
+        CliEffect::Read if may_read => ": this looks like a write".to_owned(),
+        CliEffect::Read => format!(": a {method} counts as a write"),
+        said if may_read => format!(": it is marked \"{said}\""),
+        // The method says it.
+        _ => String::new(),
+    };
+    Some(format!("{WRITES_DISABLED}{why}"))
+}
+
+/// The label of a saved `command` by the words this Rever knows ([`run_effect`]). The names of
+/// its query count and no value does, since a file has none.
+pub fn saved_effect(command: &CliCommand) -> CliEffect {
+    let names = command.query.keys();
+    let given = names.map(|name| (name.clone(), "1".to_owned())).collect();
+    run_effect(command, &given)
+}
+
+/// The path of `command` without the tabs and line breaks that the parser of an address drops.
+fn path_sent(command: &CliCommand) -> String {
+    command.path.replace(['\t', '\n', '\r'], "")
+}
+
+/// Where a call of `command` with the values `given` names a change, as `--q holds "save"`.
+/// The word is one of the lists here and no part of a value or of an address.
+fn changes_named(command: &CliCommand, given: &Record<String>) -> Vec<String> {
+    let path = path_sent(command);
+    let sent = given.iter().filter(|(_, value)| !value.is_empty());
+    let flags = sent.map(|(name, value)| {
+        let pair = format!("{name}={}", counted_at(&path, name, value, false));
+        (format!("--{name}"), pair)
+    });
+    flags
+        .chain([("its address".to_owned(), path.clone())])
+        .filter_map(|(place, text)| {
+            act_in(&decoded(&text)).map(|word| format!("{place} holds \"{word}\""))
+        })
+        .collect()
 }
 
 /// The commands a compile returns when the caller sets no limit.
@@ -1913,11 +2112,11 @@ fn add_kinds<K: AsRef<str>>(
 }
 
 /// Whether a GET's path names a page that shows a form: its last segment is a page
-/// word (`create`, `create.json`), no other segment holds a [`CHANGES`] word, and the
-/// call has no `query` name. A [`PLAIN_PAGE_WORDS`] word also needs no path parameter
-/// before it. `/cart/add/{id0}`, `/cart/{id0}/add` and `/wishlist/add?id=1` act.
-/// A page the router fetched can also end in a [`ROUTED_PAGE_WORDS`] word and have the
-/// [`PAGE_QUERY`] names.
+/// word (`create`, `create.json`) with no clear change behind it (`edit.delete`), no
+/// other segment holds a [`CHANGES`] word, and the call has no `query` name. A
+/// [`PLAIN_PAGE_WORDS`] word also needs no path parameter before it. `/cart/add/{id0}`,
+/// `/cart/{id0}/add` and `/wishlist/add?id=1` act. A page the router fetched can also end
+/// in a [`ROUTED_PAGE_WORDS`] word and have the [`PAGE_QUERY`] names.
 fn page_path(path: &str, query: &[&str], routed: bool) -> bool {
     let path = path.strip_suffix('/').unwrap_or(path);
     let (head, last) = path.rsplit_once('/').unwrap_or(("", path));
@@ -1930,7 +2129,9 @@ fn page_path(path: &str, query: &[&str], routed: bool) -> bool {
     let plain = PLAIN_PAGE_WORDS.contains(&stem) || (routed && ROUTED_PAGE_WORDS.contains(&stem));
     let page = ID_PAGE_WORDS.contains(&stem) || (plain && !own.contains('{'));
     let bare = query.iter().all(|key| routed && page_query(key));
-    bare && page && !dangerous_intent(head)
+    let words = words_of(&decoded(last));
+    let clear = words.iter().any(|word| joined_change(word).is_some());
+    bare && page && !clear && !dangerous_intent(head)
 }
 
 /// The method decides first. A HEAD or OPTIONS call never acts. A GET is a write for
@@ -1957,28 +2158,31 @@ fn effect_for(method: &str, template: &str, name: &str, raw: &str, page: bool) -
 
 /// What a call of `command` with the values `given` does, judged as a captured call is
 /// ([`effect_for`]), and a HEAD or an OPTIONS by its words too. [`CliCommand::effect`] is
-/// not asked: a file can say anything there. A clear change in a joined word counts as well
-/// ([`joins_change`]). `strict` is for a call that nobody named, sent among others: a word
-/// that only may name a change counts too, and a page with a form is a read only when it goes
-/// out with the mark of the site's router.
+/// not asked: a file can say anything there. Of a value that is a text only a part counts
+/// ([`counted_at`]). `strict` is for a call that nobody named, sent among others: all of a text
+/// counts, a word that only may name a change does too ([`may_change`]), and a page with a
+/// form is a read only when it goes out with the mark of the site's router.
 pub fn effect_of(command: &CliCommand, given: &Record<String>, strict: bool) -> CliEffect {
-    let (path, fixed) = command
-        .path
-        .split_once('?')
-        .unwrap_or((command.path.as_str(), ""));
+    let whole = path_sent(command);
+    let (path, fixed) = whole.split_once('?').unwrap_or((whole.as_str(), ""));
     let sent = || given.iter().filter(|(_, value)| !value.is_empty());
-    // What goes along and not what could: the router's mark makes a page only then.
+    // What goes along and not what could: the router's mark makes a page only then. A value
+    // of the path itself, as in `/posts/{id0}/edit`, and a header are no query.
+    let along = sent()
+        .map(|(name, _)| name.as_str())
+        .filter(|name| !fills_slot(path, name) && !command.headers.contains_key(*name));
     let keys: Vec<&str> = query_keys(fixed)
         .filter(|key| !key.is_empty())
-        .chain(sent().map(|(name, _)| name.as_str()))
+        .chain(along)
         .collect();
     let page = page_path(path, &keys, routed(path, keys.iter().copied()))
         && (!strict || keys.contains(&"_rsc"));
     let mut raw = fixed.to_owned();
     for (name, value) in sent() {
+        let value = counted_at(path, name, value, strict);
         raw.push_str(&format!("&{name}={value}"));
     }
-    if may_change(path, strict) || may_change(&raw, strict) {
+    if strict && (may_change(path) || may_change(&raw)) {
         return CliEffect::Write;
     }
     // Many servers run what a GET does for a HEAD too.
@@ -2691,7 +2895,7 @@ pub fn describe_cli(data: &CliData, command_name: Option<&str>) -> String {
             lines.extend(fields("sent", &messages.sent_fields));
             lines.extend(fields("received", &messages.received_fields));
         }
-        lines.push(format!("  effect: {}", command.effect));
+        lines.push(format!("  effect: {}", saved_effect(command)));
         if let Some(extract) = &command.extract {
             lines.push(format!(
                 "  extract: {}  limit {}",
@@ -4793,10 +4997,90 @@ mod tests {
 
     #[test]
     fn writes_off_blocks_write_runs_without_building_a_request() {
-        assert_eq!(run_gate(CliEffect::Write, false), Some(WRITES_DISABLED));
-        assert_eq!(run_gate(CliEffect::Unknown, false), Some(WRITES_DISABLED));
-        assert_eq!(run_gate(CliEffect::Read, false), None);
-        assert_eq!(run_gate(CliEffect::Write, true), None);
+        let gate = |method: &str, effect: CliEffect, given: &str, writes: bool| {
+            let stored = CliCommand {
+                effect,
+                ..command("ask-it", method, "/items")
+            };
+            run_gate(&stored, &strings([("q", given)]), writes)
+        };
+        use CliEffect::{Read, Unknown, Write};
+        let plain = Some(WRITES_DISABLED.to_owned());
+        assert_eq!(gate("POST", Write, "hat", false), plain);
+        assert_eq!(gate("TRACE", Unknown, "hat", false), plain);
+        assert_eq!(gate("GET", Read, "hat", false), None);
+        assert_eq!(gate("POST", Write, "hat", true), None);
+        // A file can call a POST a read. What it calls a write is one without a word too.
+        let because = |why: &str| Some(format!("{WRITES_DISABLED}: {why}"));
+        assert_eq!(
+            gate("POST", Read, "hat", false),
+            because("a POST counts as a write")
+        );
+        assert_eq!(
+            gate("GET", Write, "hat", false),
+            because("it is marked \"write\"")
+        );
+        let by_word =
+            format!("{WRITES_DISABLED}: this looks like a write, since --q holds \"delete\"");
+        for effect in [Read, Write] {
+            assert_eq!(
+                gate("GET", effect, "deleteuser", false),
+                Some(by_word.clone())
+            );
+            assert_eq!(gate("GET", effect, "deleteuser", true), None);
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_each_place_of_a_change_and_nothing_of_a_value() {
+        let owned = |given: &[(&str, &str)]| -> Record<String> {
+            let pairs = given.iter();
+            pairs
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+        let why = |path: &str, given: &[(&str, &str)]| {
+            let said = run_gate(&command("ask-it", "GET", path), &owned(given), false);
+            said.unwrap_or_default()
+                .replace(WRITES_DISABLED, "")
+                .replace(": this looks like a write, since ", "")
+        };
+        for (path, given, said) in [
+            (
+                "/users/deleteuser",
+                &[][..],
+                r#"its address holds "delete""#,
+            ),
+            ("/items", &[("q", "save")], r#"--q holds "save""#),
+            (
+                "/items/{id0}",
+                &[("id0", "x9removeall")],
+                r#"--id0 holds "remove""#,
+            ),
+            (
+                "/items",
+                &[("deleteuser", "7")],
+                r#"--deleteuser holds "delete""#,
+            ),
+            ("/session", &[("sign", "out")], r#"--sign holds "sign-out""#),
+            (
+                "/graphql",
+                &[("query", "mutation { a }")],
+                r#"--query holds "mutation""#,
+            ),
+            (
+                "/logout",
+                &[("page", "2"), ("q", "please delete s3cret")],
+                r#"--q holds "delete" and its address holds "logout""#,
+            ),
+        ] {
+            let read = CliCommand {
+                effect: CliEffect::Read,
+                ..command("ask-it", "GET", path)
+            };
+            assert_eq!(run_effect(&read, &owned(given)), CliEffect::Write);
+            assert_eq!(why(path, given), said, "{path} {given:?}");
+        }
     }
 
     #[test]
@@ -5004,7 +5288,7 @@ mod tests {
             assert!(dangerous_intent(risky), "{risky}");
         }
         // It is no separator.
-        for harmless in ["getUsers", "address", "signature", "%zzdelete", ""] {
+        for harmless in ["getUsers", "address", "signature", "%zzsave", ""] {
             assert!(!dangerous_intent(harmless), "{harmless}");
         }
     }
@@ -6521,11 +6805,40 @@ mod tests {
     }
 
     #[test]
+    fn an_export_calls_a_clear_change_in_a_joined_word_a_write() {
+        for path in [
+            "/deleteuser?id=7",
+            "/%64eleteuser?id=7",
+            "/ajaxdeletecomment.php",
+            "/userdeleteall",
+            "/deleteuser/edit",
+            "/deleteuser?_rsc=1a2b3",
+            "/ajax.php?action=deleteuser",
+            "/ajax.php?removeitem=7",
+        ] {
+            assert_eq!(judged("GET", path), CliEffect::Write, "{path}");
+        }
+        for path in [
+            "/orders/cancelled",
+            "/cancellations",
+            "/items?sort=deletedat",
+            "/items?includedeleted=false",
+            "/tasks?state=indeterminate",
+            "/camerasettings",
+            "/address",
+            "/items?sort=createdat",
+        ] {
+            assert_eq!(judged("GET", path), CliEffect::Read, "{path}");
+        }
+    }
+
+    #[test]
     fn the_effect_of_a_command_does_not_come_from_its_file() {
         let judged_as = |strict: bool, path: &str, given: &[(&str, &str)]| {
             let command = CliCommand {
                 effect: CliEffect::Read,
                 query: record([("_rsc", optional(CliParamKind::String))]),
+                headers: record([("x-client", optional(CliParamKind::String))]),
                 ..command("get-it", "GET", path)
             };
             let given = given
@@ -6542,6 +6855,7 @@ mod tests {
             ("/login", &[("_rsc", "1a2b3")]),
             ("/portfolio/create", &[("_rsc", "1a2b3")]),
             ("/portfolio/create", &[]),
+            ("/posts/{id0}/edit", &[("id0", "7"), ("x-client", "2")]),
             ("/items?sort=name", &[]),
         ] {
             assert_eq!(judged(path, given), CliEffect::Read, "{path} {given:?}");
@@ -6557,6 +6871,9 @@ mod tests {
             ("/items", &[("q", "cancel")]),
             ("/items/{id0}", &[("id0", "delete")]),
             ("/items/{id0}/edit", &[("id0", "delete")]),
+            ("/items/{id0}/edit", &[("id0", "7"), ("title", "Hat")]),
+            // The object comes before the act.
+            ("/carts/{id0}/add", &[("id0", "7")]),
             ("/%/%6Cogout", &[]),
             ("/portfolio/create", &[("title", "Hat")]),
             // Without the mark it is a call like that of a script.
@@ -6597,6 +6914,71 @@ mod tests {
             let strict = judged_as(true, path, given);
             assert_eq!(strict, CliEffect::Read, "{path} {given:?}");
         }
+    }
+
+    /// The name of an action is one word. A text is what somebody looks for.
+    #[test]
+    fn of_a_text_with_a_space_only_a_clear_change_and_a_mutation_count() {
+        for text in [
+            "food like mom",
+            "food+like+mom",
+            "food%20like%20mom",
+            "food\nlike mom",
+            "how to sign out",
+            "change password",
+            "cancelled orders",
+            // Of a mutation only the word itself counts.
+            "genetic mutations",
+        ] {
+            assert_eq!(
+                named_and_not("/items", &[("q", text)])[0],
+                CliEffect::Read,
+                "{text}"
+            );
+        }
+        // A check that nobody named takes every word of it.
+        assert_eq!(
+            named_and_not("/items", &[("q", "food like mom")]),
+            ASKED_BY_NAME
+        );
+        for text in [
+            "delete account 7",
+            "delete+account",
+            "please%20cancel",
+            "run deleteuser now",
+            "mutation { empty }",
+            "query A { a }\nmutation B { b }",
+            // One word, or a list of them.
+            "save",
+            " save\n",
+            "save%20",
+            "like",
+            "add,delete",
+            "add;like",
+            r#"{"action": "save", "id": 7}"#,
+            "%5B+%22like%22+%5D",
+        ] {
+            assert_eq!(named_and_not("/items", &[("q", text)]), HELD, "{text}");
+        }
+        // A slot of the path holds the name of a page or of a file, or one word for an action.
+        for (value, effect) in [
+            ("how-to-create-a-react-app", CliEffect::Read),
+            ("src/update.rs", CliEffect::Read),
+            ("src%2Fupdate.rs", CliEffect::Read),
+            ("create", CliEffect::Write),
+            ("createUser", CliEffect::Write),
+            ("%75pdate", CliEffect::Write),
+            ("updateuser-7", CliEffect::Write),
+            ("how-to-delete-a-file", CliEffect::Write),
+        ] {
+            let judged = named_and_not("/items/7/{id1}", &[("id1", value)]);
+            assert_eq!(judged[0], effect, "{value}");
+            assert_eq!(judged[1], CliEffect::Write, "{value}");
+        }
+        assert_eq!(named_and_not("/posts", &[("slug", "how-to-create")]), HELD);
+        // The address and the name of a flag count whatever they hold.
+        assert_eq!(named_and_not("/items?q=food+like+mom", &[]), HELD);
+        assert_eq!(named_and_not("/items", &[("like it", "a b")]), HELD);
     }
 
     /// What a GET of `path` with the values `given` does when the user named the command, and
@@ -6646,6 +7028,80 @@ mod tests {
         }
     }
 
+    /// `edit.json` is the data of a form page.
+    #[test]
+    fn a_clear_change_behind_the_word_of_a_form_page_is_a_write() {
+        let id = &[("id0", "7")][..];
+        for (path, given) in [
+            ("/users/{id0}/edit.delete", id),
+            ("/account/edit.deleteuser", &[]),
+            ("/posts/update.remove", &[]),
+            ("/cart/add.delete", &[]),
+            ("/x/edit.userdelete", &[("_rsc", "1a2b3")]),
+        ] {
+            assert_eq!(named_and_not(path, given), HELD, "{path}");
+            assert_eq!(judged("GET", path), CliEffect::Write, "{path}");
+        }
+        for path in ["/users/{id0}/edit", "/users/{id0}/edit.json"] {
+            assert_eq!(named_and_not(path, id), ASKED_BY_NAME, "{path}");
+        }
+    }
+
+    /// The parser of an address drops them, so the call goes to `/account/delete`.
+    #[test]
+    fn a_line_break_in_a_saved_path_hides_no_change() {
+        for path in [
+            "/account/de\tlete",
+            "/account/de\nlete",
+            "/account/d\relete?a=1",
+        ] {
+            assert_eq!(named_and_not(path, &[]), HELD, "{path:?}");
+            let said = run_gate(&command("ask-it", "GET", path), &Record::new(), false);
+            let place = "its address holds \"delete\"";
+            assert!(said.is_some_and(|said| said.contains(place)), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_random_token_holds_no_everyday_word() {
+        for token in [
+            "dXNlcjo0Pay_bmV4dA9xQ2",
+            "Zm9vYmFy-Add-MTIzNDU2Nzg5",
+            "aGVsbG8gd29ybGQ0EditQk1Mw==",
+        ] {
+            for path in ["/items", "/items/{id0}"] {
+                let given = [("id0", token)];
+                assert_eq!(named_and_not(path, &given)[0], CliEffect::Read, "{token}");
+            }
+        }
+        for value in [
+            // Shorter than 20, without a digit, and with something else between.
+            "dXNlcjo0Pay_bmV4dA",
+            "dXNlcjoPay_bmVAdAxQabc",
+            "dXNlcjo0.Pay.bmV4dA9xQ2",
+            // The name of an operation has words and few capitals.
+            "UpdateShippingAddressV2",
+            "createOrderFromCart2Mutation",
+            // A clear change counts in a token too.
+            "dXNlcjo0deleteuser_bmV4dA9xQ2",
+        ] {
+            let judged = named_and_not("/items", &[("cursor", value)]);
+            assert_eq!(judged[0], CliEffect::Write, "{value}");
+        }
+    }
+
+    #[test]
+    fn the_list_calls_a_command_what_its_run_does() {
+        let old = |path: &str| {
+            let mut data = compile(&[call("e", "https://t.example/x")]);
+            data.commands[0].path = path.to_owned();
+            data.commands[0].effect = CliEffect::Read;
+            describe_cli(&data, None)
+        };
+        assert!(old("/deleteuser").contains("\n  effect: write\n"));
+        assert!(old("/users").contains("\n  effect: read\n"));
+    }
+
     #[test]
     fn a_state_is_asked_when_the_user_names_the_command() {
         for path in [
@@ -6662,6 +7118,12 @@ mod tests {
             "/cancelacao",
             "/cancelamentos",
             "/cancellazioni",
+            // Italian for stationery, gates and a registrar.
+            "/categoria/cancelleria",
+            "/prodotti?categoria=cancelli",
+            "/cancello",
+            "/cancelletto",
+            "/cancelliere",
         ] {
             assert_eq!(named_and_not(path, &[]), ASKED_BY_NAME, "{path}");
         }
@@ -6711,6 +7173,81 @@ mod tests {
         assert_eq!(effect, ASKED_BY_NAME);
         // Not one of them.
         assert_eq!(named_and_not("/nodeterminate", &[]), HELD);
+    }
+
+    #[test]
+    fn a_verb_right_before_a_thing_in_one_word_is_a_write() {
+        for path in [
+            "/clearcart",
+            "/emptytrash",
+            "/resetpassword",
+            "/createuser",
+            "/addtocart",
+            "/eraseuser",
+            "/logoffuser",
+            "/CREATEUSER.php",
+            "/clearcartitems",
+            "/ajax.php?action=resetuserpassword",
+            "/items?additems=7",
+            "/updateuser",
+            "/changepassword",
+            "/saveprofile",
+            "/editcomment",
+            "/addtobag",
+            "/additemtocart.php",
+            "/ajax.php?action=addproducttocart",
+            "/additemstobasket",
+            // The two next to each other are like one word.
+            "/clear-cart",
+            "/api/clearCart",
+            "/Cart/ClearCart",
+            "/ajax.php?action=clear_cart",
+            "/mail/emptyTrash",
+            "/cart/clear-cart-items",
+        ] {
+            assert_eq!(named_and_not(path, &[]), HELD, "{path}");
+            assert_eq!(judged("GET", path), CliEffect::Write, "{path}");
+        }
+        for path in [
+            "/address",
+            "/additional",
+            "/addons",
+            "/settings",
+            "/resettlement",
+            "/clearance",
+            "/created",
+            "/updateditems",
+            "/changelog",
+            "/editors",
+            "/saveditems",
+            "/logs?logoffset=20",
+            // Who made it, and what a page got.
+            "/items?createuserid=7",
+            "/items?sort=createusername",
+            "/session?resetpasswordtoken=7",
+            // The verb is not at the start.
+            "/recreateuser",
+            // The last word is no thing.
+            "/additemtotal",
+            "/addtotal",
+        ] {
+            assert_eq!(named_and_not(path, &[]), ASKED, "{path}");
+            assert_eq!(judged("GET", path), CliEffect::Read, "{path}");
+        }
+        // Alone, or with something else than a `-` or a `_` between, the two only may be one.
+        for path in [
+            "/cart/clear",
+            "/clear/cart",
+            "/mail/trash/empty",
+            "/items?clear=1&cart=7",
+            "/items?sort=clear&cart=7",
+            "/items?q=clear+cart",
+        ] {
+            assert_eq!(named_and_not(path, &[]), ASKED_BY_NAME, "{path}");
+            assert_eq!(judged("GET", path), CliEffect::Read, "{path}");
+        }
+        let slug = named_and_not("/help/{id0}", &[("id0", "how-to-clear-cart-items")]);
+        assert_eq!(slug, ASKED_BY_NAME);
     }
 
     #[test]

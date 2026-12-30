@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rever_cli_spec::cli_spec::{CliEffect, Record, describe_cli};
+use rever_cli_spec::cli_spec::{CliEffect, Record, describe_cli, run_effect};
 
 use crate::bundle::{ApiBundle, LoadError};
 use crate::call::{Answer, CallError, Credentials, KeptSignIn, Runner, Transport};
@@ -553,7 +553,7 @@ pub async fn call(
             {
                 unset = runner.unset_variables(&request);
             }
-            answer.map(|answer| shown(answer, pick, endpoint.command.effect))
+            answer.map(|answer| shown(answer, pick, run_effect(&endpoint.command, &flags)))
         }
         Err(error) => Err(error),
     };

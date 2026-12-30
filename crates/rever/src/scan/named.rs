@@ -56,6 +56,8 @@ pub(crate) struct Site {
     /// The paths that have another screen for each word in a parameter: `/index.php` and `page`
     /// for `/index.php?page=profile`. Each of these is a call of its own.
     pub(crate) screens: BTreeSet<(String, String)>,
+    /// The method and the address of each form with the page that has it.
+    pub(crate) forms: BTreeSet<(String, String, String)>,
     /// What a captured request sent and got, by its id, cut and without its secrets: a session
     /// that has it in front of it does not read each request first.
     pub(crate) samples: HashMap<String, String>,
@@ -129,7 +131,7 @@ pub(crate) fn read_site(rows: &[Arc<StoredRequest>], target: &str) -> Site {
     let here = rows.iter().filter(|row| port_key(&row.url) == site);
     let mut items = Templates::default();
     crate::scan_items::learn(&here.map(Arc::as_ref).collect::<Vec<_>>(), &mut items);
-    let (named, screens) = named_calls(rows, target, &mut items);
+    let (named, screens, forms) = named_calls(rows, target, &mut items);
     let here = rows.iter().filter(|row| port_key(&row.url) == site);
     let read = here.filter(|row| site_call(row).is_some() || row.resource_type == "Document");
     let samples = read.take(SAMPLES);
@@ -138,6 +140,7 @@ pub(crate) fn read_site(rows: &[Arc<StoredRequest>], target: &str) -> Site {
         named,
         items,
         screens,
+        forms,
         samples: samples.filter(|(_, sample)| !sample.is_empty()).collect(),
         fields: Vec::new(),
         unsent: Vec::new(),
@@ -858,13 +861,16 @@ fn open_values(path: &str) -> String {
     OPEN.replace_all(path, ":id").into_owned()
 }
 
-/// What the captured `rows` of the site of `target` name, each once, and the paths with
-/// [`Site::screens`]. The items it finds in the addresses go to `items`.
-fn named_calls(
-    rows: &[Arc<StoredRequest>],
-    target: &str,
-    items: &mut Templates,
-) -> (Vec<Named>, BTreeSet<(String, String)>) {
+/// [`Site::named`], [`Site::screens`] and [`Site::forms`].
+type NamedCalls = (
+    Vec<Named>,
+    BTreeSet<(String, String)>,
+    BTreeSet<(String, String, String)>,
+);
+
+/// What the captured `rows` of the site of `target` name, each once. The items it finds in the
+/// addresses go to `items`.
+fn named_calls(rows: &[Arc<StoredRequest>], target: &str, items: &mut Templates) -> NamedCalls {
     let Ok(target) = url::Url::parse(target) else {
         return Default::default();
     };
@@ -879,6 +885,7 @@ fn named_calls(
         }
     };
     let mut all_forms: Vec<Form> = Vec::new();
+    let mut on_pages: BTreeSet<(String, String, String)> = BTreeSet::new();
     // By the path. What a page answers once somebody is signed in counts, and not the refusal
     // before that.
     let mut pages: BTreeMap<String, Kind> = BTreeMap::new();
@@ -942,6 +949,8 @@ fn named_calls(
         });
         learn_siblings(calls, items);
         let kind = kind_of_page(&url, text, &of_page);
+        let on_page = |form: &Form| (form.method.clone(), form.url.to_string(), row.url.clone());
+        on_pages.extend(of_page.iter().map(on_page));
         all_forms.extend(of_page);
         for (_, script) in inline_scripts(text) {
             if fits(script) {
@@ -1026,7 +1035,7 @@ fn named_calls(
             });
         }
     }
-    (found, screens)
+    (found, screens, on_pages)
 }
 
 #[cfg(test)]

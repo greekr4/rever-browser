@@ -14,13 +14,14 @@ use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 
 use regex::{Captures, Regex};
-use rever_cli_spec::cli_spec::{CliCommand, CliData, parse_extract};
+use rever_cli_spec::cli_spec::{CliCommand, CliData, parse_extract, saved_effect, step_effect};
 use rever_core::kept_file;
 use rever_core::kept_list::{KeptList, set_fields};
 use rever_tools_api::tool::ToolContext;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::cli::string_record;
 use crate::js::{
     JS_SPACE, array_index, js_string, js_string_at, js_trim, js_truthy, json_stringify, new_id,
     now_ms,
@@ -415,7 +416,7 @@ fn cli_summary(workflow: &Workflow) -> Result<Value, String> {
             if let Some(origin) = &command.origin {
                 out.insert("origin".to_owned(), json!(origin));
             }
-            out.insert("effect".to_owned(), json!(command.effect));
+            out.insert("effect".to_owned(), json!(saved_effect(command)));
             if let Some(extract) = &command.extract {
                 let names: Vec<&str> = extract.fields.iter().map(|f| f.name.as_str()).collect();
                 out.insert("extract".to_owned(), json!(names.join(", ")));
@@ -632,7 +633,10 @@ fn handle_agent_request(list: &mut List, op: &str, p: &Value) -> Result<Value, S
             let (data, _) = as_cli(&list.find_cli(&id)?.data);
             let name = js_string_at(p, "command");
             let command = data.commands.iter().find(|item| item.name == name);
-            Ok(command.map_or(json!("unknown"), |command| json!(command.effect)))
+            let inputs = string_record(p.get("inputs")).unwrap_or_default();
+            Ok(command.map_or(json!("unknown"), |command| {
+                json!(step_effect(command, &inputs))
+            }))
         }
 
         _ => Err(format!("Unknown bridge op \"{op}\"")),
@@ -1243,6 +1247,32 @@ mod tests {
         );
     }
 
+    /// What an earlier step fills in is not there yet, and the name of it is no value.
+    const PLACEHOLDERS: [(&str, &str); 5] = [
+        ("{{login}}", "read"),
+        ("{{ update.id }}", "read"),
+        ("7-{{deleteResult}}", "read"),
+        ("delete{{ending}}", "write"),
+        ("{ save }", "write"),
+    ];
+
+    /// A saved list of an older Rever calls the command a read.
+    #[test]
+    fn the_summary_calls_a_command_what_its_run_does() {
+        let ctx = context();
+        let command = json!({
+            "name": "delete-user", "desc": "", "method": "GET", "path": "/deleteuser",
+            "effect": "read", "evidenceRequestIds": [], "params": {}, "query": {},
+            "sessionHeaders": [], "responsePointers": [],
+        });
+        let data = json!({
+            "site": "shop-test", "title": "Shop", "baseUrl": "https://shop.test",
+            "commands": [command], "writes": false,
+        });
+        let saved = ask(&ctx, "cli:save", json!({ "data": data })).unwrap();
+        assert_eq!(saved["commands"][0]["effect"], "write");
+    }
+
     #[test]
     fn reports_command_effect_and_unknown_for_unknown_command() {
         let ctx = context();
@@ -1252,6 +1282,13 @@ mod tests {
         assert_eq!(effect("search"), Ok(json!("read")));
         assert_eq!(effect("create"), Ok(json!("write")));
         assert_eq!(effect("nope"), Ok(json!("unknown")));
+        let given =
+            json!({ "id": id, "command": "search", "inputs": { "q": "deleteuser", "n": 7 } });
+        assert_eq!(ask(&ctx, "cli:effect", given), Ok(json!("write")));
+        for (value, effect) in PLACEHOLDERS {
+            let given = json!({ "id": id, "command": "search", "inputs": { "q": value } });
+            assert_eq!(ask(&ctx, "cli:effect", given), Ok(json!(effect)), "{value}");
+        }
         assert!(
             ask(
                 &ctx,

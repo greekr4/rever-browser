@@ -2,13 +2,14 @@
 //! and run a site CLI built from captured requests.
 
 use rever_cli_spec::cli_spec::{
-    CliData, CliExtract, CompileOptions, DEFAULT_COMMANDS, Record, cli_run_example, describe_cli,
-    export_curl, parse_extract,
+    CliData, CliExtract, CompileOptions, DEFAULT_COMMANDS, Record, WRITES_DISABLED,
+    cli_run_example, describe_cli, export_curl, parse_extract, run_gate,
 };
 use rever_tools_api::tool::{ToolContext, ToolDef, ToolRegistry};
 use serde_json::{Map, Value, json};
 
 use crate::args::text;
+use crate::bridge::in_agent_run;
 use crate::cli_exec::{ArmAction, CliRun, arm_cli, compile_captured_counted, execute_cli};
 use crate::js::js_trim;
 use crate::store::ask;
@@ -62,7 +63,7 @@ fn take_extract(raw: &Value) -> Result<CliExtract, String> {
 }
 
 /// A `z.record(z.string(), z.string())` argument.
-fn string_record(value: Option<&Value>) -> Option<Record<String>> {
+pub(crate) fn string_record(value: Option<&Value>) -> Option<Record<String>> {
     let entries = value?.as_object()?.iter();
     Some(
         entries
@@ -251,7 +252,7 @@ tool!(
     CliRunTool,
     ToolDef::new(
         "cli_run",
-        "Run one saved CLI command inside an open tab of its site, with the login there. With no such tab nothing is sent: open the site with browser_tabs first. Cookies stay in the tab. Read commands send immediately. Write and unknown commands send only when writes are on for that CLI. A failure after a write was sent returns action_outcome_unknown and is not retried. Pass extract once to teach the command which fields to read from an HTML page. Later runs use the saved extract and return those fields instead of the page. Without extract, an HTML page comes back as a short preview.",
+        "Run one saved CLI command inside an open tab of its site, with the login there. With no such tab nothing is sent: open the site with browser_tabs first. Cookies stay in the tab. A read command sends immediately, unless its address or an input names a change, such as delete or save: then it is held like a write. Write and unknown commands send only when writes are on for that CLI. A failure after a write was sent returns action_outcome_unknown and is not retried. Pass extract once to teach the command which fields to read from an HTML page. Later runs use the saved extract and return those fields instead of the page. Without extract, an HTML page comes back as a short preview.",
         schema(
             json!({
                 "id": cli_id(),
@@ -275,13 +276,21 @@ tool!(
         let mut found = found
             .ok_or_else(|| format!("unknown command: {command}"))?
             .clone();
+        let inputs = string_record(args.get("inputs")).unwrap_or_default();
+        // The check before the run did not see what an earlier step filled in. It lets only reads
+        // through, also when writes are on.
+        if in_agent_run()
+            && let Some(held) = run_gate(&found, &inputs, false)
+        {
+            let held = held.replacen(WRITES_DISABLED, "a macro or a batch only reads", 1);
+            return Err(format!("{held}. To send it, call cli_run directly."));
+        }
         if let Some(extract) = args.get("extract") {
             let extract = take_extract(extract)?;
             let payload = json!({ "id": id, "command": command, "extract": extract });
             ask(ctx, "cli:set-extract", payload)?;
             found.extract = Some(extract);
         }
-        let inputs = string_record(args.get("inputs")).unwrap_or_default();
         let run = CliRun {
             base_url: &data.base_url,
             writes: data.writes,
@@ -361,10 +370,10 @@ pub fn register(registry: &mut ToolRegistry) {
 mod tests {
     use std::sync::Arc;
 
-    use rever_cli_spec::cli_spec::{OUTCOME_UNKNOWN, WRITES_DISABLED};
+    use rever_cli_spec::cli_spec::OUTCOME_UNKNOWN;
 
     use super::*;
-    use crate::cli_exec::SendResponse;
+    use crate::cli_exec::{HOW_TO_SEND, SendResponse};
     use crate::lock;
     use crate::test_support::{
         FakeBrowser, FakeSender, Led, TestContext, call, call_json, capture, capture_shop, context,
@@ -671,7 +680,7 @@ mod tests {
         let args = json!({ "id": id, "command": "create", "inputs": { "title": "Boot" } });
         assert_eq!(
             call(&CliRunTool, &ctx, args.clone()).await,
-            Err(WRITES_DISABLED.to_owned())
+            Err(format!("{WRITES_DISABLED}. {HOW_TO_SEND}"))
         );
         assert!(lock(&sender.sent).is_empty());
 
@@ -695,7 +704,7 @@ mod tests {
         assert_eq!(off["writes"], false);
         assert_eq!(
             call(&CliRunTool, &ctx, args).await,
-            Err(WRITES_DISABLED.to_owned())
+            Err(format!("{WRITES_DISABLED}. {HOW_TO_SEND}"))
         );
         assert_eq!(
             call(&CliWrites, &ctx, json!({ "id": "nope", "enabled": true })).await,

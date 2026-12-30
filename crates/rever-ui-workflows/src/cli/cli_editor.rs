@@ -14,7 +14,7 @@ use gpui::{
 use rever_cli_spec::cli_spec::{
     CapturedFlagSource, CliCommand, CliData, EXTRACT_NOTE_CAPPED, EXTRACT_NOTE_NONE, Record,
     attach_extract, captured_flag_values, cli_run_example, command_flag_names, export_curl,
-    run_json_body,
+    run_json_body, saved_effect,
 };
 use rever_core::call_kind::CallKind;
 use rever_core::kept_list::KeptList;
@@ -79,6 +79,18 @@ pub fn recent_api_calls(traffic: &[TrafficCall]) -> Vec<&TrafficCall> {
 pub fn call_line(entry: &TrafficCall) -> String {
     let (host, path) = (host_of(&entry.url), request_path(&entry.url));
     format!("{} {host}{path}", entry.method)
+}
+
+/// A command of the list, with what a run of it does.
+fn command_line(item: &CliCommand, lang: Lang) -> String {
+    format!(
+        "{}: {} {}{} ({})",
+        item.name,
+        item.method,
+        item.base_url(""),
+        item.path,
+        lang.t(saved_effect(item).text_key())
+    )
 }
 
 /// What a request is listed as: path and query, or the raw URL when it is not absolute.
@@ -592,14 +604,7 @@ impl Render for CliEditor {
             sections.push(
                 button(
                     ("cli-command", index),
-                    html_text(&format!(
-                        "{}: {} {}{} ({})",
-                        item.name,
-                        item.method,
-                        item.base_url(""),
-                        item.path,
-                        lang.t(item.effect.text_key())
-                    )),
+                    html_text(&command_line(item, lang)),
                     ButtonKind::Toggle(pressed),
                     true,
                     &t,
@@ -967,6 +972,26 @@ mod tests {
         assert_eq!(
             line("http://localhost:3000/api/items"),
             "GET localhost:3000/api/items"
+        );
+    }
+
+    /// A saved list of an older Rever calls the command a read.
+    #[test]
+    fn a_listed_command_is_called_what_its_run_does() {
+        let mut old = command("delete-user");
+        old["path"] = json!("/deleteuser");
+        let data = as_cli(&json!({ "commands": [old, command("list")] }));
+        let lines: Vec<String> = data
+            .commands
+            .iter()
+            .map(|item| command_line(item, Lang::En))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "delete-user: GET /deleteuser (write)",
+                "list: GET /api/items (read)"
+            ]
         );
     }
 

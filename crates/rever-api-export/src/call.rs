@@ -10,8 +10,8 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use rever_cli_spec::cli_spec::{
-    BodyKind, CliCommand, CliEffect, OUTCOME_UNKNOWN, Record, WRITES_DISABLED, body_kind,
-    build_cli_request, command_flag_names, run_gate, scrub_secrets,
+    BodyKind, CliCommand, CliEffect, OUTCOME_UNKNOWN, Record, body_kind, build_cli_request,
+    command_flag_names, run_effect, run_gate, scrub_secrets,
 };
 use rever_core::secret_scan::mask_url_secrets;
 use serde::{Deserialize, Serialize};
@@ -90,8 +90,9 @@ pub enum CallError {
     /// No endpoint of the bundle has the command name. The bundle's names follow.
     #[error("unknown command {0:?}. The bundle has {1}.")]
     UnknownCommand(String, String),
-    #[error("{}. Set \"writes\": true in the bundle to allow it.", WRITES_DISABLED)]
-    WritesDisabled,
+    /// Why the call is a write, from the gate.
+    #[error("{0}. Set \"writes\": true in the bundle to allow it.")]
+    WritesDisabled(String),
     #[error("missing {0}")]
     Missing(String),
     /// The flag, then the flags the command takes.
@@ -479,13 +480,13 @@ impl Runner {
                 .keys()
                 .filter_map(|name| flags.get(name))
                 .all(|value| !walks(value));
-        let gated = run_gate(command.effect, self.bundle.writes).is_some();
-        if !signs_in && gated {
-            return Err(CallError::WritesDisabled);
-        }
         let known = command_flag_names(command);
         if let Some(name) = flags.keys().find(|name| !known.contains(&name.as_str())) {
             return Err(CallError::UnknownFlag(name.clone(), known.join(" ")));
+        }
+        let gated = run_gate(command, flags, self.bundle.writes).map(CallError::WritesDisabled);
+        if !signs_in && let Some(refusal) = gated {
+            return Err(refusal);
         }
         let built =
             build_cli_request(&self.bundle.base_url, command, flags).map_err(
@@ -500,8 +501,10 @@ impl Runner {
         }
         // The exception holds for the path the request goes to: the path of the URL
         // as it is sent, without its query and its fragment.
-        if gated && !Url::parse(&built.url).is_ok_and(|url| is_sign_in_path(url.path())) {
-            return Err(CallError::WritesDisabled);
+        if let Some(refusal) = gated
+            && !Url::parse(&built.url).is_ok_and(|url| is_sign_in_path(url.path()))
+        {
+            return Err(refusal);
         }
         // The request builder types a JSON field off its text. The body is made
         // here instead, at the type the capture held.
@@ -571,7 +574,7 @@ impl Runner {
             .inspect(|kept| kept.keep_cookies(&reply, &request.url));
         self.keep_sign_in(endpoint, &reply);
         if let Some(error) = reply.error.as_deref().filter(|error| !error.is_empty()) {
-            return Err(match endpoint.command.effect {
+            return Err(match run_effect(&endpoint.command, flags) {
                 _ if reply.unsent => {
                     CallError::NotSent(self.bundle.base_url.clone(), scrub_secrets(error))
                 }
@@ -1081,7 +1084,9 @@ mod tests {
 
     use super::*;
     use crate::folder::Export;
-    use crate::test_support::{bundle as fixture, flags as values, ok, runner};
+    use crate::test_support::{
+        bundle as fixture, bundle_with, endpoint, flags as values, ok, runner,
+    };
 
     /// The origin of the fixture bundle.
     const ORIGIN: &str = "https://api.shop.test";
@@ -1875,7 +1880,7 @@ mod tests {
                 .await
                 .expect_err("held");
 
-            assert!(matches!(error, CallError::WritesDisabled), "{error:?}");
+            assert!(matches!(error, CallError::WritesDisabled(_)), "{error:?}");
             assert!(requests(&site).is_empty(), "{:?}", requests(&site));
         }
 
@@ -1941,6 +1946,13 @@ mod tests {
             assert_eq!((sent[0].signs_in, sent[1].signs_in), (true, false));
             assert_eq!(header(&sent[1], "cookie").as_deref(), Some("sid=s3cr3t"));
         }
+    }
+
+    /// A command that its file calls a read, with a query flag `q`.
+    fn asked(method: &str, path: &str) -> Value {
+        let mut asked = endpoint("ask-it", method, path);
+        asked["command"]["query"] = json!({ "q": { "kind": "string", "required": false } });
+        asked
     }
 
     mod plan {
@@ -2174,6 +2186,60 @@ mod tests {
             );
         }
 
+        /// A file of an older Rever, or one edited by hand, calls each of these a read.
+        #[rstest]
+        #[case::a_change_in_a_joined_word(
+            "GET",
+            "/deleteuser",
+            "7",
+            Some("its address holds \"delete\"")
+        )]
+        #[case::a_change_in_an_input(
+            "GET",
+            "/ajax.php",
+            "deleteuser",
+            Some("--q holds \"delete\"")
+        )]
+        #[case::the_head_of_a_change(
+            "HEAD",
+            "/account/delete",
+            "7",
+            Some("its address holds \"delete\"")
+        )]
+        #[case::an_action_of_one_word("GET", "/ajax.php", "save", Some("--q holds \"save\""))]
+        #[case::a_text_that_deletes(
+            "GET",
+            "/search",
+            "delete account 7",
+            Some("--q holds \"delete\"")
+        )]
+        #[case::a_mutation(
+            "GET",
+            "/graphql",
+            "mutation { empty }",
+            Some("--q holds \"mutation\"")
+        )]
+        #[case::a_text("GET", "/search", "food like mom", None)]
+        #[case::a_read("GET", "/users", "7", None)]
+        #[case::a_state("GET", "/orders/cancelled", "7", None)]
+        fn what_the_file_calls_a_read_is_judged_again_with_its_values(
+            #[case] method: &str,
+            #[case] path: &str,
+            #[case] value: &str,
+            #[case] held: Option<&str>,
+        ) {
+            let mut bundle = bundle_with("https://a.test", vec![asked(method, path)]);
+            for writes in [false, true] {
+                bundle.writes = writes;
+                let (runner, _) = runner(&bundle, Credentials::None, ok(""));
+                let planned = runner.plan(&runner.bundle().endpoints[0], &values(&[("q", value)]));
+                let refused = held.filter(|_| !writes).map(|place| {
+                    format!("writes disabled for this CLI: this looks like a write, since {place}. Set \"writes\": true in the bundle to allow it.")
+                });
+                assert_eq!(planned.err().map(failure), refused);
+            }
+        }
+
         #[test]
         fn a_connection_that_stays_open_is_listed_and_never_called() {
             let mut bundle = fixture();
@@ -2297,7 +2363,7 @@ mod tests {
             let (runner, _) = runner(&bundle, Credentials::None, ok(""));
             assert!(matches!(
                 runner.plan(&runner.bundle().endpoints[1], &values(&[])),
-                Err(CallError::WritesDisabled)
+                Err(CallError::WritesDisabled(_))
             ));
         }
 
@@ -2593,6 +2659,22 @@ mod tests {
                 .await
                 .expect("answers");
             assert_eq!(answer.body, r#"{"note":"Bearer ****"}"#);
+        }
+
+        #[tokio::test]
+        async fn a_change_the_file_calls_a_read_has_an_unknown_outcome_without_an_answer() {
+            let mut bundle = bundle_with("https://a.test", vec![asked("GET", "/deleteuser")]);
+            bundle.writes = true;
+            let nothing = Reply {
+                error: Some("it took too long".to_owned()),
+                ..Reply::default()
+            };
+            let (runner, _) = runner(&bundle, Credentials::None, nothing);
+            let error = runner
+                .call(&runner.bundle().endpoints[0], &values(&[]))
+                .await
+                .expect_err("no answer");
+            assert!(matches!(error, CallError::OutcomeUnknown), "{error:?}");
         }
 
         #[tokio::test]

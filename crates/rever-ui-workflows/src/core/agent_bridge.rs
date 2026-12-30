@@ -6,7 +6,7 @@
 
 use std::future::Future;
 
-use rever_cli_spec::cli_spec::{CliData, CliEffect, parse_extract};
+use rever_cli_spec::cli_spec::{CliData, CliEffect, parse_extract, saved_effect, step_effect};
 use rever_ui_kit::i18n::Lang;
 use serde_json::{Map, Value, json};
 
@@ -154,7 +154,7 @@ fn cli_summary(workflow: &Workflow, data: &CliData) -> Value {
                 "name": command.name,
                 "method": command.method,
                 "path": command.path,
-                "effect": command.effect,
+                "effect": saved_effect(command),
             });
             if let Some(origin) = &command.origin {
                 row["origin"] = json!(origin);
@@ -409,11 +409,16 @@ fn store_op(
         "cli:effect" => {
             let data = as_cli(&find_cli(store, &text(p, "id"))?.data);
             let name = text(p, "command");
+            let inputs = p.get("inputs").and_then(Value::as_object).into_iter();
+            let inputs = inputs
+                .flatten()
+                .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
+                .collect();
             let effect = data
                 .commands
                 .iter()
                 .find(|command| command.name == name)
-                .map_or(CliEffect::Unknown, |command| command.effect);
+                .map_or(CliEffect::Unknown, |command| step_effect(command, &inputs));
             Ok(json!(effect))
         }
 
@@ -1159,6 +1164,17 @@ mod tests {
         );
     }
 
+    /// A saved list of an older Rever calls the command a read.
+    #[test]
+    fn the_summary_calls_a_command_what_its_run_does() {
+        let host = FakeHost::new();
+        let mut old = command("delete-user", "read");
+        old["path"] = json!("/deleteuser");
+        let data = json!({ "data": cli_data(vec![old]) });
+        let saved = host.request("cli:save", data).unwrap();
+        assert_eq!(saved["commands"][0]["effect"], "write");
+    }
+
     #[test]
     fn reports_command_effect_and_unknown_for_unknown_command() {
         let host = FakeHost::new();
@@ -1176,6 +1192,11 @@ mod tests {
         assert_eq!(effect("list"), "read");
         assert_eq!(effect("buy"), "write");
         assert_eq!(effect("nope"), "unknown");
+        let given = json!({ "id": id, "command": "list", "inputs": { "q": "deleteuser", "n": 7 } });
+        assert_eq!(host.request("cli:effect", given).unwrap(), "write");
+        // The name of what an earlier step fills in is no value.
+        let given = json!({ "id": id, "command": "list", "inputs": { "q": "{{login}}" } });
+        assert_eq!(host.request("cli:effect", given).unwrap(), "read");
         assert_eq!(
             host.request("cli:effect", json!({ "id": "nope", "command": "list" })),
             Err("No CLI with id \"nope\"".to_owned())

@@ -67,6 +67,7 @@ mod seats;
 #[cfg(test)]
 mod second_round_tests;
 mod seen_links;
+mod start_page;
 mod test_file;
 
 pub(crate) use activity::endpoint as activity_endpoint;
@@ -1471,6 +1472,10 @@ pub struct ScanRun {
     pauses_told: (u32, bool),
     /// The pages that wait for the end of the pause ([`Self::hold_pages`]).
     held_pages: Vec<ScanAction>,
+    /// What the site said to the page the scan starts with.
+    start: std::cell::RefCell<start_page::StartPage>,
+    /// What a search for paths sent before this scan ([`Self::leave_out_searches`]), by the ids.
+    pub(crate) searched_before: Arc<std::collections::HashSet<String>>,
     /// The one-line tool signatures the app adds to every prompt ([`tool_cards`]).
     tool_cards: String,
     /// The number of each page's tab, once the app opened it. A tab keeps its number
@@ -1768,6 +1773,8 @@ impl ScanRun {
             pause_until: None,
             pauses_told: (0, false),
             held_pages: Vec::new(),
+            start: Default::default(),
+            searched_before: Default::default(),
             tool_cards: String::new(),
             tab_of: Default::default(),
             closed_tabs: Default::default(),
@@ -2417,6 +2424,8 @@ impl ScanRun {
     /// `pages` in all when the scan has a limit. The tab is free then.
     pub fn links_collected(&mut self, tab: usize, text: &str) {
         let page = self.on_tab.get(&tab).unwrap_or(&self.target).clone();
+        self.note_links(&page, text);
+        let text = &*self.with_start_names(&page, text);
         for url in parse_ends(text, &self.site()) {
             self.ends.entry(url).or_insert_with(|| page.clone());
         }
@@ -4568,12 +4577,14 @@ impl ScanRun {
     }
 
     /// Tells the pause what the site answered to the scan's own `tabs`. In a Red Team scan only a
-    /// read counts: its sessions try the limits of a sign-in on purpose.
+    /// read counts: its sessions try the limits of a sign-in on purpose. [`Self::hear_start`]
+    /// hears the same.
     pub(crate) fn hear_answers(
         &self,
         rows: &[&StoredRequest],
         tabs: &std::collections::HashSet<u64>,
     ) {
+        self.hear_start(rows, tabs);
         // A frame in a page is no page of the scan.
         let pages = std::cell::LazyCell::new(|| {
             let pages = self.opened.iter().chain(self.tab_of.keys());
@@ -4679,7 +4690,14 @@ impl ScanRun {
         spawn: &mut Spawner,
         captured: &dyn Fn() -> &'a [CapturedRequest],
     ) -> Vec<ScanAction> {
-        let mut actions = self.advance(spawn, captured);
+        let with_start = std::cell::OnceCell::new();
+        let mut actions = match self.refused_start() {
+            None => self.advance(spawn, captured),
+            Some((page, at)) => self.advance(spawn, &|| {
+                let rows = || start_page::as_call(captured(), &page, &at);
+                with_start.get_or_init(rows).as_slice()
+            }),
+        };
         self.hold_pages(&mut actions);
         actions
     }
@@ -4694,6 +4712,7 @@ impl ScanRun {
             return actions;
         }
         self.note_pause();
+        self.note_start();
         if let Some(outcomes) = self.probe_run.take() {
             match self.early.as_mut().filter(|early| early.running) {
                 Some(early) => {
@@ -4872,6 +4891,8 @@ impl ScanRun {
                     LineKind::Phase,
                     if authed {
                         "Auth session established"
+                    } else if answered && self.start_was_refused() {
+                        "Not signed in (continuing as public scan)"
                     } else if answered {
                         "No auth gate (public scan)"
                     } else if stopped {
@@ -5000,6 +5021,7 @@ impl ScanRun {
                 self.load_refused_pages();
                 self.hand_out_calls(captured);
                 self.pump_pool(spawn, captured);
+                self.open_found_pages(captured);
                 self.give_back_tabs(Instant::now());
                 while self.grow_slots() {}
                 actions.append(&mut self.explore_actions);
@@ -5973,7 +5995,10 @@ impl ScanRun {
                 method == "GET"
                     // A browser opens a socket to any site, so no answer allows it.
                     && !rever_tools_probe::is_websocket_handshake(url)
-                    && rows.iter().any(|row| row.is_call && is_signed_in(row))
+                    // Nor does the refusal of the start page say anything worth reading.
+                    && rows.iter().any(|row| {
+                        row.is_call && is_signed_in(row) && !start_page::is_refused(row)
+                    })
                     // Each request to one of these waits for the end of its time.
                     && !rows.iter().any(|row| row.endless)
             })
@@ -6206,8 +6231,8 @@ impl ScanRun {
     }
 
     /// What the reports of the scan say above its findings, a few sentences each: that a Red
-    /// Team scan was stopped, what Claude refused, what a cap left out, for how long the site
-    /// wanted a pause, and how much did not run.
+    /// Team scan was stopped, that the site refused the start page, what Claude refused, what a
+    /// cap left out, for how long the site wanted a pause, and how much did not run.
     pub fn notes(&self, lang: Lang) -> Vec<String> {
         let red_team = self.purpose == ScanPurpose::RedTeam;
         let stopped = (self.cut_short && red_team).then(|| lang.t("scan.stoppedEarly").to_owned());
@@ -6225,6 +6250,7 @@ impl ScanRun {
         let one_user = self.one_user.then(|| lang.t("scan.oneUser").to_owned());
         stopped
             .into_iter()
+            .chain(self.start_note(lang))
             .chain(self.refusal_notes(lang))
             .chain(cuts)
             .chain(one_user)

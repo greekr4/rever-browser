@@ -426,7 +426,7 @@ mod tests {
         let report = export_scan_findings(&ctx, scan.target(), findings.clone());
         let whole = format!("## Above it\n\n{report}\n\n## Below it\n");
         scan.set_report(Ok(whole), Lang::En);
-        let input = crate::app::redteam::red_team_input(&scan, &[], &[], findings);
+        let input = crate::app::redteam::red_team_input(&scan, &[], &[], findings, Lang::En);
         scan.html_input = Some(Box::new(input));
 
         let checked = Checked {

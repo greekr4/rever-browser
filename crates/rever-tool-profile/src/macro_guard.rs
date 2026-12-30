@@ -31,10 +31,10 @@ pub enum CliEffect {
     Unknown,
 }
 
-/// `(id, command)` → what the compiled CLI command does. `None` when the
+/// `(id, command, inputs)` → what the compiled CLI command does. `None` when the
 /// lookup itself failed, which the guard treats like any non-read answer. A caller that
 /// gives no lookup has every cli_run refused.
-pub type CliEffectLookup<'a> = dyn Fn(&str, &str) -> Option<CliEffect> + 'a;
+pub type CliEffectLookup<'a> = dyn Fn(&str, &str, Option<&Value>) -> Option<CliEffect> + 'a;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ForbiddenStep {
@@ -58,7 +58,8 @@ fn cli_step_forbidden(step: &MacroStep, lookup: Option<&CliEffectLookup>) -> boo
     let Some(lookup) = lookup else { return true };
     match (step.input_str("id"), step.input_str("command")) {
         (Some(id), Some(command)) if !id.is_empty() && !command.is_empty() => {
-            lookup(id, command) != Some(CliEffect::Read)
+            let inputs = step.input.as_ref().and_then(|input| input.get("inputs"));
+            lookup(id, command, inputs) != Some(CliEffect::Read)
         }
         _ => true,
     }
@@ -347,7 +348,7 @@ mod tests {
 
     #[test]
     fn refuses_cli_writes_and_write_or_unknown_cli_run_and_passes_only_reads() {
-        let lookup = |_id: &str, command: &str| {
+        let lookup = |_id: &str, command: &str, _: Option<&Value>| {
             Some(match command {
                 "get-echo" => CliEffect::Read,
                 "post-login" => CliEffect::Write,
@@ -400,7 +401,7 @@ mod tests {
             forbidden(0, "cli_run")
         );
         // The TypeScript lookup throws here; a failed lookup is `None`.
-        let throwing = |_: &str, _: &str| -> Option<CliEffect> { None };
+        let throwing = |_: &str, _: &str, _: Option<&Value>| -> Option<CliEffect> { None };
         assert_eq!(
             find(
                 &[step_with(
@@ -472,7 +473,7 @@ mod tests {
 
     #[test]
     fn returns_first_refused_step_index_and_refuses_empty_id_or_command() {
-        let read = |_: &str, _: &str| Some(CliEffect::Read);
+        let read = |_: &str, _: &str, _: Option<&Value>| Some(CliEffect::Read);
         let steps = [
             step("browser_snapshot"),
             step_with(
