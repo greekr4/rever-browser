@@ -415,10 +415,14 @@ impl ShelfSite {
             .find_map(|id| shapes.get(id.as_str()))
             .cloned();
         let seen = u32::try_from(command.evidence_request_ids.len()).unwrap_or(u32::MAX);
-        // Ids are only good for this session, so one is enough: the newest call.
+        // Ids are only good for this session, so one is enough: the newest call, and one that
+        // the app held only when the site answered none.
         let evidence = std::mem::take(&mut command.evidence_request_ids);
-        let newest = evidence.last().cloned();
-        let last_status = newest
+        let answered = |id: &&String| calls.get(id.as_str()).is_none_or(|call| !call.held);
+        let real = evidence.iter().rev().find(answered);
+        let only_held = real.is_none();
+        let newest = real.or(evidence.last()).cloned();
+        let mut last_status = newest
             .as_deref()
             .and_then(|id| calls.get(id)?.status)
             .filter(|status| *status != 0);
@@ -430,6 +434,14 @@ impl ShelfSite {
         let endpoint = match known {
             Some(index) => {
                 let endpoint = &mut self.endpoints[index];
+                if only_held && endpoint.last_status != 0 {
+                    last_status = None;
+                    let known = &endpoint.command.evidence_request_ids;
+                    // One of an earlier session has none left.
+                    if !known.is_empty() {
+                        command.evidence_request_ids.clone_from(known);
+                    }
+                }
                 endpoint.merge(command);
                 endpoint.calls = endpoint.calls.saturating_add(seen);
                 endpoint
@@ -934,6 +946,8 @@ impl Shelf {
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use super::*;
     use crate::cli_spec::CliParamKind;
 
@@ -946,6 +960,45 @@ mod tests {
             status: Some(200),
             ..CapturedCall::default()
         }
+    }
+
+    /// The 204 of a call that the app held is no answer of the site.
+    #[test]
+    fn a_held_call_gives_status_and_example_only_when_the_site_answered_none() {
+        let held = |id: &str, url: &str| CapturedCall {
+            status: Some(204),
+            held: true,
+            ..call(id, "GET", url)
+        };
+        let (listed, deleted) = (
+            "https://a.test/ajax.php?do=list",
+            "https://a.test/ajax.php?do=delete",
+        );
+        let shown = |batches: &[&[CapturedCall]]| {
+            let mut shelf = Shelf::default();
+            for batch in batches {
+                shelf.ingest(batch, 1);
+            }
+            let endpoint = &shelf.sites[0].endpoints[0];
+            let example = endpoint.example_request_id().unwrap().to_owned();
+            (endpoint.last_status, example, endpoint.calls)
+        };
+        let real = call("real", "GET", listed);
+        let late = held("late", deleted);
+        let of_the_site = (200, "real".to_owned(), 2);
+        assert_eq!(shown(&[&[real.clone(), late.clone()]]), of_the_site);
+        let (real, late) = (from_ref(&real), from_ref(&late));
+        assert_eq!(shown(&[real, late]), of_the_site);
+        assert_eq!(shown(&[late, real]), of_the_site);
+        assert_eq!(shown(&[late]), (204, "late".to_owned(), 1));
+        // The real call of an earlier session has left its status only.
+        let mut shelf = Shelf::default();
+        shelf.ingest(real, 1);
+        let mut shelf = Shelf::from_saved(shelf.sites().to_vec());
+        shelf.ingest(late, 2);
+        let endpoint = &shelf.sites()[0].endpoints[0];
+        assert_eq!(endpoint.last_status, 200);
+        assert_eq!(endpoint.example_request_id(), Some("late"));
     }
 
     fn paths(site: &ShelfSite) -> Vec<String> {

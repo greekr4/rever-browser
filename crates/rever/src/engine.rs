@@ -5040,6 +5040,7 @@ pub(crate) mod tests {
         a_beacon_and_a_custom_method_are_held_under_the_strict_fence(&mut page);
         a_server_action_is_a_call_of_its_own_sent_and_held(&mut page);
         a_held_request_is_let_go_by_time_rule_page_and_tab(&mut page);
+        a_scan_that_only_watches_sends_nothing_that_takes_a_thing_away(&mut page);
         a_form_that_deletes_is_held_in_a_tab_of_the_scan(&mut page);
         a_redirect_is_judged_by_the_address_it_leads_to(&mut page);
         a_page_write_is_judged_by_what_it_carries(&mut page);
@@ -6740,6 +6741,113 @@ pub(crate) mod tests {
             assert_eq!(sent.get("next-action").map(String::as_str), Some("7f3a"));
             assert_eq!(row.request_id.starts_with(crate::intercept::HOOK_ID), held);
         }
+    }
+
+    /// The tab of a scan that only watches sends no request to an address that reads like it
+    /// takes something away, not by a script, a frame, a redirect or a page it goes to. Scripts
+    /// and pictures of such a name come, and a tab of the user sends all of it.
+    fn a_scan_that_only_watches_sends_nothing_that_takes_a_thing_away(page: &mut Headless) {
+        use rever_scope::fence;
+        use rever_tools_debug::intercept::{InterceptRule, InterceptState, Mode, Stage};
+        use std::collections::BTreeMap;
+        // A public host that never resolves: a rule answers what the fence lets through.
+        const SITE: &str = "http://watched.test/";
+        let _serial = crate::intercept::fence_serial();
+        // The way there starts on this computer, which no fence holds.
+        let away = plain_site().0.replace("[::ffff:7f00:1]", "127.0.0.1");
+        let html = format!(
+            "<!doctype html><script>if (location.pathname == '/') {{\
+              for (const address of ['/cart/clear?call', '{away}away?{SITE}cart/clear?led'])\
+                fetch(address, {{ mode: 'no-cors' }}).catch(function () {{}});\
+              for (const tag of ['iframe', 'img', 'script']) {{\
+                const part = document.createElement(tag);\
+                part.src = '/cart/clear?' + tag;\
+                document.documentElement.append(part);\
+              }}\
+            }} else if (location.pathname == '/remove-background') {{\
+              const there = '/en/remove-background' + location.search;\
+              if (location.search == '?script') location.replace(there);\
+              else if (location.search == '?part') fetch('/cart/clear?of-start').catch(function () {{}});\
+              else document.write(\"<meta http-equiv=refresh content='0;url=\" + there + \"'>\");\
+            }}</script>"
+        );
+        let rules = Arc::new(InterceptState::default());
+        rules.set_rules(vec![InterceptRule {
+            id: "page".to_owned(),
+            url_pattern: format!("{SITE}*"),
+            mode: Mode::Modify,
+            stage: Stage::Request,
+            modify_headers: Some(vec![("content-type".to_owned(), "text/html".to_owned())]),
+            replace_body: Some(html),
+        }]);
+        let asked = Arc::new(Mutex::new(BTreeMap::new()));
+        let note = asked.clone();
+        page.engine.on_resource_load(crate::intercept::on_load(
+            rules,
+            crate::intercept::Held::default(),
+            move |patch| {
+                let path = patch.url.unwrap().replace(SITE, "/");
+                note.lock().unwrap().insert(path, patch.status.is_none());
+            },
+        ));
+        fence::set_own_site_scan(Some(fence::OwnSiteScan::Held));
+        rever_scope::scope::set_scan_target(Some(SITE));
+        fence::acquire_fence();
+        let parts = ["call", "led", "iframe", "img", "script"];
+        let found = [true, false].map(|of_the_scan| {
+            asked.lock().unwrap().clear();
+            let size = PhysicalSize::new(400, 300);
+            page.tab = page.engine.open(Url::parse(SITE).unwrap(), size).unwrap();
+            page.shown = None;
+            if of_the_scan {
+                fence::add_scan_tab(page.engine.webview_u64(page.tab).unwrap());
+            }
+            let came = |path: &str| asked.lock().unwrap().contains_key(path);
+            page.spin(|_| {
+                parts
+                    .iter()
+                    .all(|kind| came(&format!("/cart/clear?{kind}")))
+            });
+            page.evaluate("location.href = '/account/delete'; 1");
+            page.spin(|_| came("/account/delete"));
+            page.engine.close(page.tab);
+            asked.lock().unwrap().clone()
+        });
+        let block = block_of(&format!("{SITE}account/delete"));
+        // The page such a scan was started at goes on by itself, not by a redirect.
+        let ways = [
+            ("script", "/en/remove-background?script"),
+            ("meta", "/en/remove-background?meta"),
+            ("part", "/cart/clear?of-start"),
+        ];
+        let went_on = ways.map(|(way, there)| {
+            let start = format!("{SITE}remove-background?{way}");
+            rever_scope::scope::set_scan_target(Some(&start));
+            let size = PhysicalSize::new(400, 300);
+            page.tab = page.engine.open(Url::parse(&start).unwrap(), size).unwrap();
+            page.shown = None;
+            fence::add_scan_tab(page.engine.webview_u64(page.tab).unwrap());
+            page.spin(|_| asked.lock().unwrap().contains_key(there));
+            page.engine.close(page.tab);
+            asked.lock().unwrap()[there]
+        });
+        fence::release_fence();
+        rever_scope::scope::set_scan_target(None);
+        fence::set_own_site_scan(None);
+        page.engine.on_resource_load(|_, _| {});
+        let held = |kinds: [bool; 5], leaves| -> BTreeMap<String, bool> {
+            let parts = parts.iter().map(|kind| format!("/cart/clear?{kind}"));
+            let rest = [
+                ("/".to_owned(), false),
+                ("/account/delete".to_owned(), leaves),
+            ];
+            parts.zip(kinds).chain(rest).collect()
+        };
+        let of_the_scan = held([true, true, true, false, false], true);
+        assert_eq!(found, [of_the_scan, held([false; 5], false)]);
+        let reason = fence::FenceReason::DestructivePath;
+        assert_eq!(block, Some(("GET".to_owned(), reason)));
+        assert_eq!(went_on, [false, false, true], "held after the start page");
     }
 
     /// A site on this computer that keeps the path of every request it gets.

@@ -19,6 +19,7 @@ use url::Url;
 use crate::bridge;
 use crate::engine::TabId;
 use crate::scan::ScanPurpose;
+use crate::scan_report::{link_rows, path_row, takes_row};
 
 use super::chat::model_names;
 use super::{Browser, SCAN_SPACE, Tab, TabKind, data_dir, is_web_url, now_ms, tool_registry};
@@ -2041,13 +2042,24 @@ impl Browser {
                 let why = why.collect::<Vec<_>>().join(", ");
                 scan.note(format!("Names out of scripts that are not listed: {why}"));
             }
-            for (links, place) in [
-                (Vec::from_iter(scan.ends()), "apiScan.map.endsSession"),
-                (Vec::from_iter(scan.file_links()), "apiScan.map.toFile"),
+            type Shown = fn(&url::Url) -> String;
+            let (path, takes): (Shown, Shown) = (path_row, takes_row);
+            for (links, place, shown) in [
+                (Vec::from_iter(scan.ends()), "apiScan.map.endsSession", path),
+                (
+                    Vec::from_iter(scan.takes()),
+                    "apiScan.map.readsLikeDeletion",
+                    takes,
+                ),
+                (
+                    Vec::from_iter(scan.file_links()),
+                    "apiScan.map.toFile",
+                    path,
+                ),
             ] {
                 let place = self.lang.t(place);
                 let listed = &input.endpoints;
-                let rows = crate::scan_report::link_rows(&links, place, &captured, listed);
+                let rows = link_rows(&links, place, shown, &captured, listed);
                 input.endpoints.extend(rows);
             }
             input.source = Some(source);
@@ -3522,7 +3534,7 @@ mod hold_tests {
         ScanHold::take(&mut slot, &mut scan, &allow);
         let pages = r#"["https://w4.example.test/cart","https://w4.example.test/pay"]"#;
         let site = rever_scope::scope::port_key(scan.target()).unwrap();
-        let opened = crate::scan::parse_links(pages, &site, 5);
+        let opened = crate::scan::parse_links(pages, &site, 5, false);
         let sender = Sender {
             scan: true,
             page_request: true,
@@ -3537,6 +3549,44 @@ mod hold_tests {
         rever_scope::scope::clear_scope();
         assert_eq!(opened, ["https://w4.example.test/cart"]);
         assert_eq!(held, [None, Some(FenceReason::OutOfScope)]);
+    }
+
+    /// Which scan keeps its pages from an address that reads like a deletion by the rule of the
+    /// scans that only watch: that of a public site, for as long as it runs.
+    #[test]
+    fn only_a_scan_that_watches_a_public_site_holds_deletions_in_its_tabs() {
+        use rever_scope::fence::{FenceReason, Sender, watch_hold_reason};
+        let _serial = serial();
+        let sender = Sender {
+            scan: true,
+            page_request: true,
+            websocket: false,
+        };
+        let holds = |mut scan: ScanRun| {
+            let (allow, mut slot) = (ToolAllow::new(None), None);
+            // Links of a public site stand on pages of the lab too.
+            let held = || {
+                let url = "https://watched.example.test/account/delete";
+                watch_hold_reason(Some(58_301), url, [None; 2], sender)
+            };
+            ScanHold::take(&mut slot, &mut scan, &allow);
+            let before = held();
+            rever_scope::fence::add_scan_tab(58_301);
+            let during = held();
+            slot.take().unwrap().release(&allow);
+            rever_scope::scope::clear_scope();
+            (before, during, held())
+        };
+        let watching = |target: &str| ScanRun::api_scan(target, 5);
+        let public = "https://watched.example.test/";
+        let destructive = Some(FenceReason::DestructivePath);
+        assert_eq!(holds(watching(public)), (None, destructive, None));
+        for scan in [
+            watching("http://127.0.0.1:8099/"),
+            ScanRun::new(public, 5, "full"),
+        ] {
+            assert_eq!(holds(scan), (None, None, None));
+        }
     }
 
     /// The scope closes again at the end of a scan, unless the user saved an empty one while

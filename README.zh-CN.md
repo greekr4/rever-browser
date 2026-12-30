@@ -51,7 +51,7 @@ Rever 内置的智能体聊天可以运行 Claude Code，也可以运行 Codex �
 
 <a href="./docs/media/readme/api-scan.png"><img src="./docs/media/readme/api-scan.gif" alt="Rever 在维基百科上运行 API Scan：五个智能体并排浏览页面，活动日志记录它们的点击，顶部显示页面数和接口数。" width="800" /></a>
 
-五个智能体浏览了维基百科，找到了 `GET /w/api.php` 和 `GET /w/rest.php/v1/search/title`，页面预览来自 `GET /api/rest_v1/page/summary/<标题>`。扫描时安全限制（safety fence）已开启，因此会修改数据的请求只记录、没有发送。
+五个智能体浏览了维基百科，找到了 `GET /w/api.php` 和 `GET /w/rest.php/v1/search/title`，页面预览来自 `GET /api/rest_v1/page/summary/<标题>`。扫描时安全限制（safety fence）已开启，因此写入类请求只记录、没有发送。
 
 ### 扫描结束后能得到什么？
 

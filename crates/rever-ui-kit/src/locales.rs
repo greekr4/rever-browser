@@ -11,6 +11,11 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "{n} script(s) that no page of the scan loaded were not read. A scan reads {max} of them at most.",
         "스캔이 연 페이지에서 불러오지 않은 스크립트 {n}개는 읽지 않았습니다. 스캔은 이런 스크립트를 최대 {max}개까지 읽습니다.",
     ),
+    (
+        "apiScan.map.readsLikeDeletion",
+        "a link on {page} that reads like a deletion",
+        "{page}에 있는 삭제로 읽히는 링크",
+    ),
     ("apiScan.sent.address", "Address", "주소"),
     (
         "apiScan.sent.beacons",

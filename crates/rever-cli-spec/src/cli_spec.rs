@@ -480,6 +480,9 @@ pub struct CapturedCall {
     pub resource_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
+    /// The app held it and answered 204 itself. The site never saw it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1104,6 +1107,32 @@ const PART_VERBS: &[&str] = &[
 /// The verbs that take a thing away, and that say so only beside one: `/clear`, `/orders/empty`.
 const TAKING_VERBS: &[&str] = &["clear", "empty", "erase"];
 
+/// The verbs that take something away wherever a query gives an order ([`order_in_query`]). So do
+/// `del` and `drop`, but these are other things too: a place, a word of Spanish, a lower price.
+const ORDERS: &[&str] = &[
+    "cancel",
+    "deactivate",
+    "delete",
+    "destroy",
+    "purge",
+    "remove",
+    "unsubscribe",
+    "withdraw",
+];
+
+/// The last word of the names of a query whose value orders nothing: somebody typed it, or it is a
+/// state.
+const NO_ORDER: &[&str] = &[
+    "keyword", "name", "q", "query", "reason", "s", "search", "state", "status", "tab", "term",
+    "text", "title",
+];
+
+/// The last word of the names of a query whose value is an operation.
+const OPERATIONS: &[&str] = &[
+    "act", "action", "cmd", "command", "do", "func", "method", "mode", "op", "proc", "r", "route",
+    "task",
+];
+
 /// Sign-out and mark-as-read spellings that split into more than one word.
 const CHANGE_PHRASES: &[&str] = &[
     "sign-out",
@@ -1343,8 +1372,52 @@ pub fn operation_takes_a_thing_away(name: &str) -> bool {
     takes_a_thing_away(name)
 }
 
+/// The verb by which `pair`, one `name=value` of a query, orders to take something away, as the
+/// pages of older sites do: `mode=del`, `act=comment_del_ok`, `do=clear_cart`, `remove_item=7`. A
+/// state (`status=cancelled`), a field (`deleted_at=is.null`), a search (`q=cancel`) and what is
+/// switched off (`del_yn=N`) order nothing.
+pub fn order_in_query(pair: &str) -> Option<&'static str> {
+    let (name, value) = form_urlencoded::parse(pair.as_bytes()).next()?;
+    let (named, said) = (words_of(&name), words_of(&value));
+    let kind = named.last().map_or("", String::as_str);
+    // `?q=node/7/delete` is a page of Drupal, and `?s=/cart/delete` one of ThinkPHP.
+    let route = value.contains('/') && !value.contains(' ');
+    let runs = route || value.trim_start().starts_with("mutation");
+    let off = ["false", "is.null", "n", "no", "null"];
+    if NO_ORDER.contains(&kind) && !runs || off.contains(&&*value.to_ascii_lowercase()) {
+        return None;
+    }
+    let one_of = |verbs: &[&'static str], word: &str| verbs.iter().copied().find(|v| *v == word);
+    let order = |word: &String| {
+        let joined = joined_change(word).and_then(|verb| one_of(ORDERS, verb));
+        joined.or_else(|| one_of(ORDERS, word))
+    };
+    let operation = || {
+        let names_one = OPERATIONS.contains(&kind);
+        let mut words = said.iter().filter(|_| names_one);
+        words.find_map(|word| one_of(&["del", "drop"], word))
+    };
+    // `DEL` is an airport, and between spaces or hyphens it is Spanish: `costa-del-sol`.
+    let mut parts = value.split(['_', '/', '.']);
+    let del = || parts.any(|part| part == "del").then_some("del");
+    let of_name = || {
+        // `cancel_url` is a field, `is_delete` a state and `del_yn=` a filter left open. `&delete`
+        // says it alone.
+        let first = named.first()?;
+        let no_order = kind == "url" || first == "is" || value.is_empty() && pair.contains('=');
+        let verb = || named.iter().find_map(order).or(one_of(&["del"], first));
+        (!no_order).then(verb).flatten()
+    };
+    taken_in(&name)
+        .or_else(|| taken_in(&value))
+        .or_else(|| said.iter().find_map(order))
+        .or_else(operation)
+        .or_else(del)
+        .or_else(of_name)
+}
+
 /// The [`TAKING_VERBS`] verb in a name of `text` that takes a thing away ([`TAKEN_RE`]).
-fn taken_in(text: &str) -> Option<&'static str> {
+pub fn taken_in(text: &str) -> Option<&'static str> {
     names_in(text).find_map(|name| {
         let name = words_of(name).concat();
         let mut verbs = TAKING_VERBS.iter().copied();
@@ -2442,7 +2515,9 @@ fn absorb(cluster: &mut Cluster, call: &CapturedCall, url: &Url, path_values: &[
     cluster.count += 1;
     cluster.kind = cluster.kind.max(call.kind);
     cluster.answers |= !call.kind.is_open_ended();
-    cluster.last_status = call.status.unwrap_or(cluster.last_status);
+    if !call.held || cluster.last_status == 0 {
+        cluster.last_status = call.status.unwrap_or(cluster.last_status);
+    }
     cluster.ids.push(call.request_id.clone());
     if looks_json(call) {
         cluster.is_json = true;
@@ -7631,6 +7706,24 @@ mod tests {
         assert_eq!(
             data.commands[0].desc,
             "Observed GET 4 time(s), last status 404."
+        );
+    }
+
+    #[test]
+    fn a_held_call_gives_the_last_status_only_when_the_site_gave_none() {
+        let answered = |id: &str, status| CapturedCall {
+            status: Some(status),
+            held: status == 204,
+            ..call(id, "https://t.example/s")
+        };
+        let (sent, held) = (|id| answered(id, 200), |id| answered(id, 204));
+        let last = |calls: &[CapturedCall]| compile(calls).commands[0].desc.clone();
+        let of_the_site = "Observed GET 2 time(s), last status 200.";
+        assert_eq!(last(&[sent("s"), held("h")]), of_the_site);
+        assert_eq!(last(&[held("h"), sent("s")]), of_the_site);
+        assert_eq!(
+            last(&[held("h")]),
+            "Observed GET 1 time(s), last status 204."
         );
     }
 

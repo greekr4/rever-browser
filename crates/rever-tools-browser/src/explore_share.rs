@@ -640,7 +640,7 @@ impl ExploreShare {
     /// download]`, and a script of it took over the submit of its `forms`, each as `[method,
     /// action]`. Its language is `lang`, and `opens` are the refs of what only opens something
     /// ([`Control::opens`]).
-    pub(crate) fn saw_links(&self, tab: usize, page: &str, seen: &Value) {
+    pub fn saw_links(&self, tab: usize, page: &str, seen: &Value) {
         let mut guard = self.lock();
         let Some(shared) = guard.as_mut() else {
             return;

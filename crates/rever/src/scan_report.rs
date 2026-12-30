@@ -13,7 +13,7 @@ use std::panic::{UnwindSafe, catch_unwind};
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
-use rever_analysis::endpoint_template::{fold_item_codes, fold_placeholders, template_path};
+use rever_analysis::endpoint_template::{fold_items, fold_placeholders, template_path};
 use rever_analysis::endpoints::site_of;
 use rever_analysis::operation::Operations;
 use rever_analysis::source_scan::{
@@ -1687,14 +1687,26 @@ pub(crate) fn load_rows(
 }
 
 /// The `links` (each with its page) that no tab of the scan opened, for the list of endpoints
-/// beside the rows `listed`. `place` says what a link is, with `{page}` for its page. One that
-/// `captured` has was asked for.
+/// beside the rows `listed`. `place` says what a link is, with `{page}` for its page, and `shown`
+/// gives its path there. One that `captured` has was asked for, unless the app held it.
 pub(crate) fn link_rows(
     links: &[(&str, &str)],
     place: &str,
+    shown: fn(&url::Url) -> String,
     captured: &[StoredRequest],
     listed: &[EndpointRow],
 ) -> Vec<EndpointRow> {
+    if links.is_empty() {
+        return Vec::new();
+    }
+    let asked = |row: &StoredRequest| {
+        let status = row
+            .status
+            .filter(|_| row.method == "GET" && !row.kept_back())?;
+        let url = url::Url::parse(&row.url).ok()?;
+        Some((url.origin(), shown(&url), status))
+    };
+    let asked: Vec<_> = captured.iter().filter_map(asked).collect();
     // The rows have `:id` or `{id0}` where the address has the name of an item.
     let slotted = |path: &str| -> String {
         let slot = |part: &str| part.starts_with([':', '{']);
@@ -1703,7 +1715,9 @@ pub(crate) fn link_rows(
             .map(|part| if slot(part) { ":id" } else { part });
         parts.collect::<Vec<_>>().join("/")
     };
+    let masked = |path: &str| scrub(&path.replace("%40", "@"));
     let mut rows: Vec<EndpointRow> = Vec::new();
+    let mut known = HashSet::new();
     for (link, page) in links {
         let Ok(url) = url::Url::parse(link) else {
             continue;
@@ -1712,28 +1726,26 @@ pub(crate) fn link_rows(
             origin: url.origin().ascii_serialization(),
             ..ApiEndpoint::default()
         });
-        let fold = |url: &url::Url| {
-            let folded = template_path(url.path());
-            fold_item_codes(&folded).unwrap_or(folded)
-        };
-        let path = fold(&url);
+        let path = shown(&url);
         let same = |row: &EndpointRow| {
             row.host == host && row.method == "GET" && slotted(&row.path) == path
         };
-        if listed.iter().chain(&rows).any(same) {
+        if listed.iter().any(same) || !known.insert((host.clone(), path.clone())) {
             continue;
         }
-        let asked = captured.iter().filter(|row| {
-            let row_url = url::Url::parse(&row.url);
-            row.method == "GET"
-                && row_url.is_ok_and(|row| row.origin() == url.origin() && fold(&row) == path)
-        });
-        let statuses: Vec<u16> = asked.filter_map(|row| row.status).collect();
+        let asked = asked
+            .iter()
+            .filter(|(origin, asked, _)| *origin == url.origin() && *asked == path);
+        let statuses: Vec<u16> = asked.map(|(.., status)| *status).collect();
         let named_in = place.replace("{page}", &page_path(page));
         rows.push(EndpointRow {
             host,
             method: "GET".to_owned(),
-            path,
+            // The address of a person can be a part of it. What `takes_row` adds is masked.
+            path: match path.split_once('?') {
+                Some((path, pair)) => format!("{}?{pair}", masked(path)),
+                None => masked(&path),
+            },
             calls: statuses.len(),
             named_in: statuses.is_empty().then_some(named_in),
             statuses: BTreeSet::from_iter(statuses).into_iter().collect(),
@@ -1741,6 +1753,29 @@ pub(crate) fn link_rows(
         });
     }
     rows
+}
+
+/// The path of `url` in the list of endpoints, with `:id` for the name of an item.
+pub(crate) fn path_row(url: &url::Url) -> String {
+    fold_items(url.path())
+}
+
+/// [`path_row`] of a link that reads like it takes something away, with what says so in its query:
+/// `/list.php?mode=del`, `/cart?remove_item`. Without that the row would be the page itself. Of a
+/// value that the report masks only the word is shown: `/login?return=…delete`.
+pub(crate) fn takes_row(url: &url::Url) -> String {
+    let path = path_row(url);
+    let Some((pair, word)) = rever_scope::fence::taken_by(url) else {
+        return path;
+    };
+    let name = pair.split('=').next().unwrap_or(pair);
+    if name.to_lowercase().contains(&word) {
+        format!("{path}?{}", scrub(name))
+    } else if scrub(pair) == pair {
+        format!("{path}?{pair}")
+    } else {
+        format!("{path}?{}=…{word}", scrub(name))
+    }
 }
 
 /// What `pass` finds, or nothing when it panics: it reads scripts nobody trusts, and it
@@ -5444,6 +5479,8 @@ send('/api/orders/latest', init);";
                 ("https://a.test/account/7/SignOut?x=1", home),
                 ("https://a.test/logoff", home),
                 ("https://a.test/may.csv", home),
+                // What a deletion has in its query says nothing here.
+                ("https://a.test/account/7/SignOut?cancel_url=/home", home),
             ];
             let captured = [StoredRequest {
                 method: "GET".to_owned(),
@@ -5452,7 +5489,7 @@ send('/api/orders/latest', init);";
                 ..StoredRequest::default()
             }];
             let place = Lang::En.t("apiScan.map.endsSession");
-            let rows = link_rows(&links, place, &captured, &listed);
+            let rows = link_rows(&links, place, path_row, &captured, &listed);
             let shown = rows
                 .iter()
                 .map(|row| (&*row.path, row.calls, row.named_in.as_deref()));
@@ -5467,6 +5504,65 @@ send('/api/orders/latest', init);";
                     ("/may.csv", 1, None)
                 ]
             );
+        }
+
+        /// What only the query says is in the row, also beside the page of that path.
+        #[test]
+        fn a_link_that_reads_like_a_deletion_is_listed_with_what_says_so() {
+            let listed = [EndpointRow {
+                host: "a.test".to_owned(),
+                method: "GET".to_owned(),
+                path: "/cart".to_owned(),
+                ..EndpointRow::default()
+            }];
+            let page = "https://a.test/cart";
+            let links = [
+                "https://a.test/cart/7/clear",
+                "https://a.test/cart?lang=en&remove_item=7",
+                "https://a.test/list.php?mode=del&id=7",
+                "https://a.test/list.php?mode=del&id=8",
+                "https://a.test/list.php?mode=cancel&id=7",
+                "https://a.test/login?return=%2Faccount%2Fdelete",
+                "https://a.test/booking/cancel/Tq7LmZ0xVb3KdR9w",
+                "https://a.test/newsletter/unsubscribe/jane@example.com",
+                "https://a.test/newsletter/remove/jane%40example.com",
+            ]
+            .map(|link| (link, page));
+            // The site answered pages of these paths. The app held what would have deleted.
+            let hook = format!("{}7", rever_core::traffic::HOOK_ID);
+            let answered = [page, "https://a.test/list.php?id=7"].map(|url| (url, "7"));
+            let held = [links[0].0, links[2].0].map(|url| (url, &*hook));
+            let captured = [answered, held].concat().into_iter();
+            let captured: Vec<StoredRequest> = captured
+                .map(|(url, id)| StoredRequest {
+                    request_id: id.to_owned(),
+                    method: "GET".to_owned(),
+                    url: url.to_owned(),
+                    status: Some(if id == "7" { 200 } else { 204 }),
+                    ..StoredRequest::default()
+                })
+                .collect();
+            assert!(captured[2].kept_back());
+            let place = Lang::En.t("apiScan.map.readsLikeDeletion");
+            let rows = link_rows(&links, place, takes_row, &captured, &listed);
+            let paths: Vec<&str> = rows.iter().map(|row| &*row.path).collect();
+            let (others, of_jane) = paths.split_at(paths.len() - 2);
+            assert_eq!(
+                others,
+                [
+                    "/cart/:id/clear",
+                    "/cart?remove_item",
+                    "/list.php?mode=del",
+                    "/list.php?mode=cancel",
+                    "/login?return=…delete",
+                    "/booking/cancel/:id",
+                ]
+            );
+            let shown = |path: &&str| path.starts_with("/newsletter/") && !path.contains("jane");
+            assert!(of_jane.iter().all(shown), "{of_jane:?}");
+            assert!(rows.iter().all(|row| row.calls == 0));
+            let said = Some("a link on /cart that reads like a deletion");
+            assert!(rows.iter().all(|row| row.named_in.as_deref() == said));
         }
 
         #[test]
