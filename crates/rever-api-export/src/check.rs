@@ -1142,7 +1142,7 @@ mod tests {
                 get("update", "/api/items/update"),
                 get("create", "/portfolio/create"),
                 get("deleteuser", "/deleteuser"),
-                get("clear", "/notifications/clear"),
+                get("clear", "/weather/clear"),
                 get("archive", "/items/archive"),
                 endpoint("post", "POST", "/items"),
                 with("given", "/items", "headers", optional("x-method-override")),

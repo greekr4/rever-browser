@@ -1973,6 +1973,7 @@ fn a_parameter_that_names_a_screen_makes_a_page_of_its_own() {
         "page=teams&sort=a",
         "menuNo=200100",
         "menuNo=200200",
+        "page=cart&view=clear",
     ] {
         assert!(
             scan.queue_new_page(&page(&format!("index.php?{query}"))),
@@ -1985,6 +1986,8 @@ fn a_parameter_that_names_a_screen_makes_a_page_of_its_own() {
         "menuNo=200100",
         "page=delete&id=7",
         "act=del&id=7",
+        "action=clear_cart",
+        "emptyTrash=1",
     ] {
         assert!(
             !scan.queue_new_page(&page(&format!("index.php?{query}"))),

@@ -6986,6 +6986,7 @@ dependencies = [
  "percent-encoding",
  "psl",
  "regex",
+ "rever-cli-spec",
  "rever-core",
  "rever-tool-profile",
  "serde",

@@ -18,6 +18,7 @@ use rever_analysis::source_scan::SourceEndpoint;
 use rever_chat_core::acp_permission::{RequestPermissionOutcome, RequestPermissionResponse};
 use rever_chat_core::format_error::{TurnTrouble, turn_trouble};
 use rever_chat_core::provider_notice::Refusal;
+use rever_cli_spec::cli_spec::takes_a_thing_away;
 use rever_core::call_kind::call_kind;
 use rever_core::traffic::{SCAN_ENTRIES, StoredRequest, TrafficStore};
 use rever_scope::fence::is_loopback_host;
@@ -409,8 +410,8 @@ fn is_for_visitors(link: &str) -> bool {
     NAMES.contains(&name.as_str())
 }
 
-/// Whether the address `link` says in its query that it deletes something: a page of an older site
-/// does that at once, `list.php?action=delete&id=7`.
+/// Whether the address `link` says in its query that it deletes something or clears a thing: a page
+/// of an older site does that at once, `list.php?action=delete&id=7`, `ajax.php?do=clear_cart`.
 fn takes_something_away(link: &str) -> bool {
     const WORDS: [&str; 8] = [
         "cancel",
@@ -426,10 +427,12 @@ fn takes_something_away(link: &str) -> bool {
         return false;
     };
     let mut values = url.query_pairs().map(|(_, value)| value.to_lowercase());
-    values.any(|value| {
-        let mut words = value.split(|c: char| !c.is_alphanumeric());
-        words.any(|word| WORDS.contains(&word))
-    })
+    let clears = |query| takes_a_thing_away(&format!("?{query}"));
+    url.query().is_some_and(clears)
+        || values.any(|value| {
+            let mut words = value.split(|c: char| !c.is_alphanumeric());
+            words.any(|word| WORDS.contains(&word))
+        })
 }
 
 /// The shape of a page without the names of its query, but for what names its screen. `None` when
@@ -1476,6 +1479,8 @@ pub struct ScanRun {
     start: std::cell::RefCell<start_page::StartPage>,
     /// What a search for paths sent before this scan ([`Self::leave_out_searches`]), by the ids.
     pub(crate) searched_before: Arc<std::collections::HashSet<String>>,
+    /// What sessions sent, those of the scans before this one too.
+    pub(crate) session_calls: Arc<book::SessionCalls>,
     /// The one-line tool signatures the app adds to every prompt ([`tool_cards`]).
     tool_cards: String,
     /// The number of each page's tab, once the app opened it. A tab keeps its number
@@ -1775,6 +1780,7 @@ impl ScanRun {
             held_pages: Vec::new(),
             start: Default::default(),
             searched_before: Default::default(),
+            session_calls: Default::default(),
             tool_cards: String::new(),
             tab_of: Default::default(),
             closed_tabs: Default::default(),
@@ -5859,6 +5865,7 @@ impl ScanRun {
         for request in captured {
             self.note_own_host(request.tab_id, &request.url);
         }
+        let captured = &*self.without_tried(captured);
         let site = self.site();
         self.note_closed_pages();
         let mut endpoints = api_endpoints(captured, &site, usize::MAX);

@@ -6,7 +6,8 @@
 //! to the sessions in parts: each call to one session, neighbours together, and a call that
 //! turns up later to the next one.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use rever_analysis::endpoint_template::fold_items;
 use rever_analysis::operation::operation_of;
 use rever_analysis::source_scan::UNKNOWN_METHOD;
 use rever_analysis::unread::is_key;
-use rever_core::traffic::{StoredRequest, only_missing};
+use rever_core::traffic::{SCAN_ENTRIES, StoredRequest, only_missing};
 use rever_scope::scope::port_key;
 use rever_tools_api::sent::SEEN_IN_PAGE;
 use rever_tools_redteam::weakness::{is_just, is_one_of, is_screen, means, takes_many};
@@ -200,6 +201,22 @@ pub(super) struct Book {
     /// The calls of the site once all its pages were open. What is captured after that a
     /// session made itself, and it looks at what it finds.
     all: Option<HashSet<Key>>,
+}
+
+/// The requests that the sessions of all scans of this app sent from their tabs, by their ids and
+/// the oldest first: a scan finds those of the one before it in the capture.
+#[derive(Default)]
+pub(crate) struct SessionCalls(Mutex<VecDeque<String>>);
+
+impl SessionCalls {
+    fn note(&self, id: &str) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // The capture holds no more requests.
+        if kept.len() == SCAN_ENTRIES {
+            kept.pop_front();
+        }
+        kept.push_back(id.to_owned());
+    }
 }
 
 /// The key of a call with the items of `site`, which can be known later than the call.
@@ -947,9 +964,56 @@ impl ScanRun {
     /// does not have and an item that a session made are no calls of the site.
     pub fn note_own_call(&mut self, slot: Option<usize>, request: &StoredRequest) {
         let since = slot.and_then(|slot| self.book.worked.get(&slot));
-        if since.is_some_and(|since| request.started_at >= *since) {
-            self.book.own.insert(request.request_id.clone());
+        if since.is_some_and(|since| request.started_at >= *since)
+            && self.book.own.insert(request.request_id.clone())
+        {
+            self.session_calls.note(&request.request_id);
         }
+    }
+
+    /// `captured` without the methods that a session of this scan or of an earlier one only tried:
+    /// the site refused them (405 or 501), and what no session sent got an answer at the address,
+    /// with other methods only. What a page sent stays, since a firewall refuses calls of the site
+    /// like that. So does what a form or a script names: a page sends it when a session clicks.
+    pub(super) fn without_tried<'a>(
+        &self,
+        captured: &'a [CapturedRequest],
+    ) -> Cow<'a, [CapturedRequest]> {
+        let sent = self.session_calls.0.lock();
+        let sent = sent.unwrap_or_else(PoisonError::into_inner);
+        let sent: HashSet<&str> = sent.iter().map(String::as_str).collect();
+        let by_session = |row: &CapturedRequest| sent.contains(row.request_id.as_str());
+        let refused = |row: &CapturedRequest| matches!(row.status, Some(405 | 501));
+        if !captured.iter().any(|row| refused(row) && by_session(row)) {
+            return Cow::Borrowed(captured);
+        }
+        let key = |method: &str, url: &str| key_of(method, url, &self.book.site);
+        // `key_of` has all hosts of a public site as one.
+        let address = |row: &CapturedRequest| {
+            let host = url::Url::parse(&row.url).ok();
+            let host = host.map(|url| url[..url::Position::BeforePath].to_owned());
+            (host, key(&row.method, &row.url).1)
+        };
+        let mut of_site: HashSet<Key> = HashSet::new();
+        let mut answered = HashSet::new();
+        for row in captured.iter().filter(|row| !by_session(row)) {
+            of_site.insert(key(&row.method, &row.url));
+            if !refused(row) && row.status.is_some_and(|status| status != 404) {
+                answered.insert(address(row));
+            }
+        }
+        for call in &self.book.site.named {
+            if matches!(call.by, NamedBy::Form { .. } | NamedBy::Script) {
+                of_site.insert(key(&call.method, &call.url));
+            }
+        }
+        let tried = |row: &&CapturedRequest| {
+            refused(row)
+                && by_session(row)
+                && answered.contains(&address(row))
+                && !of_site.contains(&key(&row.method, &row.url))
+        };
+        captured.iter().filter(|row| !tried(row)).cloned().collect()
     }
 
     /// Whether a session of the scan has this call (`METHOD URL`), or had it.
@@ -1446,7 +1510,8 @@ impl ScanRun {
         self.follow_hosts(captured);
         self.queue_second_user(captured);
         let by_session = |id: &String| self.book.own.contains(id) || self.book.aside.contains(id);
-        let of_pages = captured.iter().filter(|row| !by_session(&row.request_id));
+        let kept = self.without_tried(captured);
+        let of_pages = kept.iter().filter(|row| !by_session(&row.request_id));
         let of_pages: Vec<CapturedRequest> = of_pages.cloned().collect();
         let mut all = site_calls(&of_pages, &self.site(), &self.book.site, &self.book.later);
         self.hear_of_fields(&all);
@@ -2164,8 +2229,6 @@ impl ScanRun {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
-
     use rever_core::traffic::StoredRequest;
 
     use super::super::probes::Probe;
@@ -2324,6 +2387,156 @@ mod tests {
         scan.add_screens(&mut checked, &captured);
         let checked = scan.one_of_each(checked);
         assert_eq!(checked.len(), 2, "{checked:?}");
+    }
+
+    /// A firewall and a wrong state refuse a call of a page with a 405 too. Only the sender tells
+    /// it from what a session tried, in this scan (`own`) or in the one before it.
+    #[test]
+    fn a_method_that_a_session_only_tried_is_no_call_and_one_that_a_page_sent_is() {
+        let row = |id: &str, method: &str, path: &str, status: u16| {
+            let mut row = call(id, method, path);
+            row.status = Some(status);
+            row
+        };
+        let mut captured = vec![
+            row("p1", "GET", "api/orders", 200),
+            row("p2", "POST", "api/orders", 405),
+            row("p3", "GET", "api.php?do=list", 200),
+            row("p4", "POST", "api.php?do=save", 405),
+            // A script has it as `? /api/parts`.
+            row("p5", "GET", "api/parts", 200),
+            row("p6", "PUT", "api/parts", 405),
+            row("s1", "DELETE", "api/parts", 405),
+            row("s2", "PATCH", "api/orders", 501),
+            // One address for a call of the site, and two by what stands in them.
+            row("p7", "GET", "api/guide/7", 200),
+            row("s3", "PUT", "api/guide/%7Bid%7D", 405),
+            // Nobody but a session saw that something is there.
+            row("s4", "GET", "api/found", 200),
+            row("s5", "DELETE", "api/found", 405),
+            row("s6", "POST", "api/alone", 405),
+            row("p11", "GET", "api/gone", 404),
+            row("s13", "DELETE", "api/gone", 405),
+            // The site took it, or said who may.
+            row("s7", "PUT", "api/orders", 403),
+            // A page used the method here itself, with another query or without luck.
+            row("s8", "GET", "api.php?keep=1", 405),
+            row("s9", "PUT", "api/parts?force=1", 405),
+            // A session clicked, and the page sent what its form and its script name.
+            row("p10", "GET", "login", 200),
+            row("s10", "POST", "login", 405),
+            row("s11", "PUT", "login", 405),
+        ];
+        for (id, method, port, status) in [
+            ("p8", "GET", 3000, 200),
+            ("p9", "POST", 3000, 405),
+            // Nobody but this one was at the address.
+            ("s12", "PUT", 3001, 405),
+        ] {
+            let mut other_port = row(id, method, "", status);
+            other_port.url = format!("http://127.0.0.1:{port}/api/seats");
+            other_port.initiator = port_key(LAB);
+            captured.push(other_port);
+        }
+        let form = NamedBy::Form {
+            fields: vec!["name".to_owned()],
+            odd: String::new(),
+        };
+        let of_site = vec![
+            named(UNKNOWN_METHOD, "api/parts", NamedBy::Script),
+            named("POST", "login", form),
+            named("PUT", "login", NamedBy::Script),
+        ];
+        let of_session = captured.iter().map(|row| row.request_id.clone());
+        let of_session: Vec<String> = of_session.filter(|id| id.starts_with('s')).collect();
+        for this_scan in [false, true] {
+            let mut row = Row::with(
+                None,
+                vec![LAB.to_owned()],
+                captured.clone(),
+                of_site.clone(),
+            );
+            for id in &of_session {
+                row.scan.session_calls.note(id);
+                if this_scan {
+                    row.scan.book.own.insert(id.clone());
+                }
+            }
+            for _ in 0..12 {
+                row.pump();
+            }
+            let prompts = row.prompts.concat();
+            let checked = row.scan.probe_plan.iter();
+            let checked: Vec<&str> = checked.map(|plan| plan.endpoint.as_str()).collect();
+            for line in [
+                "POST /api/orders (요청 p2, HTTP 405)",
+                "POST /api.php?do=save (요청 p4, HTTP 405)",
+                "PUT /api/parts (요청 p6, HTTP 405)",
+                "POST /api/seats (요청 p9, HTTP 405)",
+            ] {
+                assert!(prompts.contains(line), "{line}: {prompts}");
+                let (call, _) = line.split_once(" (").unwrap();
+                let (method, path) = call.split_once(" /").unwrap();
+                let there = |it: &&str| it.starts_with(method) && it.ends_with(path);
+                assert!(checked.iter().any(there), "{call}: {checked:?}");
+            }
+            for tried in ["s1", "s2", "s3"] {
+                assert!(!prompts.contains(&format!("요청 {tried},")), "{prompts}");
+            }
+            for tried in ["DELETE /api/parts", "PATCH /api/orders", "PUT /api/guide"] {
+                let (method, path) = tried.split_once(" /").unwrap();
+                let there = |it: &&str| it.starts_with(method) && it.contains(path);
+                assert!(!checked.iter().any(there), "{tried}: {checked:?}");
+            }
+            for kept in ["s4", "s5", "s6", "s7", "s10", "s11", "s12", "s13"] {
+                let in_list = prompts.contains(&format!("요청 {kept},"));
+                assert_eq!(in_list, !this_scan, "{kept}: {prompts}");
+            }
+            for kept in [
+                "DELETE http://127.0.0.1:8099/api/found",
+                "DELETE http://127.0.0.1:8099/api/gone",
+                "PUT http://127.0.0.1:8099/api/orders",
+                "GET http://127.0.0.1:8099/api.php?keep=1",
+                "PUT http://127.0.0.1:8099/api/parts?force=1",
+                "POST http://127.0.0.1:8099/login",
+                "PUT http://127.0.0.1:8099/login",
+                "PUT http://127.0.0.1:3001/api/seats",
+            ] {
+                assert!(checked.contains(&kept), "{kept}: {checked:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_of_another_host_of_the_site_makes_no_call_a_try() {
+        let at = |id: &str, method: &str, host: &str, status: u16| {
+            let mut row = call(id, method, "");
+            row.url = format!("https://{host}.example.com/orders");
+            row.status = Some(status);
+            row
+        };
+        let captured = [
+            at("p1", "GET", "api", 200),
+            at("s1", "POST", "app", 405),
+            at("s2", "POST", "api", 405),
+        ];
+        let scan = ScanRun::new("https://www.example.com/", 4, "full");
+        for id in ["s1", "s2"] {
+            scan.session_calls.note(id);
+        }
+        let kept = scan.without_tried(&captured);
+        let kept: Vec<&str> = kept.iter().map(|row| row.request_id.as_str()).collect();
+        assert_eq!(kept, ["p1", "s1"]);
+    }
+
+    #[test]
+    fn the_calls_of_sessions_are_kept_as_long_as_the_capture_can_hold_them() {
+        let calls = SessionCalls::default();
+        for n in 0..=SCAN_ENTRIES {
+            calls.note(&n.to_string());
+        }
+        let kept = calls.0.lock().unwrap();
+        assert_eq!((kept.len(), kept[0].as_str()), (SCAN_ENTRIES, "1"));
     }
 
     /// A session that used up its tools leaves calls behind. They go to one more, and what that
@@ -4522,6 +4735,9 @@ mod tests {
             .note_own_call(Some(worked + 9), &sent("other", u64::MAX));
         row.scan.note_own_call(None, &sent("none", u64::MAX));
         assert_eq!(row.scan.book.own, HashSet::from(["test".to_owned()]));
+        row.scan
+            .note_own_call(Some(worked), &sent("test", u64::MAX));
+        assert_eq!(*row.scan.session_calls.0.lock().unwrap(), ["test"]);
 
         let answer = r#"TRIED [
             {"call":"POST /api/two/7","held":["csrf"]},

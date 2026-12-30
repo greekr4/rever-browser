@@ -598,8 +598,9 @@ const CHANGES: &[&str] = &[
     "unauth",
 ];
 
-/// More words that can name a change. Each of them names reads too, so an export does not
-/// count them. A check does, since it sends on its own ([`effect_of`]).
+/// More words that can name a change. Each of them names reads too, so an export counts some of
+/// them beside a thing ([`PART_VERBS`]) and the others not. A check counts all of them, since it
+/// sends on its own ([`effect_of`]).
 const MAY_CHANGE: &[&str] = &[
     "clear",
     "archive",
@@ -773,13 +774,35 @@ static ENDING_RE: LazyLock<Regex> = LazyLock::new(|| {
         r"|ad[oa]s?|at[aeio]|amentos?|acao|acoes|aci(?:on(?:es)?)?|azion[ei])$",
     ))
 });
+/// Names of things that a verb beside them changes, each also with an `s`.
+const THINGS: &str = "account|basket|cart|comment|customer|file|item|member|order|password\
+    |product|profile|session|trash|user|wishlist";
+/// More of them, for a verb that is a part of a path ([`verb_beside_a_thing`]) or that takes them
+/// away ([`taken_in`]).
+const MORE_THINGS: &str = "alert|cache|conversation|device|draft|favou?rite|message\
+    |notification|playlist|queue|task|todo|watchlist";
 /// The things that a [`PAIR_VERBS`] verb changes when they follow it to the end of a word, as in
 /// `clearcartitems` and `additemtocart`. Behind `createuserid` and `resetpasswordtoken` stands a
 /// field.
-static THINGS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    fixed_regex(concat!(
-        r"^(?:(?:to)?(?:account|bag|basket|cart|comment|customer|file|item|member|order|password",
-        r"|product|profile|session|trash|user|wishlist)s?)+$",
+static THINGS_RE: LazyLock<Regex> =
+    LazyLock::new(|| fixed_regex(&format!(r"^(?:(?:to)?(?:bag|{THINGS})s?)+$")));
+/// The end of a part of a path that names a thing ([`verb_beside_a_thing`]), its words with a `-`
+/// between them: `shopping-cart`, `shoppingcart`, `search-history`. Other words end like the last
+/// four (`catalog`, `cabin`), and `/bags/clear` has the clear bags of a shop.
+static NAMED_THING_RE: LazyLock<Regex> = LazyLock::new(|| {
+    fixed_regex(&format!(
+        "(?:{THINGS}|{MORE_THINGS})s?$|(?:history|inbox|recyclebin|trashbin)$\
+         |(?:^|-)(?:bag|bin|chats?|logs?)$",
+    ))
+});
+/// A name without its separators that takes a thing away ([`TAKING_VERBS`]) and says nothing else:
+/// `clearhistory`, `cacheclear`. No bag, since in a shop `clear-bags` are goods, and no
+/// `cart-empty`, which is a state.
+static TAKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    let things =
+        format!("(?:(?:{THINGS}|{MORE_THINGS}|chat|log)s?|history|inbox|recyclebin|trashbin)+");
+    fixed_regex(&format!(
+        "^(?:clear|empty|erase)(?:all|shopping)?{things}$|^{things}(?:clear|erase)(?:all)?$",
     ))
 });
 /// What an earlier step of a macro fills in, as in `{{login}}` and `{{ found.id }}`.
@@ -1055,6 +1078,32 @@ const PAIR_VERBS: &[&str] = &[
     "update",
 ];
 
+/// The verbs that name a change as a part of a path of their own when the part beside them names a
+/// thing ([`verb_beside_a_thing`]): `/cart/clear`, `/users/{id0}/unblock`. Alone, or beside
+/// something else, the first ones name reads too: `/weather/clear`. The other [`MAY_CHANGE`] words
+/// do so beside a thing as well: `/items/archive` is a list, `/users/register` a form.
+const PART_VERBS: &[&str] = &[
+    "clear",
+    "empty",
+    "flush",
+    "wipe",
+    "unarchive",
+    "unassign",
+    "unban",
+    "unblock",
+    "unfavorite",
+    "unhide",
+    "unlink",
+    "unmark",
+    "unmute",
+    "unpin",
+    "unshare",
+    "unstar",
+];
+
+/// The verbs that take a thing away, and that say so only beside one: `/clear`, `/orders/empty`.
+const TAKING_VERBS: &[&str] = &["clear", "empty", "erase"];
+
 /// Sign-out and mark-as-read spellings that split into more than one word.
 const CHANGE_PHRASES: &[&str] = &[
     "sign-out",
@@ -1207,12 +1256,106 @@ fn verb_and_thing(word: &str) -> Option<&'static str> {
 /// [`verb_and_thing`] for two words next to each other in one name, as in `clear-cart`,
 /// `clear_cart` and `clearCart`. In `/clear/cart` and `clear=1&cart=7` they are two names.
 fn split_verb_and_thing(text: &str) -> Option<&'static str> {
-    let mut names = text.split(|c: char| !(c.is_ascii_alphanumeric() || "-_".contains(c)));
-    names.find_map(|name| {
+    names_in(text).find_map(|name| {
         let words = words_of(name);
         let mut pairs = words.windows(2);
         pairs.find_map(|pair| verb_and_thing(&pair.concat()))
     })
+}
+
+fn names_in(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || "-_".contains(c)))
+}
+
+/// The verb of `verbs` that is a part of `path` of its own right before or behind one that names a
+/// thing ([`NAMED_THING_RE`]), whatever their endings are: `/cart/clear`, `/clear/cart.json`. Slots
+/// and ids between the two do not count (`/cart/{id0}/clear`), and `clear-all` is `clear`.
+fn verb_beside_a_thing(path: &str, verbs: &[&'static str]) -> Option<&'static str> {
+    let path = decoded(path);
+    let mut sent = Vec::new();
+    // A `\` and dots are gone when the request goes out: `/cart/x/../clear` is `/cart/clear`.
+    for part in path.split(['/', '\\']) {
+        match part.trim_end_matches(['=', '&']) {
+            "." => {}
+            ".." => drop(sent.pop()),
+            _ => sent.push(stem_of(part)),
+        }
+    }
+    let parts: Vec<String> = sent
+        .into_iter()
+        .filter(|stem| !stem.is_empty() && !stem.contains('{') && id_ending(stem).is_none())
+        .map(|stem| words_of(stem).join("-"))
+        .collect();
+    parts.windows(2).find_map(|pair| {
+        let (verb, thing) = match verb_of(&pair[0], verbs) {
+            // `/collections/clear/products` are the clear ones of a shop.
+            Some(verb) if !pair[1].starts_with("product") => (verb, &pair[1]),
+            _ => (verb_of(&pair[1], verbs)?, &pair[0]),
+        };
+        NAMED_THING_RE.is_match(thing).then_some(verb)
+    })
+}
+
+/// The verb of `verbs` that `name` is: `clear`, `Clear-All`.
+fn verb_of(name: &str, verbs: &[&'static str]) -> Option<&'static str> {
+    let name = words_of(name).join("-");
+    let verb = name.strip_suffix("all").unwrap_or(&name);
+    let mut verbs = verbs.iter().copied();
+    verbs.find(|known| *known == verb.trim_end_matches('-'))
+}
+
+/// A part of a path without its ending: `clear` for `clear.json`.
+fn stem_of(part: &str) -> &str {
+    part.split(['.', ';', '=']).next().unwrap_or(part)
+}
+
+/// Whether `address`, a path with its query, takes something away by a verb that says so only
+/// beside a thing: `/clear-cart`, `/cart/clear`, `?action=emptyTrash`. The fence of a scan asks
+/// this and loses a page by a wrong yes, so `clear-cart-policy` is a text. A piece of a script is a
+/// file, whatever it is named (`EmptyCart.1a2b.js`), but `/cart/clear.js` clears the cart of a shop.
+pub fn takes_a_thing_away(address: &str) -> bool {
+    let (path, query) = address.split_once('?').unwrap_or((address, ""));
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let is_file = [".js", ".mjs", ".css", ".svg", ".map"]
+        .iter()
+        .any(|end| name.ends_with(end));
+    let of_path = || taken_in(path).or_else(|| verb_beside_a_thing(path, TAKING_VERBS));
+    taken_in(query).is_some()
+        || (!is_file || verb_of(stem_of(name), TAKING_VERBS).is_some()) && of_path().is_some()
+}
+
+/// [`takes_a_thing_away`] for the `name` of an operation, which is no page: other words can stand
+/// around the two, as in `cart.clear`, `clearMyCart` and `woocommerce_clear_cart`. Behind its thing
+/// `empty` is a state (`isCartEmpty`), but for a part of its own (`trash.empty`).
+pub fn operation_takes_a_thing_away(name: &str) -> bool {
+    let (mut verb, mut thing) = (false, false);
+    for part in names_in(name) {
+        for (at, word) in words_of(part).iter().enumerate() {
+            let takes = TAKING_VERBS.contains(&word.as_str());
+            let names = NAMED_THING_RE.is_match(word);
+            if verb && names || thing && takes && (word != "empty" || at == 0) {
+                return true;
+            }
+            (verb, thing) = (verb || takes, thing || names);
+        }
+    }
+    // `emptytrash`
+    takes_a_thing_away(name)
+}
+
+/// The [`TAKING_VERBS`] verb in a name of `text` that takes a thing away ([`TAKEN_RE`]).
+fn taken_in(text: &str) -> Option<&'static str> {
+    names_in(text).find_map(|name| {
+        let name = words_of(name).concat();
+        let mut verbs = TAKING_VERBS.iter().copied();
+        verbs.find(|verb| name.contains(verb) && TAKEN_RE.is_match(&name))
+    })
+}
+
+/// The verb that names a change in `path`, a query left aside, only because a thing is beside it.
+fn verb_of_a_thing(path: &str) -> Option<&'static str> {
+    let path = path.split('?').next().unwrap_or(path);
+    verb_beside_a_thing(path, PART_VERBS).or_else(|| taken_in(&decoded(path)))
 }
 
 /// The words of `text` in lower case, past camel case and separators.
@@ -1249,6 +1392,12 @@ fn change_in(text: &str) -> Option<&'static str> {
         let mut phrases = CHANGE_PHRASES.iter().copied();
         phrases.find(|phrase| joined.contains(phrase))
     })
+}
+
+/// The word in `path` that names a change: one that counts anywhere ([`change_in`]), or a verb that
+/// does beside a thing.
+fn change_in_path(path: &str) -> Option<&'static str> {
+    change_in(&decoded(path)).or_else(|| verb_of_a_thing(path))
 }
 
 pub fn secret_field(key: &str) -> bool {
@@ -1393,13 +1542,12 @@ fn changes_named(command: &CliCommand, given: &Record<String>) -> Vec<String> {
     let sent = given.iter().filter(|(_, value)| !value.is_empty());
     let flags = sent.map(|(name, value)| {
         let pair = format!("{name}={}", counted_at(&path, name, value, false));
-        (format!("--{name}"), pair)
+        (format!("--{name}"), act_in(&decoded(&pair)))
     });
+    let address = act_in(&decoded(&path)).or_else(|| verb_of_a_thing(&path));
     flags
-        .chain([("its address".to_owned(), path.clone())])
-        .filter_map(|(place, text)| {
-            act_in(&decoded(&text)).map(|word| format!("{place} holds \"{word}\""))
-        })
+        .chain([("its address".to_owned(), address)])
+        .filter_map(|(place, word)| Some(format!("{place} holds \"{}\"", word?)))
         .collect()
 }
 
@@ -2113,7 +2261,7 @@ fn add_kinds<K: AsRef<str>>(
 
 /// Whether a GET's path names a page that shows a form: its last segment is a page
 /// word (`create`, `create.json`) with no clear change behind it (`edit.delete`), no
-/// other segment holds a [`CHANGES`] word, and the call has no `query` name. A
+/// other segment names a change ([`change_in_path`]), and the call has no `query` name. A
 /// [`PLAIN_PAGE_WORDS`] word also needs no path parameter before it. `/cart/add/{id0}`,
 /// `/cart/{id0}/add` and `/wishlist/add?id=1` act. A page the router fetched can also end
 /// in a [`ROUTED_PAGE_WORDS`] word and have the [`PAGE_QUERY`] names.
@@ -2131,27 +2279,29 @@ fn page_path(path: &str, query: &[&str], routed: bool) -> bool {
     let bare = query.iter().all(|key| routed && page_query(key));
     let words = words_of(&decoded(last));
     let clear = words.iter().any(|word| joined_change(word).is_some());
-    bare && page && !clear && !dangerous_intent(head)
+    bare && page && !clear && change_in_path(head).is_none()
 }
 
 /// The method decides first. A HEAD or OPTIONS call never acts. A GET is a write for
-/// a GraphQL mutation or a [`CHANGES`] word, unless its path is a [`page_path`]: a
-/// false write only asks before it runs, a false read runs it. Any other method but
-/// POST, PUT, PATCH and DELETE is judged on the words alone. `page` is whether the path
-/// is one.
+/// a GraphQL mutation or a word of a change ([`change_in_path`]), unless its path is a
+/// [`page_path`]: a false write only asks before it runs, a false read runs it. Any other
+/// method but POST, PUT, PATCH and DELETE is judged on the words alone. `page` is whether
+/// the path is one.
 fn effect_for(method: &str, template: &str, name: &str, raw: &str, page: bool) -> CliEffect {
     let upper = method.to_uppercase();
     match upper.as_str() {
         "HEAD" | "OPTIONS" => CliEffect::Read,
         "GET" => {
-            if acts(raw) || (dangerous_intent(template) && !page) {
+            if acts(raw) || (change_in_path(template).is_some() && !page) {
                 CliEffect::Write
             } else {
                 CliEffect::Read
             }
         }
         "POST" | "PUT" | "PATCH" | "DELETE" => CliEffect::Write,
-        _ if dangerous_intent(template) || dangerous_intent(name) || acts(raw) => CliEffect::Write,
+        _ if change_in_path(template).is_some() || dangerous_intent(name) || acts(raw) => {
+            CliEffect::Write
+        }
         _ => CliEffect::Unknown,
     }
 }
@@ -6797,6 +6947,8 @@ mod tests {
             "/users/delete?_rsc=1a2b3",
             "/login?code=1a2b3&_rsc=1a2b3",
             "/users/123/login?_rsc=1a2b3",
+            // A router can fetch this one before anybody clicks.
+            "/cart/reset?_rsc=1a2b3",
         ] {
             assert_eq!(judged("GET", path), CliEffect::Write, "{path}");
         }
@@ -6894,7 +7046,7 @@ mod tests {
             ("/cart/add", &[]),
             ("/api/items/update", &[]),
             ("/orders/cancelled", &[]),
-            ("/notifications/clear", &[]),
+            ("/weather/clear", &[]),
             ("/items/archive", &[]),
             ("/api/setLanguage", &[]),
             ("/items", &[("q", "archive")]),
@@ -7234,11 +7386,8 @@ mod tests {
             assert_eq!(named_and_not(path, &[]), ASKED, "{path}");
             assert_eq!(judged("GET", path), CliEffect::Read, "{path}");
         }
-        // Alone, or with something else than a `-` or a `_` between, the two only may be one.
+        // With something else than a `-` or a `_` between, the two only may be one.
         for path in [
-            "/cart/clear",
-            "/clear/cart",
-            "/mail/trash/empty",
             "/items?clear=1&cart=7",
             "/items?sort=clear&cart=7",
             "/items?q=clear+cart",
@@ -7248,6 +7397,216 @@ mod tests {
         }
         let slug = named_and_not("/help/{id0}", &[("id0", "how-to-clear-cart-items")]);
         assert_eq!(slug, ASKED_BY_NAME);
+    }
+
+    #[test]
+    fn a_verb_as_a_part_of_the_path_beside_a_thing_is_a_write() {
+        for path in [
+            "/cart/clear",
+            "/clear/cart",
+            "/trash/empty",
+            "/mail/trash/empty",
+            "/api/v1/cart/clear",
+            "/Cart/Clear",
+            "/%63art/cle%61r",
+            "/cart/clear/",
+            // An ending is no part of the verb or of the thing.
+            "/cart/clear.json",
+            "/clear/cart.php",
+            "/sys/log/clear.do",
+            "/cart/clear;v=1",
+            // Slots and ids do not count.
+            "/cart/{id0}/clear",
+            "/cart/clear/{id0}",
+            "/cart/7/clear",
+            "/clear/7/cart",
+            "/users/42/files/clear",
+            "/users/{id0}/unblock",
+            // The thing is the last word of its part.
+            "/shopping-cart/clear",
+            "/shoppingcart/empty",
+            "/search_history/clear",
+            "/recycle-bin/empty",
+            "/cart/items/clear",
+            "/notifications/clear",
+            "/admin/cache/flush",
+            "/managedDevices/{id0}/wipe",
+            "/todos/clear",
+            "/cart/clear-all",
+            "/cart/clearAll",
+            // One name that says both.
+            "/clear-history",
+            "/clearAllNotifications",
+            "/emptyShoppingCart",
+            "/api/cache_clear",
+            // The mark of the router does not make it a page.
+            "/cart/clear?_rsc=1a2b3",
+            "/cart/clear/edit",
+            // They go out as `/cart/clear`.
+            "/cart\\clear",
+            "/cart/x/../clear",
+            "/cart/x/y/%2e%2E/./../clear",
+        ] {
+            assert_eq!(named_and_not(path, &[]), HELD, "{path}");
+            assert_eq!(judged("GET", path), CliEffect::Write, "{path}");
+        }
+        assert_eq!(judged("TRACE", "/cart/clear"), CliEffect::Write);
+        let refused = run_gate(
+            &command("get-it", "GET", "/cart/{id0}/clear"),
+            &record([("id0", "7".to_owned())]),
+            false,
+        );
+        let refused = refused.expect("a write");
+        assert!(
+            refused.ends_with("its address holds \"clear\""),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_verb_as_a_part_of_the_path_beside_no_thing_is_a_read() {
+        for path in [
+            "/clear",
+            "/empty",
+            "/api/v2/clear",
+            "/weather/clear",
+            "/weather/clear/7",
+            "/icons/clear",
+            "/entries/en/clear",
+            "/_next/data/b1/clear.json",
+            "/docs/Web/API/Storage/clear",
+            // The clear ones of a shop.
+            "/bags/clear",
+            "/collections/clear/products.json",
+            // They end like a log, a bin and a bag.
+            "/catalog/clear",
+            "/blog/empty",
+            "/cabin/empty",
+            "/airbag/empty",
+            // Something else than an id stands between.
+            "/cart/view/clear",
+            "/cart/../clear",
+            // Part of a name.
+            "/cart/clearance",
+            "/cart/empty-state",
+            "/cart/unclear",
+            "/cart-empty",
+            "/clear-history-guide",
+            // Lists, states and forms.
+            "/items/archive",
+            "/users/register",
+            // The query names no part.
+            "/items?cart=clear",
+            "/items?action=clear_history",
+            "/cart?clear=1",
+            "/cart?view=empty",
+        ] {
+            assert_eq!(judged("GET", path), CliEffect::Read, "{path}");
+        }
+        // What fills a slot is the name of something.
+        for path in ["/cart/{id0}", "/{id0}/cart"] {
+            let filled = named_and_not(path, &[("id0", "clear")]);
+            assert_eq!(filled, ASKED_BY_NAME, "{path}");
+        }
+    }
+
+    #[test]
+    fn an_address_takes_a_thing_away_by_a_verb_beside_it() {
+        for address in [
+            "/clear-cart",
+            "/clearCart",
+            "/clear_cart",
+            "/clearcart.php",
+            "/emptyTrash",
+            "/erase-account",
+            "/clear-cart-items",
+            "/clearHistory",
+            "/clear-all-notifications",
+            "/empty-shopping-cart",
+            "/cart-clear",
+            "/ajax.php?action=cache_clear",
+            "/ajax.php?action=clear_cart",
+            "/ajax.php?clearCart=7",
+            "/cart/clear",
+            "/cart/7/clear",
+            "/cart/clear/7",
+            "/clear/cart.json",
+            "/trash/empty",
+            "/account/erase",
+            "/history/clear?from=7",
+            // A shop answers this one with the empty cart.
+            "/cart/clear.js",
+            "/cart/clearAll.js",
+            "/lib/ajax.js?action=clear_cart",
+        ] {
+            assert!(takes_a_thing_away(address), "{address}");
+        }
+        for address in [
+            "/account/reset",
+            "/reset-password",
+            "/cart/add",
+            "/add-to-cart",
+            "/users/7/unblock",
+            "/cache/flush",
+            "/clear",
+            "/clearance",
+            "/weather/clear",
+            // Goods of a shop.
+            "/clear-bags",
+            "/clear-bag",
+            "/bags/clear",
+            "/clear-glass-basket",
+            "/cart-empty",
+            // Files.
+            "/static/js/EmptyCart.chunk.js.map",
+            "/static/js/EmptyCart.1a2b3c4d.chunk.js",
+            "/static/chunks/clear-cart.js",
+            "/_nuxt/EmptyTrash.a1b2.js",
+            "/_next/static/chunks/app/cart/empty/page-1a2b.js",
+            "/assets/cart/clear/index.mjs",
+            "/assets/clear-cart.css",
+            "/images/empty-cart.svg",
+            // A text about it.
+            "/clear-cart-policy",
+            "/how-to-clear-cart",
+            "/cart?clear=1",
+            "/cart?sort=clear",
+        ] {
+            assert!(!takes_a_thing_away(address), "{address}");
+        }
+    }
+
+    #[test]
+    fn an_operation_takes_a_thing_away_by_a_verb_and_a_thing_in_its_name() {
+        for name in [
+            "clearCart",
+            "ClearCart",
+            "emptytrash",
+            "cart/clear",
+            "cart.clear",
+            "trash.empty",
+            "clearMyCart",
+            "clearBag",
+            "clearSearchHistory",
+            "clearCartById",
+            "ClearCartMutation",
+            "woocommerce_clear_cart",
+            "shop.cart.emptyAll",
+        ] {
+            assert!(operation_takes_a_thing_away(name), "{name}");
+        }
+        for name in [
+            "ClearWeather",
+            "ResetFilters",
+            "CartItems",
+            "isCartEmpty",
+            "cart_empty",
+            "clearanceItems",
+            "clear",
+            "cart",
+        ] {
+            assert!(!operation_takes_a_thing_away(name), "{name}");
+        }
     }
 
     #[test]

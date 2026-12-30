@@ -602,6 +602,25 @@ mod tests {
         assert!(diff.is_same(), "{diff}");
     }
 
+    /// A Rever before 0.3.13 calls these a read. The path alone says it, so both files are judged by
+    /// it and no version has to be asked.
+    #[rstest]
+    #[case::two_parts("/cart/clear")]
+    #[case::a_slot_between("/cart/{id0}/clear")]
+    #[case::one_name("/clear-history")]
+    fn a_change_that_only_a_newer_rever_sees_in_the_path_is_no_change(#[case] path: &str) {
+        let [old, new] = ["read", "write"].map(|effect| {
+            let command = endpoint("clear-it", "GET", path);
+            with(command, "/command/effect", json!(effect))
+        });
+        let diff = compare(
+            &signed_by("rever 0.3.12", vec![old]),
+            &bundle_with(SITE, vec![new]),
+        );
+        assert!(diff.is_same(), "{diff}");
+        assert_eq!(diff.effect_not_compared, None);
+    }
+
     /// No export says which value made the call a write.
     #[rstest]
     #[case::an_older_one_may_have_missed_it("rever 0.3.11", true)]
