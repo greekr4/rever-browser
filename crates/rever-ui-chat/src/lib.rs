@@ -1,4 +1,4 @@
-//! Chat panel parts: tabs, history menu, model picker, provider icons, permission prompt.
+//! Chat panel parts: history menu, model picker, provider icons, permission prompt.
 //!
 //! Each view takes what the React component got from props or stores as a closure read
 //! on every render, what it got from `window.rev` as a host trait, and reports what it
@@ -6,9 +6,7 @@
 //! GPUI event.
 
 pub mod chat_history_menu;
-pub mod chat_tabs;
 pub mod model_catalog;
-pub mod model_menu;
 pub mod model_picker;
 pub mod permission_prompt;
 pub mod provider_icon;

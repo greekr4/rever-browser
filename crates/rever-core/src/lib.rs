@@ -11,8 +11,6 @@ pub mod kept_file;
 pub mod kept_list;
 pub mod paths;
 pub mod secret_scan;
-pub mod session_log;
 pub mod sweep;
-pub mod tab_partition;
 pub mod time;
 pub mod traffic;

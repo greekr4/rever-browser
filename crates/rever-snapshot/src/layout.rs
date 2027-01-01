@@ -724,10 +724,9 @@ pub struct ClickScanPayload {
 /// agent cannot click is an API call it can never trigger.
 ///
 /// The scan runs inside the page script and reports paths, never touching the
-/// DOM. Marking elements with a data attribute would be simpler, but this app
-/// also ships stealth measures: writing attributes onto every clickable
-/// element fires the target site's MutationObservers, which is exactly what
-/// bot detection watches for.
+/// DOM. Marking elements with a data attribute would be simpler, but writing
+/// attributes onto every clickable element fires the target site's
+/// MutationObservers, which is exactly what bot detection watches for.
 ///
 /// Known gap: React 17+ delegates events to the root container, so no listener
 /// sits on individual React elements. The cursor heuristic in the script is

@@ -6951,10 +6951,6 @@ dependencies = [
 [[package]]
 name = "rever-inject"
 version = "0.0.0"
-dependencies = [
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "rever-robots"
@@ -7059,7 +7055,6 @@ dependencies = [
  "rever-tools-api",
  "rever-ui-kit",
  "rever-ui-menus",
- "serde",
  "serde_json",
  "tokio",
  "url",
@@ -7087,7 +7082,6 @@ name = "rever-tools-http"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
- "bytes",
  "futures",
  "h2",
  "http",
@@ -7161,7 +7155,6 @@ dependencies = [
  "rever-tools-api",
  "rever-tools-http",
  "rever-tools-inspect",
- "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
@@ -7195,7 +7188,6 @@ dependencies = [
  "reqwest",
  "rever-analysis",
  "rever-core",
- "rever-formats",
  "rever-scope",
  "rever-snapshot",
  "rever-tools-api",
@@ -7241,7 +7233,6 @@ dependencies = [
  "gpui",
  "rever-agent",
  "rever-chat-core",
- "rever-core",
  "rever-tool-profile",
  "rever-ui-kit",
  "rever-ui-menus",
@@ -7254,11 +7245,8 @@ dependencies = [
 name = "rever-ui-chrome"
 version = "0.0.0"
 dependencies = [
- "base64 0.22.1",
  "gpui",
- "image",
  "rever-ui-kit",
- "rever-ui-state",
 ]
 
 [[package]]
@@ -7285,7 +7273,6 @@ dependencies = [
  "rever-formats",
  "rever-tools-scripts",
  "rever-ui-kit",
- "serde",
  "serde_json",
 ]
 
@@ -7319,10 +7306,7 @@ dependencies = [
  "gpui",
  "pulldown-cmark",
  "regex",
- "rever-core",
  "rever-ui-kit",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -7347,17 +7331,6 @@ dependencies = [
  "rever-ui-state",
  "rever-ui-traffic",
  "rever-ui-websocket",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "rever-ui-scan"
-version = "0.0.0"
-dependencies = [
- "gpui",
- "rever-core",
- "rever-ui-kit",
  "serde",
  "serde_json",
 ]

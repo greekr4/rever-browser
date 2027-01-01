@@ -10,14 +10,9 @@ use gpui::{
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::{Theme, ThemeMode};
 
-/// Stands in for the CSS `ui-monospace, monospace`.
-pub(crate) const MONO: &str = "Menlo";
-
 /// Stacking order of the floating pieces, as `deferred` priorities. Same order as the
-/// z-index values in styles.css (50, 100, 9998, 9999).
+/// z-index values in styles.css (50, 9999).
 pub(crate) const Z_MENU: usize = 1;
-pub(crate) const Z_BOTCHECK: usize = 2;
-pub(crate) const Z_COPY_BOX: usize = 3;
 /// Over the dialogs of the first start too (`Z_MODAL` of rever-ui-setup, 10): a notice goes by
 /// itself, so behind a dialog nobody ever reads it.
 pub(crate) const Z_TOAST: usize = 11;
@@ -38,10 +33,6 @@ pub type LookFn = Rc<dyn Fn(&App) -> Look>;
 pub(crate) struct Tokens {
     pub theme: Theme,
     pub surface: Rgba,
-    pub accent_text: Rgba,
-    pub glass_panel: Rgba,
-    pub glass_hairline: Rgba,
-    pub glass_hover: Rgba,
     pub shadow: Rgba,
 }
 
@@ -53,20 +44,12 @@ impl Tokens {
             Self {
                 theme,
                 surface: rgb(0x1a1a1a),
-                accent_text: rgb(0x4a8fff),
-                glass_panel: rgba(0x141416d9),
-                glass_hairline: rgba(0xffffff14),
-                glass_hover: rgba(0xffffff0f),
                 shadow: rgba(0x00000066),
             }
         } else {
             Self {
                 theme,
                 surface: rgb(0xffffff),
-                accent_text: rgb(0x1c56bd),
-                glass_panel: rgba(0xf9fafbe6),
-                glass_hairline: rgba(0x0000001a),
-                glass_hover: rgba(0x0000000d),
                 shadow: rgba(0x00000029),
             }
         }
@@ -200,31 +183,6 @@ pub fn css_ease(x: f32) -> f32 {
         }
     }
     bezier((low + high) / 2.0, 0.1, 1.0)
-}
-
-/// The value of a CSS `@keyframes` property at `progress` (0–1) of an `ease` animation.
-/// `stops` are (offset, value) pairs in rising offset order; as in CSS the timing
-/// function runs inside each pair of stops, not across the whole animation.
-pub fn keyframe(stops: &[(f32, f32)], progress: f32) -> f32 {
-    let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
-        return 0.0;
-    };
-    if progress <= first.0 {
-        return first.1;
-    }
-    for pair in stops.windows(2) {
-        let [(from_at, from), (to_at, to)] = pair else {
-            continue;
-        };
-        if progress <= *to_at {
-            let span = to_at - from_at;
-            if span <= 0.0 {
-                return *to;
-            }
-            return from + (to - from) * css_ease((progress - from_at) / span);
-        }
-    }
-    last.1
 }
 
 /// What the view tests share: a window to put one widget in, and where things are in it.
@@ -385,23 +343,5 @@ mod tests {
         assert!((css_ease(0.5) - 0.8024).abs() < 2e-3);
         assert!(css_ease(-1.0).abs() < 1e-3);
         assert!((css_ease(2.0) - 1.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn keyframes_interpolate_each_segment_with_ease() {
-        let stops = [(0.0, 0.0), (0.12, 1.0), (0.75, 1.0), (1.0, 0.0)];
-        assert_eq!(keyframe(&stops, 0.0), 0.0);
-        assert!((keyframe(&stops, 0.06) - css_ease(0.5)).abs() < 1e-4);
-        assert_eq!(keyframe(&stops, 0.5), 1.0);
-        assert!((keyframe(&stops, 0.875) - (1.0 - css_ease(0.5))).abs() < 1e-4);
-        assert!(keyframe(&stops, 1.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn keyframe_returns_value_outside_range_and_for_empty_list() {
-        assert_eq!(keyframe(&[], 0.5), 0.0);
-        assert_eq!(keyframe(&[(0.0, 2.0), (1.0, 4.0)], -1.0), 2.0);
-        assert_eq!(keyframe(&[(0.0, 2.0), (1.0, 4.0)], 3.0), 4.0);
-        assert_eq!(keyframe(&[(0.5, 2.0), (0.5, 4.0)], 0.5), 2.0);
     }
 }

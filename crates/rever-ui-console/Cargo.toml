@@ -12,7 +12,6 @@ rever-core = { path = "../rever-core" }
 rever-formats = { path = "../rever-formats" }
 # The WASM panel lists and disassembles modules with the wasm tools' helpers.
 rever-tools-scripts = { path = "../rever-tools-scripts" }
-serde = { version = "1", features = ["derive"] }
 # preserve_order: JSON.stringify prints a stack trace's keys in the order CDP sent them.
 serde_json = { version = "1", features = ["preserve_order"] }
 # Local time of day for the row timestamps (toLocaleTimeString).

@@ -7,8 +7,7 @@
 //!
 //! The host makes one [`WorkflowsStore`] entity over its storage, implements
 //! [`WorkflowHost`], calls [`bind_keys`] once, and shows a [`WorkflowPanel`]. It
-//! subscribes to [`UseInChat`] to put a template's prompt in the chat input, and answers
-//! the macro and CLI tools with [`core::agent_bridge::handle_agent_request`].
+//! subscribes to [`UseInChat`] to put a template's prompt in the chat input.
 
 pub mod cli;
 pub mod core;

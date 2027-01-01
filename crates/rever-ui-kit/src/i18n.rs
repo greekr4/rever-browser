@@ -1244,7 +1244,6 @@ mod tests {
         "Match & Replace",
         "Recon",
         "Red Team",
-        "Reversing",
         "Scope",
         "Sequencer",
         "URL",

@@ -3645,15 +3645,13 @@ impl Browser {
             ModelPicker::new(move |cx| picker_props(&this, cx), host, look.clone(), cx)
         });
         cx.subscribe(&model_picker, |this, _, event: &ModelPickerEvent, cx| {
-            if let ModelPickerEvent::Selected {
+            let ModelPickerEvent::Selected {
                 agent_id,
                 model_id,
                 name,
                 ..
-            } = event
-            {
-                this.choose_model(*agent_id, model_id, name, cx);
-            }
+            } = event;
+            this.choose_model(*agent_id, model_id, name, cx);
         })
         .detach();
         // The Scan tab's own model chip; the scan's CLI sessions run on it.
@@ -3667,21 +3665,19 @@ impl Browser {
         cx.subscribe(
             &scan_model_picker,
             |this, _, event: &ModelPickerEvent, cx| {
-                if let ModelPickerEvent::Selected {
+                let ModelPickerEvent::Selected {
                     agent_id,
                     model_id,
                     name,
                     ..
-                } = event
-                {
-                    // Scan workers are Claude CLI sessions, which GLM can back too;
-                    // other agents' models do not apply.
-                    if matches!(agent_id, AcpAgentId::ClaudeCode | AcpAgentId::Glm) {
-                        this.redteam_agent = *agent_id;
-                        this.redteam_model = Some((model_id.to_owned(), name.to_owned()));
-                        this.redteam_notice = None;
-                        cx.notify();
-                    }
+                } = event;
+                // Scan workers are Claude CLI sessions, which GLM can back too;
+                // other agents' models do not apply.
+                if matches!(agent_id, AcpAgentId::ClaudeCode | AcpAgentId::Glm) {
+                    this.redteam_agent = *agent_id;
+                    this.redteam_model = Some((model_id.to_owned(), name.to_owned()));
+                    this.redteam_notice = None;
+                    cx.notify();
                 }
             },
         )
@@ -3717,7 +3713,6 @@ impl Browser {
             }
         })
         .detach();
-        // The bot-check floating button is hidden in the browser, so it is not built.
         let page_focus = cx.focus_handle();
         // A composition left open when the page loses the focus (to the address bar, to
         // the chat) is not drawn at a caret the page no longer shows.

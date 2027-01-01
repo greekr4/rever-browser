@@ -1,7 +1,6 @@
 //! The part of the workflows subsystem that knows no individual kind: the saved
-//! workflow, its store, the registry of kinds, the panel, and the agent's bridge.
+//! workflow, its store, the registry of kinds, and the panel.
 
-pub mod agent_bridge;
 pub mod registry;
 pub mod store;
 pub mod types;

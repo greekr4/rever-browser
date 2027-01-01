@@ -20,7 +20,6 @@ tokio = { version = "1", features = ["rt", "net", "io-util", "time", "macros"] }
 tokio-rustls = "0.26"
 h2 = "0.4"
 http = "1"
-bytes = "1"
 base64 = "0.22"
 # send.rs: the one send path the probes funnel through (scope/fence-gated).
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "deflate", "brotli"] }

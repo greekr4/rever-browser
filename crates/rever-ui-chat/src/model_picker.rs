@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use gpui::{
     Anchor, App, ClipboardItem, Context, Entity, EventEmitter, Focusable, FontWeight,
-    MouseDownEvent, Rgba, Task, Window, anchored, deferred, div, point, prelude::*, px, rgba, svg,
+    MouseDownEvent, Rgba, Task, Window, anchored, deferred, div, point, prelude::*, px, rgba,
 };
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::text_input::{Submitted, TextInput};
@@ -149,13 +149,9 @@ fn status_color(status: AgentHealthStatus, tokens: &Tokens) -> Rgba {
     }
 }
 
-/// The line next to an agent's name. The new-tab list only needs to say which agents
-/// can be opened.
-pub fn status_text(health: Option<&AgentHealth>, new_tab: bool, lang: Lang) -> String {
+/// The line next to an agent's name.
+pub fn status_text(health: Option<&AgentHealth>, lang: Lang) -> String {
     let status = health.map_or(AgentHealthStatus::Failed, |h| h.status);
-    if new_tab && status == AgentHealthStatus::Ready {
-        return lang.t("chat.agentConnected").to_owned();
-    }
     let label = if health.is_some_and(|h| h.auto) {
         lang.t("onboard.status.auto")
     } else {
@@ -286,8 +282,6 @@ pub struct ModelPickerProps {
     /// What the chip reads ([`chip_model_name`]); the agent's name when `None`.
     pub chip_name: Option<String>,
     pub disabled: bool,
-    /// Render as the chat tabs' "+" button: lists agents only; the model is picked inside the session.
-    pub new_tab: bool,
     /// The chat column the popover has to stay inside; the whole window when `None`.
     pub column: Option<Span>,
 }
@@ -325,8 +319,6 @@ pub enum ModelPickerEvent {
         model_id: String,
         name: String,
     },
-    /// newTab mode: a ready agent was clicked.
-    PickedAgent(AcpAgentId),
 }
 
 pub struct ModelPicker {
@@ -389,9 +381,9 @@ impl ModelPicker {
         self.open
     }
 
-    /// Opening puts the cursor in the search field (`autoFocus`), where there is one.
+    /// Opening puts the cursor in the search field (`autoFocus`).
     pub fn set_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if open && !self.open && !(self.props)(cx).new_tab {
+        if open && !self.open {
             window.focus(&self.query.focus_handle(cx), cx);
         }
         self.open = open;
@@ -500,109 +492,78 @@ impl Render for ModelPicker {
         let theme = tokens.theme;
         let lang = look.lang;
         let props = (self.props)(cx);
-        let new_tab = props.new_tab;
         let open = self.open;
-        let hover = theme.chrome_hover;
 
         let toggle = cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
             this.set_open(!this.open, window, cx);
         });
-        let trigger = if new_tab {
-            // `.chrome-icon-btn.small`
-            div()
-                .id("chat-tab-new")
-                .debug_selector(|| "chat-tab-new".into())
-                .relative()
-                .size(px(28.0))
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .when(open, |button| button.bg(hover))
-                .when(props.disabled, |button| button.opacity(0.42))
-                .when(!props.disabled, |button| {
-                    button
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(hover))
-                        .on_click(toggle)
-                })
-                .tooltip(tooltip(lang.t("chat.newTab"), &tokens))
-                .child(
-                    svg()
-                        .path("icons/plus.svg")
-                        .size(px(14.0))
-                        .text_color(theme.text_2),
-                )
-        } else {
-            let selected = ACP_AGENTS
-                .iter()
-                .find(|agent| agent.id == props.agent_id)
-                .or(ACP_AGENTS.first());
-            let label = props
-                .chip_name
-                .clone()
-                .or_else(|| selected.map(|agent| agent.name.to_owned()))
-                .unwrap_or_default();
-            let status = selected.map_or(AgentHealthStatus::Failed, |agent| {
-                status_of(&self.health, agent.id)
-            });
-            let label = single_line(&label);
-            let label_width = natural_width(&label, 12.0, FontWeight::MEDIUM, window);
-            // `triggerStyle`: a `button`, so its lines are 16px tall.
-            div()
-                .id("model-picker-trigger")
-                .debug_selector(|| "model-picker-trigger".into())
-                .relative()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(6.0))
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
-                // No fill of its own: on the dark composer the bar's color read as a
-                // black box. The border alone marks it as a button.
-                .border_1()
-                .border_color(theme.border_2)
-                .text_size(px(12.0))
-                .line_height(px(16.0))
-                .text_color(theme.text)
-                .when(props.disabled, |button| button.opacity(0.42))
-                .when(!props.disabled, |button| {
-                    button.cursor_pointer().on_click(toggle)
-                })
-                .tooltip(tooltip(lang.t("chat.chooseAgent"), &tokens))
-                .child(
-                    // `iconChip`
-                    div()
-                        .size(px(18.0))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.0))
-                        .bg(theme.surface_3)
-                        .children(selected.map(|agent| {
-                            provider_icon(agent.id.as_str(), 14.0, Some(agent.icon), theme.text)
-                        })),
-                )
-                .child(
-                    ellipsis(label, 16.0)
-                        .w(px(label_width.min(130.0)))
-                        .flex_none()
-                        .font_weight(FontWeight::MEDIUM),
-                )
-                .child(
-                    // `statusDot`
-                    div()
-                        .size(px(6.0))
-                        .flex_none()
-                        .rounded_full()
-                        .bg(status_color(status, &tokens)),
-                )
-                .child(caret(10.0, 0.6))
-        };
+        let selected = ACP_AGENTS
+            .iter()
+            .find(|agent| agent.id == props.agent_id)
+            .or(ACP_AGENTS.first());
+        let label = props
+            .chip_name
+            .clone()
+            .or_else(|| selected.map(|agent| agent.name.to_owned()))
+            .unwrap_or_default();
+        let status = selected.map_or(AgentHealthStatus::Failed, |agent| {
+            status_of(&self.health, agent.id)
+        });
+        let label = single_line(&label);
+        let label_width = natural_width(&label, 12.0, FontWeight::MEDIUM, window);
+        // `triggerStyle`: a `button`, so its lines are 16px tall.
+        let trigger = div()
+            .id("model-picker-trigger")
+            .debug_selector(|| "model-picker-trigger".into())
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            // No fill of its own: on the dark composer the bar's color read as a
+            // black box. The border alone marks it as a button.
+            .border_1()
+            .border_color(theme.border_2)
+            .text_size(px(12.0))
+            .line_height(px(16.0))
+            .text_color(theme.text)
+            .when(props.disabled, |button| button.opacity(0.42))
+            .when(!props.disabled, |button| {
+                button.cursor_pointer().on_click(toggle)
+            })
+            .tooltip(tooltip(lang.t("chat.chooseAgent"), &tokens))
+            .child(
+                // `iconChip`
+                div()
+                    .size(px(18.0))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.0))
+                    .bg(theme.surface_3)
+                    .children(selected.map(|agent| {
+                        provider_icon(agent.id.as_str(), 14.0, Some(agent.icon), theme.text)
+                    })),
+            )
+            .child(
+                ellipsis(label, 16.0)
+                    .w(px(label_width.min(130.0)))
+                    .flex_none()
+                    .font_weight(FontWeight::MEDIUM),
+            )
+            .child(
+                // `statusDot`
+                div()
+                    .size(px(6.0))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(status_color(status, &tokens)),
+            )
+            .child(caret(10.0, 0.6));
 
         let wrap = div()
             .relative()
@@ -636,99 +597,72 @@ impl Render for ModelPicker {
             let ready = status == AgentHealthStatus::Ready;
             let id = def.id.as_str();
 
-            // `groupHeader`'s three children.
-            let heading = |row: gpui::Stateful<gpui::Div>| {
-                row.flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        // `groupIcon`
-                        div()
-                            .size(px(16.0))
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(4.0))
-                            .bg(theme.surface_3)
-                            .child(provider_icon(id, 12.0, Some(def.icon), theme.text)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(def.name),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(status_color(status, &tokens))
-                            // `.new-tab-agent > span:last-child`: status pushed right.
-                            // Not with an auto margin: the layout engine then drops the
-                            // row's gaps.
-                            .when(new_tab && ready, |status| {
-                                status.flex_1().flex().justify_end()
-                            })
-                            .child(status_text(health, new_tab, lang)),
-                    )
-            };
-            let header = if new_tab && ready {
-                // `modelRow` + `groupHeader`, as a `button`.
-                heading(div().id(("new-tab-agent", def.id as usize)))
-                    .debug_selector(move || format!("new-tab-agent-{id}"))
-                    .w_full()
-                    .p(px(8.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(gpui::transparent_black())
-                    .line_height(px(16.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.emit(ModelPickerEvent::PickedAgent(def.id));
-                        this.open = false;
-                        cx.notify();
-                    }))
-            } else {
-                heading(div().id(("model-group", def.id as usize)))
-                    .px(px(2.0))
-                    .pb(px(6.0))
-                    .line_height(px(13.0))
-            };
+            // `groupHeader` and its three children.
+            let header = div()
+                .id(("model-group", def.id as usize))
+                .px(px(2.0))
+                .pb(px(6.0))
+                .line_height(px(13.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    // `groupIcon`
+                    div()
+                        .size(px(16.0))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .bg(theme.surface_3)
+                        .child(provider_icon(id, 12.0, Some(def.icon), theme.text)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(def.name),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(status_color(status, &tokens))
+                        .child(status_text(health, lang)),
+                );
 
             let body = if ready {
-                (!new_tab).then(|| {
-                    let rows = models.into_iter().enumerate().map(|(index, m)| {
-                        let active = props.agent_id == def.id
-                            && props.model_name.as_deref() == Some(m.name.as_str());
-                        let name = m.name.clone();
-                        // `modelRow` / `modelRowActive`: a `button`.
-                        div()
-                            .id((id, index))
-                            .debug_selector(move || format!("model-row-{id}-{index}"))
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px(px(10.0))
-                            .py(px(7.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(gpui::transparent_black())
-                            .text_size(px(12.0))
-                            .line_height(px(16.0))
-                            .cursor_pointer()
-                            .when(active, |row| {
-                                row.bg(tokens.accent_soft)
-                                    .border_color(tokens.accent_border)
-                                    .text_color(tokens.accent_text)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| this.choose(def, &m, cx)))
-                            .child(name)
-                            .when(active, |row| row.child("✓"))
-                    });
-                    div().flex().flex_col().gap(px(2.0)).children(rows)
-                })
+                let rows = models.into_iter().enumerate().map(|(index, m)| {
+                    let active = props.agent_id == def.id
+                        && props.model_name.as_deref() == Some(m.name.as_str());
+                    let name = m.name.clone();
+                    // `modelRow` / `modelRowActive`: a `button`.
+                    div()
+                        .id((id, index))
+                        .debug_selector(move || format!("model-row-{id}-{index}"))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .cursor_pointer()
+                        .when(active, |row| {
+                            row.bg(tokens.accent_soft)
+                                .border_color(tokens.accent_border)
+                                .text_color(tokens.accent_text)
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| this.choose(def, &m, cx)))
+                        .child(name)
+                        .when(active, |row| row.child("✓"))
+                });
+                div().flex().flex_col().gap(px(2.0)).children(rows)
             } else {
                 let hint = setup_hint(status, def).map(|(caption, command)| {
                     let copied = self.copied.as_deref() == Some(command);
@@ -836,19 +770,17 @@ impl Render for ModelPicker {
                             ),
                     )
                 });
-                Some(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .px(px(4.0))
-                        .py(px(2.0))
-                        .children(hint)
-                        .children(key_row),
-                )
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .px(px(4.0))
+                    .py(px(2.0))
+                    .children(hint)
+                    .children(key_row)
             };
 
-            div().child(header).children(body)
+            div().child(header).child(body)
         });
         let blocks: Vec<_> = blocks.collect();
 
@@ -876,27 +808,25 @@ impl Render for ModelPicker {
                     cx.notify();
                 }
             }))
-            .when(!new_tab, |popover| {
-                popover.child(
-                    // `searchStyle`: 29px tall in the browser, the field is 20.
-                    div()
-                        .flex()
-                        .px(px(8.0))
-                        .py(px(3.5))
-                        .rounded(px(6.0))
-                        .bg(theme.surface_2)
-                        .border_1()
-                        .border_color(theme.border_2)
-                        .text_size(px(12.0))
-                        .child(field(
-                            &self.query,
-                            lang.t("model.search"),
-                            false,
-                            theme.text,
-                            cx,
-                        )),
-                )
-            })
+            .child(
+                // `searchStyle`: 29px tall in the browser, the field is 20.
+                div()
+                    .flex()
+                    .px(px(8.0))
+                    .py(px(3.5))
+                    .rounded(px(6.0))
+                    .bg(theme.surface_2)
+                    .border_1()
+                    .border_color(theme.border_2)
+                    .text_size(px(12.0))
+                    .child(field(
+                        &self.query,
+                        lang.t("model.search"),
+                        false,
+                        theme.text,
+                        cx,
+                    )),
+            )
             .child(
                 // `popoverHeader`
                 div()
@@ -1219,16 +1149,16 @@ mod tests {
     #[test]
     fn status_text_appends_auto_connect_and_plan() {
         let en = Lang::En;
-        assert_eq!(status_text(None, false, en), "Failed to start");
+        assert_eq!(status_text(None, en), "Failed to start");
         let ready = health("claude-code", AgentHealthStatus::Ready);
-        assert_eq!(status_text(Some(&ready), false, en), "Ready");
+        assert_eq!(status_text(Some(&ready), en), "Ready");
         let auto = AgentHealth {
             auto: true,
             plan: Some("max".into()),
             ..ready.clone()
         };
         assert_eq!(
-            status_text(Some(&auto), false, en),
+            status_text(Some(&auto), en),
             "Connected automatically (max plan)"
         );
         // An API key is not a plan worth naming.
@@ -1236,38 +1166,18 @@ mod tests {
             plan: Some("api-key".into()),
             ..ready.clone()
         };
-        assert_eq!(status_text(Some(&keyed), false, en), "Ready");
+        assert_eq!(status_text(Some(&keyed), en), "Ready");
         let blank = AgentHealth {
             plan: Some(String::new()),
             ..ready.clone()
         };
-        assert_eq!(status_text(Some(&blank), false, en), "Ready");
+        assert_eq!(status_text(Some(&blank), en), "Ready");
         assert_eq!(
             status_text(
                 Some(&health("codex", AgentHealthStatus::NeedsLogin)),
-                false,
                 Lang::Ko
             ),
             Lang::Ko.t("onboard.status.needs-login")
-        );
-    }
-
-    #[test]
-    fn new_tab_list_shows_ready_agent_as_just_connected() {
-        let auto = AgentHealth {
-            auto: true,
-            plan: Some("max".into()),
-            ..health("claude-code", AgentHealthStatus::Ready)
-        };
-        assert_eq!(status_text(Some(&auto), true, Lang::En), "Connected");
-        // One that is not ready reads as in the full list.
-        let missing = AgentHealth {
-            plan: Some("pro".into()),
-            ..health("codex", AgentHealthStatus::NotInstalled)
-        };
-        assert_eq!(
-            status_text(Some(&missing), true, Lang::En),
-            "Not installed (pro plan)"
         );
     }
 
@@ -1449,11 +1359,7 @@ mod view_tests {
         events: Rc<RefCell<Vec<ModelPickerEvent>>>,
     }
 
-    fn picker(
-        new_tab: bool,
-        reject_keys: bool,
-        cx: &mut TestAppContext,
-    ) -> (Fixture, &mut VisualTestContext) {
+    fn picker(reject_keys: bool, cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext) {
         let host = Rc::new(FakeHost {
             health: RefCell::new(vec![
                 health(
@@ -1480,7 +1386,6 @@ mod view_tests {
                     model_name: Some("Opus".into()),
                     chip_name: Some("Opus".into()),
                     disabled: false,
-                    new_tab,
                     column: None,
                 },
                 fake,
@@ -1514,7 +1419,7 @@ mod view_tests {
 
     #[gpui::test]
     fn probes_once_at_start_and_keeps_result(cx: &mut TestAppContext) {
-        let (fixture, cx) = picker(false, false, cx);
+        let (fixture, cx) = picker(false, cx);
         assert_eq!(*fixture.host.probes.borrow(), 1);
         fixture.picker.read_with(cx, |picker, _| {
             assert!(!picker.loading);
@@ -1524,7 +1429,7 @@ mod view_tests {
 
     #[gpui::test]
     fn button_click_opens_list_below_button(cx: &mut TestAppContext) {
-        let (fixture, cx) = picker(false, false, cx);
+        let (fixture, cx) = picker(false, cx);
         click("model-picker-trigger", cx);
         assert!(is_open(&fixture, cx));
         let trigger = cx.debug_bounds("model-picker-trigger").unwrap();
@@ -1538,7 +1443,7 @@ mod view_tests {
 
     #[gpui::test]
     fn clicking_ready_agent_model_reports_it_and_closes(cx: &mut TestAppContext) {
-        let (fixture, cx) = picker(false, false, cx);
+        let (fixture, cx) = picker(false, cx);
         click("model-picker-trigger", cx);
         click("model-row-claude-code-2", cx);
         assert_eq!(
@@ -1555,7 +1460,7 @@ mod view_tests {
 
     #[gpui::test]
     fn models_of_unready_agents_are_not_listed(cx: &mut TestAppContext) {
-        let (_, cx) = picker(false, false, cx);
+        let (_, cx) = picker(false, cx);
         click("model-picker-trigger", cx);
         assert!(cx.debug_bounds("model-row-claude-code-0").is_some());
         assert!(cx.debug_bounds("model-row-codex-0").is_none());
@@ -1567,7 +1472,7 @@ mod view_tests {
 
     #[gpui::test]
     fn typing_query_narrows_list(cx: &mut TestAppContext) {
-        let (fixture, cx) = picker(false, false, cx);
+        let (fixture, cx) = picker(false, cx);
         click("model-picker-trigger", cx);
         // The search field has the focus as soon as the list opens.
         cx.simulate_input("haiku");
@@ -1581,7 +1486,7 @@ mod view_tests {
 
     #[gpui::test]
     fn copy_puts_command_on_clipboard_and_shows_copied_for_1_5_seconds(cx: &mut TestAppContext) {
-        let (fixture, cx) = picker(false, false, cx);
+        let (fixture, cx) = picker(false, cx);
         click("model-picker-trigger", cx);
         click("model-hint-copy-codex", cx);
         assert_eq!(
@@ -1607,7 +1512,7 @@ mod view_tests {
 
     #[gpui::test]
     fn saving_key_sends_trimmed_key_clears_field_and_probes_again(cx: &mut TestAppContext) {
-        let (fixture, cx) = picker(false, false, cx);
+        let (fixture, cx) = picker(false, cx);
         click("model-picker-trigger", cx);
         // Nothing typed: the button does nothing.
         click("model-key-save-openai", cx);
@@ -1632,7 +1537,7 @@ mod view_tests {
 
     #[gpui::test]
     fn enter_in_key_field_also_saves(cx: &mut TestAppContext) {
-        let (fixture, cx) = picker(false, false, cx);
+        let (fixture, cx) = picker(false, cx);
         cx.update(|_, cx| rever_ui_kit::text_input::bind_keys(cx));
         click("model-picker-trigger", cx);
         type_key(&fixture, "sk-enter", cx);
@@ -1648,7 +1553,7 @@ mod view_tests {
 
     #[gpui::test]
     fn failed_save_keeps_typed_key_and_does_not_probe_again(cx: &mut TestAppContext) {
-        let (fixture, cx) = picker(false, true, cx);
+        let (fixture, cx) = picker(true, cx);
         click("model-picker-trigger", cx);
         type_key(&fixture, "sk-bad", cx);
         click("model-key-save-openai", cx);
@@ -1662,22 +1567,8 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn new_tab_list_reports_clicked_ready_agent(cx: &mut TestAppContext) {
-        let (fixture, cx) = picker(true, false, cx);
-        click("chat-tab-new", cx);
-        // No model rows in this mode.
-        assert!(cx.debug_bounds("model-row-claude-code-0").is_none());
-        click("new-tab-agent-claude-code", cx);
-        assert_eq!(
-            *fixture.events.borrow(),
-            [ModelPickerEvent::PickedAgent(AcpAgentId::ClaudeCode)]
-        );
-        assert!(!is_open(&fixture, cx));
-    }
-
-    #[gpui::test]
     fn clicking_outside_closes(cx: &mut TestAppContext) {
-        let (fixture, cx) = picker(false, false, cx);
+        let (fixture, cx) = picker(false, cx);
         click("model-picker-trigger", cx);
         cx.simulate_click(point(px(900.0), px(700.0)), Modifiers::none());
         cx.run_until_parked();

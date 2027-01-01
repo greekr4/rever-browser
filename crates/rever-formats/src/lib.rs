@@ -1,11 +1,8 @@
-//! Decoders and matchers for captured data (protobuf, console, intercept rules, traces), ported from src/main
+//! Decoders and matchers for captured data (protobuf, console, intercept rules), ported from src/main
 
 pub mod console_format;
-pub mod exec_trace;
 pub mod intercept_match;
-pub mod listeners;
 pub mod protobuf_decode;
-pub mod script_registry;
 
 /// What JavaScript's `\s` and `String.prototype.trim` call whitespace. Rust's
 /// `char::is_whitespace` differs on U+0085 (not JS whitespace) and U+FEFF (is).

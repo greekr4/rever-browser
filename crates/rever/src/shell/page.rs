@@ -1,5 +1,5 @@
 //! The page view: paints the active tab's frame and forwards mouse, wheel and keys to
-//! the engine. The bot-check button floats over its bottom-left corner.
+//! the engine.
 
 use std::str::FromStr;
 

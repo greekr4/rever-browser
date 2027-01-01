@@ -859,7 +859,6 @@ pub(super) fn picker_props(browser: &WeakEntity<Browser>, cx: &App) -> ModelPick
         chip_name,
         // One turn at a time: the model changes between turns.
         disabled: busy,
-        new_tab: false,
         column: None,
     }
 }

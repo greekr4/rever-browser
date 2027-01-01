@@ -11,7 +11,7 @@ rever-ui-kit = { path = "../rever-ui-kit" }
 rever-core = { path = "../rever-core" }
 # Storage (the localStorage stand-in) and the JSON pretty-printer.
 rever-ui-state = { path = "../rever-ui-state" }
-# CliData and the helpers the CLI editor and the agent bridge call.
+# CliData and the helpers the CLI editor calls.
 rever-cli-spec = { path = "../rever-cli-spec" }
 serde = { version = "1", features = ["derive"] }
 # preserve_order: JSON.parse keeps key order. float_roundtrip: a number must parse to

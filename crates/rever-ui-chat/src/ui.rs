@@ -30,7 +30,6 @@ pub(crate) struct Tokens {
     pub accent_text: Rgba,
     pub accent_soft: Rgba,
     pub accent_border: Rgba,
-    pub shadow: Rgba,
     pub chip_ok_bg: Rgba,
     pub chip_ok_border: Rgba,
     pub chip_ok_text: Rgba,
@@ -52,7 +51,6 @@ impl Tokens {
                 accent_text: rgb(0x4a8fff),
                 accent_soft: rgba(0x508cff2e),
                 accent_border: rgba(0x78aaff59),
-                shadow: rgba(0x00000066),
                 chip_ok_bg: rgb(0x1f2a1f),
                 chip_ok_border: rgb(0x2a4a2a),
                 chip_ok_text: rgb(0xaaeeaa),
@@ -69,7 +67,6 @@ impl Tokens {
                 accent_text: rgb(0x1c56bd),
                 accent_soft: rgba(0x2f6fed24),
                 accent_border: rgba(0x2f6fed59),
-                shadow: rgba(0x00000029),
                 chip_ok_bg: rgb(0xe7f6e9),
                 chip_ok_border: rgb(0xbfe3c4),
                 chip_ok_text: rgb(0x1f7a34),
@@ -346,22 +343,6 @@ pub(crate) fn svg_paint(color: Rgba) -> (String, f32) {
             byte(color.b)
         ),
         color.a.clamp(0.0, 1.0),
-    )
-}
-
-/// The magnifier of the model menu's search field (the component's inline SVG).
-pub(crate) fn search_icon(size: f32, color: Rgba) -> Img {
-    let (paint, opacity) = svg_paint(color);
-    let open = svg_open(
-        size,
-        &format!(
-            "fill=\"none\" stroke=\"{paint}\" stroke-opacity=\"{opacity}\" stroke-width=\"2\" \
-             stroke-linecap=\"round\""
-        ),
-    );
-    svg_image(
-        format!("{open}<circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"M21 21l-4.3-4.3\"/></svg>"),
-        size,
     )
 }
 

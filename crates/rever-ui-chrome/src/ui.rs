@@ -1,11 +1,11 @@
 //! Pieces the chrome widgets share: the styles.css tokens the kit's theme does not
-//! carry yet, the `title` tooltip and the browser's text metrics.
+//! carry yet and the `title` tooltip.
 
 use std::rc::Rc;
 
 use gpui::{
-    AnyView, App, BoxShadow, Context, Div, ElementId, Hsla, Rgba, SharedString, Stateful, TextRun,
-    Window, div, font, point, prelude::*, px, rgb, rgba,
+    AnyView, App, BoxShadow, Context, Div, ElementId, Hsla, Rgba, SharedString, Stateful, Window,
+    div, point, prelude::*, px, rgb,
 };
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::{Theme, ThemeMode};
@@ -26,11 +26,6 @@ pub type LookFn = Rc<dyn Fn(&App) -> Look>;
 pub(crate) struct Tokens {
     pub theme: Theme,
     pub surface: Rgba,
-    pub accent_soft: Rgba,
-    pub accent_border: Rgba,
-    pub proxy_tab_bg: Rgba,
-    pub proxy_tab_text: Rgba,
-    pub proxy_tab_dot: Rgba,
 }
 
 impl Tokens {
@@ -41,21 +36,11 @@ impl Tokens {
             Self {
                 theme,
                 surface: rgb(0x1a1a1a),
-                accent_soft: rgba(0x508cff2e),
-                accent_border: rgba(0x78aaff59),
-                proxy_tab_bg: rgb(0x241a2e),
-                proxy_tab_text: rgb(0xc9aaee),
-                proxy_tab_dot: rgb(0xa06fe0),
             }
         } else {
             Self {
                 theme,
                 surface: rgb(0xffffff),
-                accent_soft: rgba(0x2f6fed24),
-                accent_border: rgba(0x2f6fed59),
-                proxy_tab_bg: rgb(0xf4edfc),
-                proxy_tab_text: rgb(0x6b3fa8),
-                proxy_tab_dot: rgb(0x8a55d4),
             }
         }
     }
@@ -76,54 +61,6 @@ pub(crate) fn shadow(y: f32, blur: f32, color: Rgba) -> BoxShadow {
 /// `line-height: normal` (size + 2 for 9–13px); GPUI's own default is much taller.
 pub(crate) fn text(size: f32) -> Div {
     div().text_size(px(size)).line_height(px(size + 2.0))
-}
-
-/// The interface font: `-apple-system` and its kin in the stylesheet.
-pub(crate) const SANS: &str = ".SystemUIFont";
-
-/// Text as one line, the way HTML lays it out under `white-space: nowrap`: every run
-/// of spaces and line breaks is one space. A page's title can hold line breaks, and
-/// GPUI's line shaping does not accept them.
-pub(crate) fn single_line(text: &str) -> String {
-    text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// How wide `text` (already [`single_line`]) is at `size` in the interface font.
-pub(crate) fn natural_width(text: &str, size: f32, window: &Window) -> f32 {
-    let run = TextRun {
-        len: text.len(),
-        font: font(SANS),
-        color: Hsla::default(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let line = window
-        .text_system()
-        .shape_line(text.to_owned().into(), px(size), &[run], None);
-    f32::from(line.width).ceil()
-}
-
-/// One line (already [`single_line`]) `line` pixels tall, cut with an ellipsis at the
-/// width of the box this returns; the caller gives that box its width.
-///
-/// GPUI shapes an unwrapped text once, at its first measurement, and a flex item's
-/// first measurement is for its content size: the text would never be cut. An
-/// absolutely placed box is measured only when its parent is laid out for good.
-///
-/// That holds as long as every box around it, up to one of a set size, is a flex box:
-/// the layout engine sizes a block of unknown height by laying its children out, at
-/// whatever width it is trying, and tries every flex item at its narrowest.
-pub(crate) fn ellipsis(text: impl Into<SharedString>, line: f32) -> Div {
-    div().relative().h(px(line)).child(
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .truncate()
-            .child(text.into()),
-    )
 }
 
 /// A div with an id. The view tests find it by that id; elsewhere this is `div().id(id)`.
