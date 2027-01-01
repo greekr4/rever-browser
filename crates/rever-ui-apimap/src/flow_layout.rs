@@ -151,8 +151,9 @@ fn column_h(min: f32, k: f32, calls: impl Iterator<Item = usize>) -> f32 {
     calls.map(|c| min.max(k * c as f32)).sum()
 }
 
-fn class_of(code: u16) -> u16 {
-    code / 100 * 100
+/// The class of `code`. One below 100 is no code of a site and stays by itself.
+pub(crate) fn class_of(code: u16) -> u16 {
+    if code < 100 { code } else { code / 100 * 100 }
 }
 
 /// Gap above each status node: 4px inside a class, `class_gap` where the class changes.
@@ -400,10 +401,9 @@ pub fn layout(leaves: &[Leaf], width: f32, height: f32) -> FlowLayout {
         .zip(&gaps)
         .map(|(&(code, calls), gap)| {
             y += gap;
-            let key = if class_only {
-                format!("s:{}xx", code / 100)
-            } else {
-                format!("s:{code}")
+            let key = match code {
+                100.. if class_only => format!("s:{}xx", code / 100),
+                _ => format!("s:{code}"),
             };
             let node = StatusNode {
                 key,
@@ -544,6 +544,8 @@ pub fn related(layout: &FlowLayout, hover: &Hover) -> (Vec<usize>, Vec<String>) 
 
 #[cfg(test)]
 mod tests {
+    use rever_core::traffic::HELD;
+
     use super::*;
 
     const COMBOS: [(usize, usize); 4] = [(3, 1), (24, 3), (30, 4), (120, 12)];
@@ -774,6 +776,15 @@ mod tests {
         );
         assert_eq!(tight.statuses[2].key, "s:4xx");
         assert_eq!(tight.statuses[2].calls, 12);
+        // A held call and one that failed are no `0xx` together.
+        let mut other = leaves.clone();
+        other.extend([0, HELD].map(|c| leaf(c.into(), "a.test", &format!("/{c}"), 1, &[(c, 1)])));
+        let keys = layout(&other, 1020.0, 128.0).statuses;
+        let keys: Vec<_> = keys.into_iter().take(3).map(|s| (s.key, s.calls)).collect();
+        assert_eq!(
+            keys,
+            [("s:0", 1), ("s:1", 1), ("s:2xx", 12)].map(|(k, n)| (k.to_owned(), n))
+        );
         let roomy = layout(&leaves, 1020.0, 868.0);
         assert!(roomy.statuses.iter().all(|s| !s.class_only));
         assert_eq!(roomy.statuses.len(), codes.len());

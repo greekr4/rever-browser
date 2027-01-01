@@ -961,33 +961,35 @@ impl Browser {
 
         let findings_section = if api { None } else { self.findings_section(cx) };
 
-        // Fenced run with nothing found: say plainly that 0 is "fenced off", not clean.
+        // Fenced or stopped run with nothing found: say plainly that 0 is not clean.
         let red_team_scan = scan.is_some_and(|scan| scan.purpose() == ScanPurpose::RedTeam);
-        let fence_notice: Option<AnyElement> =
-            (red_team_scan && fenced && findings == 0).then(|| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .p(px(8.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(theme.status_warn)
-                    .bg(theme.surface_3)
-                    .text_size(px(11.0))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.status_warn)
-                            .child(format!("🛡 {}", lang.t("scan.panel.fenced"))),
-                    )
-                    .child(
-                        div()
-                            .text_color(theme.text_dim)
-                            .child(lang.t("scan.panel.fencedNote")),
-                    )
-                    .into_any_element()
-            });
+        let unchecked = scan
+            .and_then(|scan| scan.unchecked_note(lang))
+            .map(|note| (lang.t("scan.view.stopped").to_owned(), note));
+        let fence_notice = (red_team_scan && fenced && findings == 0).then(|| {
+            let title = format!("🛡 {}", lang.t("scan.panel.fenced"));
+            (title, lang.t("scan.panel.fencedNote"))
+        });
+        let empty_notices = [unchecked, fence_notice].into_iter().flatten();
+        let empty_notices = empty_notices.map(|(title, note)| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(theme.status_warn)
+                .bg(theme.surface_3)
+                .text_size(px(11.0))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.status_warn)
+                        .child(title),
+                )
+                .child(div().text_color(theme.text_dim).child(note))
+        });
 
         div()
             .id("scan-setup")
@@ -1011,7 +1013,7 @@ impl Browser {
                 setup_column()
                     .child(banner_el)
                     .child(top)
-                    .children(fence_notice)
+                    .children(empty_notices)
                     .children(actions),
             )
             // A child of its own, so that the page can scroll to it (`FINDINGS_PLACE`).

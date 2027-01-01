@@ -1,6 +1,7 @@
 use rever_cli_spec::cli_spec::{CliCommand, CliEffect, CliParam, CliParamKind, Record};
 use rever_cli_spec::shelf::ShelfEndpoint;
 use rever_core::call_kind::CallKind;
+use rever_core::traffic::HELD;
 use rever_scan_report::{
     Analysis, EndpointRow, ReportInput, ReportKind, ReportMeta, Summary, Suspicion, Table, render,
     render_in,
@@ -623,6 +624,48 @@ fn api_report_escapes_names_flags_and_headers() {
             "curl -sS -A &quot;$UA&quot; -X GET &quot;$BASE/api/&lt;b&gt;&amp;\\&quot;x?"
         )
     );
+}
+
+#[test]
+fn a_card_says_that_a_call_was_held_when_the_site_gave_no_status() {
+    let mut rows = ["/held", "/both", "/alone", "/old"].map(|path| row("POST", path));
+    let of_shelf = |row: &mut EndpointRow, status| row.shelf.as_mut().unwrap().last_status = status;
+    rows[0].statuses = vec![HELD];
+    of_shelf(&mut rows[0], 0);
+    rows[1].statuses = vec![200, HELD];
+    (rows[2].statuses, rows[2].shelf) = (vec![500, HELD], None);
+    // An older version wrote the 204 of the fence down as one of the site.
+    rows[3].statuses = vec![HELD];
+    of_shelf(&mut rows[3], 204);
+    for (lang, held, code, last) in [
+        (
+            Lang::En,
+            "Rever held it and did not send it.",
+            "held",
+            "Last status",
+        ),
+        (
+            Lang::Ko,
+            "Rever가 막아서 보내지 않았습니다.",
+            "막음",
+            "마지막 상태",
+        ),
+    ] {
+        let html = render_in(&api_input(rows.to_vec()), lang);
+        let card = |path: &str| {
+            let from = html.find(&format!("mono\">{path}</span>")).unwrap();
+            html[from..].split("</article>").next().unwrap()
+        };
+        for path in ["/held", "/old"] {
+            assert!(card(path).contains(held) && !card(path).contains(last));
+        }
+        for (path, status) in [("/both", 200), ("/alone", 500)] {
+            assert!(card(path).contains(&format!("{last} {status}.")), "{path}");
+            assert!(!card(path).contains(held), "{path}");
+        }
+        assert!(html.contains(&format!(">{code}</span>&nbsp;</div>")));
+        assert!(html.contains(&format!(">200 {code}</span>&nbsp;</div>")));
+    }
 }
 
 #[test]

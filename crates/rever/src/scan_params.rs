@@ -23,7 +23,7 @@ use rever_cli_spec::field_name::{is_uuid, long_hex};
 use rever_cli_spec::shelf::ShelfEndpoint;
 use rever_core::call_kind::{CallKind, call_kind, http_address};
 use rever_core::secret_scan::{is_sensitive_field, is_sign_in_key};
-use rever_core::traffic::{StoredRequest, TrafficStore};
+use rever_core::traffic::{StoredRequest, TrafficStore, status_text};
 use rever_scan_report::{EndpointRow, Table};
 use rever_ui_kit::i18n::Lang;
 use serde_json::Value;
@@ -496,6 +496,7 @@ fn copy_metadata(row: &StoredRequest, budget: &mut usize) -> Option<StoredReques
         request_post_data_base64: row.request_post_data_base64,
         request_post_data_truncated: row.request_post_data_truncated,
         response_body_truncated: row.response_body_truncated,
+        let_go: row.let_go,
         ..Default::default()
     })
 }
@@ -779,7 +780,7 @@ pub(crate) fn params(endpoint: &ShelfEndpoint, calls: &[&StoredRequest]) -> Para
                 }
             }
         }
-        if let Some(status) = call.status.filter(|status| *status > 0)
+        if let Some(status) = call.site_status().filter(|status| *status > 0)
             && !statuses.contains(&status)
         {
             statuses.push(status);
@@ -1173,7 +1174,7 @@ pub(crate) fn tables(params: &Params, lang: Lang) -> Vec<Table> {
                 "{codes}",
                 &codes
                     .iter()
-                    .map(u16::to_string)
+                    .map(|code| status_text(*code, lang.t("status.held")))
                     .collect::<Vec<_>>()
                     .join(&t("apiScan.params.or")),
             )
@@ -1234,7 +1235,7 @@ pub(crate) fn operation_rows(
                 }
             }
             for (does, calls) in found {
-                let statuses = calls.iter().filter_map(|call| call.status);
+                let statuses = calls.iter().filter_map(|call| call.site_status());
                 let statuses: BTreeSet<u16> = statuses.filter(|status| *status > 0).collect();
                 let read = &calls[..calls.len().min(CALLS_READ)];
                 rows.push(EndpointRow {
@@ -1266,12 +1267,14 @@ fn operation_table<'a>(
         for does in names_of(call, operations) {
             let (count, statuses) = found.entry(does).or_default();
             *count += 1;
-            statuses.extend(call.status.filter(|status| *status > 0));
+            statuses.extend(call.site_status().filter(|status| *status > 0));
         }
     }
     let t = |key: &'static str| lang.t(key).to_owned();
     let row = |(does, (count, statuses)): (&String, &(usize, BTreeSet<u16>))| {
-        let statuses: Vec<String> = statuses.iter().map(u16::to_string).collect();
+        let held = lang.t("status.held");
+        let statuses = statuses.iter().map(|code| status_text(*code, held));
+        let statuses: Vec<String> = statuses.collect();
         vec![does.clone(), count.to_string(), statuses.join(", ")]
     };
     (!found.is_empty()).then(|| Table {
@@ -3333,6 +3336,54 @@ mod tests {
                 .caption
                 .contains("captured calls: 1")
         );
+    }
+
+    #[test]
+    fn a_call_that_was_held_has_no_204_in_the_tables() {
+        let hosts = hosts(vec![structure("POST", "/q")]);
+        let ask = |name: &str, status: u16| {
+            let body = format!(r#"{{"operationName":"{name}","query":"query {name} {{ x }}"}}"#);
+            call("POST", &format!("{BASE}/q"), Some(&body), status, "")
+        };
+        let held = StoredRequest {
+            request_id: format!("{}7", rever_core::traffic::HOOK_ID),
+            ..ask("Close", 204)
+        };
+        let rows = [ask("Orders", 200), held];
+        for (lang, both, one) in [
+            (Lang::En, "held or 200", "held"),
+            (Lang::Ko, "막음 또는 200", "막음"),
+        ] {
+            let tables = endpoint_tables(&hosts, &rows, lang);
+            let tables = tables.values().next().unwrap();
+            assert_eq!(
+                tables[0].rows,
+                [["Close", "1", one], ["Orders", "1", "200"]]
+            );
+            let answer = tables.iter().find(|table| table.caption.contains(both));
+            assert!(answer.is_some(), "{tables:?}");
+            assert!(!format!("{tables:?}").contains("204"));
+        }
+    }
+
+    /// A rule held it and let it go: the 204 is one of the site.
+    #[test]
+    fn a_copied_row_keeps_what_became_of_it() {
+        use rever_core::traffic::{HELD, HOOK_ID, LetGo};
+        for (let_go, status) in [(LetGo::No, HELD), (LetGo::Sent, 204)] {
+            let row = StoredRequest {
+                request_id: format!("{HOOK_ID}7"),
+                tab_id: Some(7),
+                let_go,
+                ..call("POST", &format!("{BASE}/q"), None, 204, "")
+            };
+            let mut scan = crate::scan::ScanRun::new(BASE, 1, "full");
+            scan.take_in(&[format!("POST {BASE}/q")], &[(&row).into()]);
+            let seen = scan.capture.lock().unwrap().map.sorted();
+            assert_eq!(seen[0].statuses, [status]);
+            let kept = KeptCalls::default().merged(&[Arc::new(row)], 0, &[7].into());
+            assert_eq!(kept[0].site_status(), Some(status));
+        }
     }
 
     #[test]

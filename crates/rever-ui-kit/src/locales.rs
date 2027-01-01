@@ -1762,6 +1762,11 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "The scan was stopped before its end. What is not listed here may not have been checked.",
         "스캔이 끝나기 전에 멈췄습니다. 여기에 없는 것은 점검하지 않은 것일 수 있습니다.",
     ),
+    (
+        "scan.stoppedUnchecked",
+        "The scan was stopped before its checks ran. No finding here does not mean that the site is safe.",
+        "점검을 시작하기 전에 스캔을 멈췄습니다. 발견 항목이 없어도 안전하다는 뜻은 아닙니다.",
+    ),
     ("scan.tab.error", "Error", "오류"),
     ("scan.tab.found", "{n} found", "발견 {n}"),
     ("scan.tab.loading", "Loading", "로딩"),
@@ -1908,6 +1913,7 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("scan.view.skipped", "skipped", "건너뜀"),
     ("scan.view.starting", "Starting", "시작하는 중"),
     ("scan.view.starts", "starts", "시작"),
+    ("scan.view.stopped", "Stopped", "멈춤"),
     ("scan.view.target", "TARGET TAB", "대상 탭"),
     ("scan.view.thinking", "thinking", "생각하는 중"),
     ("scan.view.waiting", "Waiting", "기다리는 중"),
@@ -1944,6 +1950,12 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "읽을 수 없는 스코프 규칙입니다: {rule}. 고쳐서 스코프를 다시 저장할 때까지 에이전트와 스캔은 아무것도 보내지 않습니다.",
     ),
     ("spaces.agentRunning", "agent running", "에이전트 실행 중"),
+    ("status.held", "held", "막음"),
+    (
+        "status.heldNote",
+        "Rever held it and did not send it.",
+        "Rever가 막아서 보내지 않았습니다.",
+    ),
     ("tab.close", "Close tab", "탭 닫기"),
     (
         "tab.isolatedDot",

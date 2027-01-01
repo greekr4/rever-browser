@@ -35,6 +35,7 @@ pub(crate) use rever_core::traffic::hidden_report_endpoint as hidden_endpoint;
 use rever_core::traffic::{ListFilter, TrafficStore};
 use rever_core::traffic::{StoredRequest, only_missing};
 use rever_scan_report::{EndpointRow, ReportInput, ReportKind, ReportMeta, SOURCE_MAP};
+use rever_scope::fence;
 use rever_tools_browser::explore_ledger::Unpressed;
 use rever_tools_redteam::findings::Finding;
 use rever_ui_apimap::api_map_panel::{ApiEndpoint, host_of};
@@ -1764,9 +1765,32 @@ pub(crate) fn path_row(url: &url::Url) -> String {
 /// `/list.php?mode=del`, `/cart?remove_item`. Without that the row would be the page itself. Of a
 /// value that the report masks only the word is shown: `/login?return=…delete`.
 pub(crate) fn takes_row(url: &url::Url) -> String {
+    said_row(url, fence::taken_by, fence::takes_away)
+}
+
+/// [`takes_row`] of a link that ends the session: `/?do=logout`.
+pub(crate) fn ends_row(url: &url::Url) -> String {
+    said_row(url, fence::signed_out_by, fence::signs_out)
+}
+
+/// [`path_row`] with the pair of the query that says what the link does (`said_by`), or with its
+/// route behind a `#` when nothing before that `says` it: `/#/account/delete`.
+fn said_row(
+    url: &url::Url,
+    said_by: fn(&url::Url) -> Option<(&str, String)>,
+    says: fn(&str) -> bool,
+) -> String {
     let path = path_row(url);
-    let Some((pair, word)) = rever_scope::fence::taken_by(url) else {
-        return path;
+    let Some((pair, word)) = said_by(url) else {
+        let route = fence::route_of(url.as_str());
+        return match route.filter(|_| !says(url.as_str())) {
+            Some(route) => {
+                let bang = url.fragment().is_some_and(|route| route.starts_with('!'));
+                let mark = if bang { "#!" } else { "#" };
+                format!("{path}{mark}{}", said_row(&route, said_by, says))
+            }
+            None => path,
+        };
     };
     let name = pair.split('=').next().unwrap_or(pair);
     if name.to_lowercase().contains(&word) {
@@ -5481,27 +5505,41 @@ send('/api/orders/latest', init);";
                 ("https://a.test/may.csv", home),
                 // What a deletion has in its query says nothing here.
                 ("https://a.test/account/7/SignOut?cancel_url=/home", home),
+                // Only the query or the route says it, and the row of its page does not.
+                ("https://a.test/home?y=1&do=logout", home),
+                ("https://a.test/home?userLogout", home),
+                (
+                    "https://a.test/home?next=%2Flogout%3Fof%3Djane@example.com",
+                    home,
+                ),
+                ("https://a.test/#/users/7/logout", home),
+                ("https://a.test/#!/me?do=logout", home),
+                // Its text said it.
+                ("https://a.test/#/leave", home),
             ];
-            let captured = [StoredRequest {
+            let captured = [links[2].0, home].map(|url| StoredRequest {
                 method: "GET".to_owned(),
-                url: links[2].0.to_owned(),
+                url: url.to_owned(),
                 status: Some(200),
                 ..StoredRequest::default()
-            }];
+            });
             let place = Lang::En.t("apiScan.map.endsSession");
-            let rows = link_rows(&links, place, path_row, &captured, &listed);
+            let rows = link_rows(&links, place, ends_row, &captured, &listed);
             let shown = rows
                 .iter()
                 .map(|row| (&*row.path, row.calls, row.named_in.as_deref()));
+            let link = |path| (path, 0, Some("a link on /home that ends the session"));
             assert_eq!(
                 shown.collect::<Vec<_>>(),
                 [
-                    (
-                        "/account/:id/SignOut",
-                        0,
-                        Some("a link on /home that ends the session")
-                    ),
-                    ("/may.csv", 1, None)
+                    link("/account/:id/SignOut"),
+                    ("/may.csv", 1, None),
+                    link("/home?do=logout"),
+                    link("/home?userLogout"),
+                    link("/home?next=…logout"),
+                    link("/#/users/:id/logout"),
+                    link("/#!/me?do=logout"),
+                    link("/#/leave"),
                 ]
             );
         }
@@ -5524,6 +5562,8 @@ send('/api/orders/latest', init);";
                 "https://a.test/list.php?mode=cancel&id=7",
                 "https://a.test/login?return=%2Faccount%2Fdelete",
                 "https://a.test/booking/cancel/Tq7LmZ0xVb3KdR9w",
+                "https://a.test/#/account/7/delete",
+                "https://a.test/#!/list?mode=del&id=7",
                 "https://a.test/newsletter/unsubscribe/jane@example.com",
                 "https://a.test/newsletter/remove/jane%40example.com",
             ]
@@ -5556,6 +5596,8 @@ send('/api/orders/latest', init);";
                     "/list.php?mode=cancel",
                     "/login?return=…delete",
                     "/booking/cancel/:id",
+                    "/#/account/:id/delete",
+                    "/#!/list?mode=del",
                 ]
             );
             let shown = |path: &&str| path.starts_with("/newsletter/") && !path.contains("jane");
@@ -6159,6 +6201,7 @@ send('/api/orders/latest', init);";
     /// own in the report, sent or held by the app.
     #[test]
     fn a_server_action_has_a_row_beside_the_call_that_reads_its_page() {
+        use rever_core::traffic::HELD;
         use rever_ui_apimap::api_map_panel::EndpointMap;
         let target = "https://www.made-up.test/";
         let row = |id: &str, method: &str, query: &str, status: u16| StoredRequest {
@@ -6173,7 +6216,8 @@ send('/api/orders/latest', init);";
             tab_id: Some(1),
             ..StoredRequest::default()
         };
-        for (id, status) in [("sent", 200), ("servo-4", 204)] {
+        // The fence held the second one.
+        for (id, status, shown) in [("sent", 200, 200), ("servo-4", 204, HELD)] {
             let mut action = row(id, "POST", "", status);
             action.request_headers = Some(
                 [
@@ -6212,7 +6256,7 @@ send('/api/orders/latest', init);";
                 listed,
                 [
                     ("GET", "/notes/new", vec![200]),
-                    ("POST", "/notes/new", vec![status])
+                    ("POST", "/notes/new", vec![shown])
                 ]
             );
         }

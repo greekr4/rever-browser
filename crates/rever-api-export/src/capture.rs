@@ -255,7 +255,7 @@ pub fn captured_call(row: &StoredRequest) -> CapturedCall {
         kind: call_kind(row).unwrap_or_default(),
         resource_type: Some(row.resource_type.clone()),
         status: row.status,
-        held: row.kept_back(),
+        held: row.held_by_fence(),
         mime_type: row.mime_type.clone(),
         request_headers: headers.map(|headers| headers.clone().into_iter().collect()),
         request_post_data: body_to_compile(row),
@@ -665,6 +665,8 @@ mod tests {
     }
 
     mod shelf {
+        use rever_core::traffic::HOOK_ID;
+
         use super::*;
 
         #[test]
@@ -730,6 +732,16 @@ mod tests {
                     Some(r#"{"id":9}"#),
                 )
             );
+            // The fence answers 204, and an intercept rule what the user wrote.
+            let held = |status: u16| {
+                let row = StoredRequest {
+                    request_id: format!("{HOOK_ID}7"),
+                    status: Some(status),
+                    ..row.clone()
+                };
+                captured_call(&row).held
+            };
+            assert!(held(204) && !held(200));
         }
 
         /// A HAR file has U+FFFD for the bytes of a picture, and the store cuts a large body.

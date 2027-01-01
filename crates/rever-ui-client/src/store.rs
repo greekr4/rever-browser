@@ -325,9 +325,11 @@ impl ClientStore {
         }
         let mut change = self.shelf.ingest(&calls, now);
         for (row, messages) in news {
+            // The answer to a call that never went out is not one of the site.
+            let status = row.status.filter(|_| !row.held_by_fence());
             let site = self
                 .shelf
-                .note_messages(&row.method, &row.url, row.status, messages);
+                .note_messages(&row.method, &row.url, status, messages);
             if let Some(site) = site.filter(|site| !change.changed.iter().any(|url| url == site)) {
                 change.changed.push(site.to_owned());
             }
@@ -561,6 +563,26 @@ pub(crate) mod tests {
             .collect();
         seen.sort();
         assert_eq!(seen, [("GET", 200, Some(2)), ("POST", 201, Some(1))]);
+        // The fence held the next one: its 204 is not one of the site.
+        let held = stream("servo-4", "POST", 204, "");
+        traffic.lock().unwrap().upsert(held, 6_000);
+        store.ingest(&traffic, 7_000);
+        let endpoints = &store.shelf().sites()[0].endpoints;
+        let mut last: Vec<_> = endpoints.iter().map(|e| e.last_status).collect();
+        last.sort();
+        assert_eq!(last, [200, 201]);
+        // An intercept rule of the user answered these, and the user wrote their status.
+        let mut by_rule = answered("servo-6", "GET", "https://a.test/orders", "XHR");
+        by_rule.status = Some(418);
+        let rows = [stream("servo-5", "POST", 200, ""), by_rule];
+        for row in rows {
+            traffic.lock().unwrap().upsert(row, 8_000);
+        }
+        store.ingest(&traffic, 9_000);
+        let endpoints = &store.shelf().sites()[0].endpoints;
+        let mut last: Vec<_> = endpoints.iter().map(|e| e.last_status).collect();
+        last.sort();
+        assert_eq!(last, [200, 200, 418]);
     }
 
     #[test]

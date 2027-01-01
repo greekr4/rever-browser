@@ -69,8 +69,8 @@ pub(crate) struct Card {
     pub number: Option<u32>,
     pub endpoint: SharedString,
     pub query: SharedString,
+    /// [`rever_core::traffic::HELD`] for a call that never went out.
     pub status: Option<u16>,
-    pub status_text: SharedString,
     pub shape: Option<SharedString>,
     picture: Option<ImageId>,
 }
@@ -96,12 +96,7 @@ fn query_names(url: &str) -> SharedString {
 
 impl Card {
     fn response(&mut self, row: &StoredRequest) -> bool {
-        if let Some(status) = row.status
-            && self.status != Some(status)
-        {
-            self.status = Some(status);
-            self.status_text = status.to_string().into();
-        }
+        self.status = row.site_status().or(self.status);
         if row.response_body.is_none() {
             return row.response_body_error.is_some() || row.completed_at.is_some();
         }
@@ -190,7 +185,6 @@ impl Discoveries {
                 .into(),
             query: query_names(&row.url),
             status: None,
-            status_text: "…".into(),
             shape: None,
             picture,
         };

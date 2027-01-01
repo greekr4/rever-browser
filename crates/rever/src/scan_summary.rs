@@ -21,7 +21,7 @@ use rever_cli_spec::cli_spec::{CliParam, Record};
 use rever_cli_spec::shelf::ShelfSite;
 #[cfg(test)]
 use rever_core::call_kind::CallKind;
-use rever_core::traffic::StoredRequest;
+use rever_core::traffic::{StoredRequest, status_text};
 use rever_scan_report::{EndpointRow, ReportInput, Summary};
 use serde_json::Value;
 
@@ -243,7 +243,10 @@ fn line(row: &EndpointRow, captured: &[StoredRequest], masked: &HashSet<String>)
     statuses.sort_unstable();
     statuses.dedup();
     if !statuses.is_empty() {
-        let statuses: Vec<String> = statuses.iter().map(u16::to_string).collect();
+        let statuses = statuses
+            .iter()
+            .map(|code| status_text(*code, "held by Rever and not sent"));
+        let statuses: Vec<String> = statuses.collect();
         parts.push(format!("status: {}", statuses.join(", ")));
     }
     parts.extend(response_shape(row, captured, masked).map(|shape| format!("response: {shape}")));

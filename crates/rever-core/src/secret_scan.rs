@@ -378,7 +378,7 @@ pub fn is_secret_param_among(name: &str, names: &[String]) -> bool {
 }
 
 /// The lowercased words of a name: `otpCode` and `otp_code` are `otp code`.
-fn name_words(name: &str) -> Vec<String> {
+pub fn name_words(name: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut previous_lower = false;

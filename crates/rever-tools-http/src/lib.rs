@@ -27,7 +27,7 @@ pub use send::{
     Answers, NoAnswer, SILENCE, STOPPED, SendOutcome, count_answer_of_page, send, send_aside,
     send_fenced, send_once, send_verified, send_verified_passing, send_verified_same_origin,
     send_verified_sign_in, sent_on_this_thread, stop_on, take_held, unanswered_on_this_thread,
-    with_answers,
+    unless_stopped, with_answers,
 };
 pub use site_wait::{measured, pause_on, tell, turned_away, wait_for_site};
 

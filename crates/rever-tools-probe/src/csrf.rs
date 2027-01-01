@@ -36,6 +36,8 @@ use std::time::Duration;
 use regex::Regex;
 use rever_analysis::endpoint_template::is_id;
 use rever_analysis::unread::is_key;
+use rever_cli_spec::cli_spec::{dangerous_intent, may_order};
+use rever_core::secret_scan::name_words;
 use rever_core::traffic::Headers;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
@@ -316,6 +318,143 @@ fn same_outcome(whole: &SendOutcome, forged: &SendOutcome) -> bool {
 /// the form.
 fn taken(out: &SendOutcome) -> bool {
     out.answered() && (200..300).contains(&out.status)
+}
+
+/// Words that the last part of a path begins with when the call looks something up. Behind
+/// another word only [`LOOKS_UP_LAST`] say so: a `wish-list` and a `mail-filter` take entries.
+const LOOKS_UP: [&str; 11] = [
+    "autocomplete",
+    "browse",
+    "fetch",
+    "filter",
+    "find",
+    "get",
+    "list",
+    "lookup",
+    "query",
+    "search",
+    "suggest",
+];
+
+const LOOKS_UP_LAST: [&str; 4] = ["autocomplete", "lookup", "search", "suggest"];
+
+/// The fields of a search or of a list, letters only. The ones in [`BESIDE_A_SEARCH`] count
+/// only next to one of these: `order=17` alone can pay it.
+const SEARCHES: [&str; 14] = [
+    "cursor",
+    "filters",
+    "keyword",
+    "keywords",
+    "offset",
+    "orderby",
+    "page",
+    "pagesize",
+    "perpage",
+    "q",
+    "query",
+    "searchterm",
+    "sort",
+    "sortby",
+];
+const BESIDE_A_SEARCH: [&str; 16] = [
+    "categories",
+    "category",
+    "dir",
+    "direction",
+    "draw",
+    "lang",
+    "length",
+    "limit",
+    "locale",
+    "order",
+    "size",
+    "start",
+    "tag",
+    "tags",
+    "term",
+    "type",
+];
+
+/// The ones that hold what somebody types. `q=delete account` changes nothing.
+const TYPED: [&str; 7] = [
+    "keyword",
+    "keywords",
+    "q",
+    "query",
+    "search",
+    "searchterm",
+    "term",
+];
+
+/// The letters of the name of a field: `search_term` and `searchTerm` are one.
+fn letters(name: &str) -> String {
+    let letters = name.chars().filter(char::is_ascii_alphabetic);
+    letters.map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// Whether a field called `name` is one of a search, and whether it is so without another one.
+fn searches(name: &str) -> Option<bool> {
+    let plain = letters(name);
+    let name = name.to_ascii_lowercase();
+    let own = ["filter", "search"].contains(&name.split(['[', '_', '-']).next()?)
+        || SEARCHES.contains(&plain.as_str());
+    (own || BESIDE_A_SEARCH.contains(&plain.as_str())).then_some(own)
+}
+
+/// Why the POST or PUT `spec` may change nothing: its address or all its fields are those of a
+/// search, and no word in it names a change. A site sends a filter that is too long for an
+/// address this way.
+fn looks_up(spec: &RequestSpec) -> Option<String> {
+    let url = Url::parse(&spec.url).ok()?;
+    let method = spec.method.to_ascii_uppercase();
+    let body = spec.body.as_deref().unwrap_or_default();
+    let form_data = body.starts_with("--");
+    let uploads = form_data && body.contains("filename=");
+    if !["POST", "PUT"].contains(&method.as_str()) || uploads || dangerous_intent(url.path()) {
+        return None;
+    }
+    let mut fields: Vec<(String, String)> = match serde_json::from_str::<Value>(body) {
+        Ok(Value::Object(fields)) => fields
+            .into_iter()
+            .map(|(name, value)| (name, value.to_string()))
+            .collect(),
+        _ if form_data => parts(body)
+            .into_iter()
+            .map(|(name, value)| (name, body[value].to_owned()))
+            .collect(),
+        _ => url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect(),
+    };
+    fields.extend(url.query_pairs().into_owned());
+    let changes = |(name, value): &(String, String)| {
+        let says = || dangerous_intent(name) || dangerous_intent(value) || may_order(name, value);
+        value.contains("mutation") || !TYPED.contains(&letters(name).as_str()) && says()
+    };
+    if fields.iter().any(changes) {
+        return None;
+    }
+    let last = url.path().trim_end_matches('/').rsplit('/').next()?;
+    let last = last.split('.').next().unwrap_or(last);
+    let words = name_words(last);
+    let says = |word: Option<&String>, known: &[&str]| {
+        word.filter(|word| known.contains(&word.as_str())).cloned()
+    };
+    let named = says(words.first(), &LOOKS_UP).or_else(|| says(words.last(), &LOOKS_UP_LAST));
+    if let Some(word) = named {
+        return Some(format!("its address says {word}"));
+    }
+    // `/filters` keeps the one that it gets a name for.
+    let has_name = |(name, _): &(String, String)| name_words(name).pop().as_deref() == Some("name");
+    if says(words.last(), &["filters", "searches"]).is_some() && fields.iter().any(has_name) {
+        return None;
+    }
+    let kinds = fields.iter().map(|(name, _)| searches(name));
+    let kinds = kinds.collect::<Option<Vec<bool>>>()?;
+    let names: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
+    kinds
+        .contains(&true)
+        .then(|| format!("its fields are those of a search: {}", names.join(", ")))
 }
 
 /// A cookie's `SameSite` posture, weakest (most CSRF-exposed) last.
@@ -682,9 +821,12 @@ async fn as_a_stranger(base: &RequestSpec, secrets: &[Secret], names: &[&str]) -
         let note = "the server took it like the whole request".to_owned();
         // A `status` can be what the call sets.
         let asks = Url::parse(&base.url).ok().and_then(|url| only_asks(&url));
-        if let Some(word) = asks.filter(|word| *word != "status") {
+        let asks = asks.filter(|word| *word != "status");
+        let asks = asks.map(|word| format!("its address ends with {word}"));
+        // A 201 made something.
+        if let Some(why) = asks.or_else(|| looks_up(base).filter(|_| status != 201)) {
             let note = format!(
-                "{note}, and a call to an address that ends with {word} may only look something up: this proves nothing until it is seen to change something"
+                "{note}, and it may only look something up ({why}): this proves nothing until it is seen to change something"
             );
             return ActiveResult {
                 took: true,
@@ -703,7 +845,7 @@ impl Tool for CsrfProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "csrf_probe",
-            "Decide whether a state-changing request (POST/PUT/PATCH/DELETE) is protected against CSRF. OFFLINE it reads the captured request and its Set-Cookie responses and flags: no anti-CSRF token (no csrf/xsrf/_token/authenticity_token field in body or query and no X-CSRF-Token/X-XSRF-Token header) on a request that carries session cookies (candidate medium); the session cookie's SameSite (Strict defeats CSRF so no finding, Lax mitigates a cross-site POST so low, None or a missing attribute raises severity); and the classic form-POST case (urlencoded/multipart body with cookies and no token). It then optionally replays the request as the page of a stranger sends it: a cross-site Origin, no Referer, and without every value the stranger cannot know (a token by its name or by its random letters, a header no form sends). Only when the server takes that like the whole request is CSRF confirmed and `vulnerable` true; when it refuses, the token works and there is no finding. At most 3 sends, through the capture-not-send fence like cors_probe, so off a loopback / lab target nothing is sent and the verdict stays a candidate. Dedupe by (endpoint) and return a top-level `vulnerable` boolean. CSRF methodology adapted from Claude-BugHunter (CC-BY-4.0).",
+            "Decide whether a state-changing request (POST/PUT/PATCH/DELETE) is protected against CSRF. OFFLINE it reads the captured request and its Set-Cookie responses and flags: no anti-CSRF token (no csrf/xsrf/_token/authenticity_token field in body or query and no X-CSRF-Token/X-XSRF-Token header) on a request that carries session cookies (candidate medium); the session cookie's SameSite (Strict defeats CSRF so no finding, Lax mitigates a cross-site POST so low, None or a missing attribute raises severity); and the classic form-POST case (urlencoded/multipart body with cookies and no token). It then optionally replays the request as the page of a stranger sends it: a cross-site Origin, no Referer, and without every value the stranger cannot know (a token by its name or by its random letters, a header no form sends). Only when the server takes that like the whole request is CSRF confirmed and `vulnerable` true; when it refuses, the token works and there is no finding. A POST or PUT that reads like a search or a list (its address, or all its fields) stays a candidate, unless the answer is a 201. At most 3 sends, through the capture-not-send fence like cors_probe, so off a loopback / lab target nothing is sent and the verdict stays a candidate. Dedupe by (endpoint) and return a top-level `vulnerable` boolean. CSRF methodology adapted from Claude-BugHunter (CC-BY-4.0).",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured state-changing request (a form POST/PUT/PATCH/DELETE) that carries session cookies" },

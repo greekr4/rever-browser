@@ -201,6 +201,31 @@ async fn a_call_that_creates_something_is_no_injection() {
     }
 }
 
+/// A page that is asked for with GET reads no body.
+#[tokio::test]
+async fn a_parameter_that_a_call_does_not_have_goes_where_its_method_takes_one() {
+    for tool in ["sqli_probe", "cmd_probe"] {
+        for (call, in_query) in [
+            ("GET /hives", true),
+            ("GET /hives?page=1", true),
+            ("DELETE /hives", true),
+            ("POST /hives", false),
+        ] {
+            let site = Site::new(|_| (200, "hives".to_owned()));
+            site.captured("r", call, None, "hives");
+            let args = json!({ "requestId": "r", "param": "q" });
+            site.check(tool, args).await;
+            let seen = site.seen.lock().unwrap();
+            assert!(!seen.is_empty(), "{tool} {call}");
+            for asked in seen.iter() {
+                let query = asked.path.split_once('?').map_or("", |(_, query)| query);
+                let at = [query, &asked.body].map(|pairs| pairs.contains("q="));
+                assert_eq!(at, [in_query, !in_query], "{tool} {call}: {asked:?}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_answer_that_does_not_differ_takes_no_request_more_than_before() {
     for (tool, hit) in [("sqli_probe", "sqli"), ("nosqli_probe", "nosqli")] {
@@ -1355,8 +1380,13 @@ fn form_site(refuses: Refuses) -> Site {
         "/form" => (200, "<h1>Pay</h1><p>Fill in the form</p>".to_owned()),
         _ => refuses(asked).unwrap_or((303, "Location: /done\r\n\r\n".to_owned())),
     });
+    with_form(site, "/pay")
+}
+
+/// The app captured the form of `site` that goes to `path`.
+fn with_form(site: Site, path: &str) -> Site {
     let body = "k=k3Jq9ZtB7xVw2LmN&amount=5";
-    site.captured("r", "POST /pay", Some(body), "");
+    site.captured("r", &format!("POST {path}"), Some(body), "");
     let patch = RequestPatch {
         request_id: "r".to_owned(),
         request_headers: Some(
@@ -1444,11 +1474,103 @@ async fn a_token_that_nobody_checks_is_a_csrf() {
     assert_eq!(out["verdict"], "confirmed", "{out}");
 }
 
-/// A search that is sent as a form gives everybody the same page.
+/// A search or a list that is sent with POST or PUT changes nothing, so it stays a candidate. What
+/// can change something is proven, whatever its address begins with.
+#[tokio::test]
+async fn a_call_that_only_reads_is_no_proven_csrf_whatever_its_method() {
+    let search = "q=mug&page=2&sort=price";
+    let reads = [
+        ("POST", "/search", "amount=5"),
+        ("PUT", "/api/orders/list", "status=open&owner=7"),
+        ("POST", "/shop/productSearch.php", "text=mug"),
+        ("POST", "/api/getOrders", "since=2026"),
+        ("POST", "/products", search),
+        ("PUT", "/products", "filter%5Bcolor%5D=red&limit=20"),
+        (
+            "POST",
+            "/products",
+            r#"{"filter":{"color":"red"},"page":2}"#,
+        ),
+        ("POST", "/products?lang=en", search),
+        ("POST", "/filters", "filter%5Bcolor%5D=red"),
+        // Somebody searches for it.
+        ("POST", "/products", "q=delete+account"),
+        ("POST", "/search", "search_term=how+to+cancel"),
+    ];
+    let upload = "--b\r\nContent-Disposition: form-data; name=\"keywords\"\r\n\r\nsea\r\n\
+        --b\r\nContent-Disposition: form-data; name=\"category\"\r\n\r\nart\r\n\
+        --b\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a.png\"\r\n\r\nx\r\n--b--\r\n";
+    let changes = [
+        ("POST", "/products/getAll", "action=delete&id=7"),
+        ("POST", "/admin/users/list.php", "delete=7"),
+        ("POST", "/saved/deleteSearch", search),
+        ("POST", "/products", "order=17"),
+        ("POST", "/products", "q=mug&note=hello"),
+        ("POST", "/wish-list", "item=7"),
+        ("POST", "/graph", "query=mutation%7Bdrop%7D"),
+        ("DELETE", "/products", search),
+        ("PATCH", "/products", search),
+        ("POST", "/admin/list.php", "type=delete&id=7"),
+        ("POST", "/pages", "page=7&type=delete"),
+        (
+            "POST",
+            "/orders",
+            "filter%5Baction%5D=delete&filter%5Bid%5D=7",
+        ),
+        (
+            "POST",
+            "/filters",
+            "filter%5Bname%5D=x&filter%5Bcolor%5D=red",
+        ),
+        ("POST", "/members/list.php", "cmd=ban&id=7"),
+        ("POST", "/members/list.php", "mode=assign&user=7"),
+        ("POST", "/board/list.php", "mode=del&idx=7"),
+        ("POST", "/account?email=me%40x.test", "page=1&lang=en"),
+        ("POST", "/photos", upload),
+    ];
+    let calls = reads.map(|call| (call, true)).into_iter();
+    for ((method, path, body), reads) in calls.chain(changes.map(|call| (call, false))) {
+        let site = form_site(|_| None);
+        let call = format!("{method} {path} {body}");
+        let there = RequestPatch {
+            request_id: "r".to_owned(),
+            method: Some(method.to_owned()),
+            url: Some(format!("http://127.0.0.1:{}{path}", site.port)),
+            request_post_data: Some(body.to_owned()),
+            ..RequestPatch::default()
+        };
+        site.ctx.traffic.lock().unwrap().upsert(there, 9);
+        let out = site.check("csrf_probe", json!({ "requestId": "r" })).await;
+        let verdict = if reads { "candidate" } else { "confirmed" };
+        assert_eq!(out["verdict"], verdict, "{call}: {out}");
+        // A scan reads this one: the call gets a session, and the report has it as unproven.
+        assert_eq!(out["findingsCount"], 1, "{call}: {out}");
+        assert_eq!(out["vulnerable"], json!(!reads), "{call}: {out}");
+        let note = out["active"]["note"].as_str().unwrap();
+        let may_read = note.contains("may only look something up");
+        assert_eq!(may_read, reads, "{call}: {out}");
+    }
+    // What leads to another site shows nothing, so that call stays one to look at.
+    let away = "Location: https://pay.example/\r\n\r\n";
+    let site = with_form(Site::new(move |_| (302, away.to_owned())), "/getPlan");
+    let no_token = RequestPatch {
+        request_id: "r".to_owned(),
+        request_post_data: Some("amount=5".to_owned()),
+        ..RequestPatch::default()
+    };
+    site.ctx.traffic.lock().unwrap().upsert(no_token, 9);
+    let out = site.check("csrf_probe", json!({ "requestId": "r" })).await;
+    assert_eq!(out["verdict"], "candidate", "{out}");
+    // A search that is kept is made: the site says so with a 201.
+    let site = with_form(Site::new(|_| (201, "kept".to_owned())), "/find");
+    let out = site.check("csrf_probe", json!({ "requestId": "r" })).await;
+    assert_eq!(out["verdict"], "confirmed", "{out}");
+}
+
+/// A `check` can look something up and can tick it off.
 #[tokio::test]
 async fn a_form_that_may_only_look_something_up_is_no_proven_csrf() {
     for (path, verdict) in [
-        ("/search", "candidate"),
         ("/tasks/7/check/", "candidate"),
         ("/pay", "confirmed"),
         ("/orders/7/status", "confirmed"),

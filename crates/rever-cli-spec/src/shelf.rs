@@ -416,15 +416,14 @@ impl ShelfSite {
             .cloned();
         let seen = u32::try_from(command.evidence_request_ids.len()).unwrap_or(u32::MAX);
         // Ids are only good for this session, so one is enough: the newest call, and one that
-        // the app held only when the site answered none.
+        // the app held only when the site answered none. Such a call has no status of the site.
         let evidence = std::mem::take(&mut command.evidence_request_ids);
         let answered = |id: &&String| calls.get(id.as_str()).is_none_or(|call| !call.held);
         let real = evidence.iter().rev().find(answered);
         let only_held = real.is_none();
         let newest = real.or(evidence.last()).cloned();
-        let mut last_status = newest
-            .as_deref()
-            .and_then(|id| calls.get(id)?.status)
+        let last_status = real
+            .and_then(|id| calls.get(id.as_str())?.status)
             .filter(|status| *status != 0);
         command.evidence_request_ids = newest.into_iter().collect();
 
@@ -435,7 +434,6 @@ impl ShelfSite {
             Some(index) => {
                 let endpoint = &mut self.endpoints[index];
                 if only_held && endpoint.last_status != 0 {
-                    last_status = None;
                     let known = &endpoint.command.evidence_request_ids;
                     // One of an earlier session has none left.
                     if !known.is_empty() {
@@ -964,7 +962,7 @@ mod tests {
 
     /// The 204 of a call that the app held is no answer of the site.
     #[test]
-    fn a_held_call_gives_status_and_example_only_when_the_site_answered_none() {
+    fn a_held_call_gives_no_status_and_is_the_example_only_when_the_site_answered_none() {
         let held = |id: &str, url: &str| CapturedCall {
             status: Some(204),
             held: true,
@@ -990,7 +988,7 @@ mod tests {
         let (real, late) = (from_ref(&real), from_ref(&late));
         assert_eq!(shown(&[real, late]), of_the_site);
         assert_eq!(shown(&[late, real]), of_the_site);
-        assert_eq!(shown(&[late]), (204, "late".to_owned(), 1));
+        assert_eq!(shown(&[late]), (0, "late".to_owned(), 1));
         // The real call of an earlier session has left its status only.
         let mut shelf = Shelf::default();
         shelf.ingest(real, 1);

@@ -9,7 +9,7 @@ use rever_cli_spec::calls::is_listed_call;
 use rever_cli_spec::cli_spec::{answer_shape, fetched_asset, fold_values, looks_like_value};
 use rever_core::call_kind::{call_kind, http_address};
 use rever_core::endpoint_path::endpoint_path;
-use rever_core::traffic::StoredRequest;
+use rever_core::traffic::{StoredRequest, status_text};
 use rever_scope::scope::registrable_domain;
 use serde::Serialize;
 use url::Url;
@@ -70,7 +70,7 @@ impl OperationSummary {
             last_seen: 0,
         };
         for r in calls {
-            if let Some(status) = r.status
+            if let Some(status) = r.site_status()
                 && !all.statuses.contains(&status)
             {
                 all.statuses.push(status);
@@ -288,7 +288,10 @@ pub fn format_endpoints(
         let statuses = if sorted.is_empty() {
             String::new()
         } else {
-            let joined: Vec<String> = sorted.iter().map(u16::to_string).collect();
+            let joined: Vec<String> = sorted
+                .iter()
+                .map(|code| status_text(*code, "held by Rever and not sent"))
+                .collect();
             format!(" [{}]", joined.join(","))
         };
         format!("×{count}{statuses} last=#{id}")
@@ -731,6 +734,12 @@ mod tests {
             None,
         );
         assert!(out.contains("×2 [200,500] last=#2"));
+        let held = status(&format!("{}3", rever_core::traffic::HOOK_ID), 204);
+        let out = format_endpoints(&summarize_endpoints(&[held]), 50, None);
+        assert!(
+            out.contains("×1 [held by Rever and not sent] last="),
+            "{out}"
+        );
         let scope = EndpointScope {
             site: "example.com",
             other_sites: 0,

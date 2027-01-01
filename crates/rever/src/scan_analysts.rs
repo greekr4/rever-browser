@@ -27,7 +27,7 @@ use rever_analysis::source_scan::{
 };
 use rever_analysis::unread::{Masked, Unread, unread, without_values};
 use rever_core::secret_scan::{json_values, mask_body_secrets};
-use rever_core::traffic::StoredRequest;
+use rever_core::traffic::{StoredRequest, status_text};
 use rever_scan_report::{
     Analysis, EndpointRow, SOURCE_MAP, Suspicion, check_name, location, place_in,
 };
@@ -633,7 +633,11 @@ pub(crate) fn server_answers(
         else {
             continue;
         };
-        let mut lines = vec![format!("status: {}", answer.status.unwrap_or_default())];
+        let status = answer.site_status().unwrap_or_default();
+        let mut lines = vec![format!(
+            "status: {}",
+            status_text(status, "held by Rever and not sent")
+        )];
         lines.extend(
             headers(answer, ANSWER_HEADERS)
                 .into_iter()

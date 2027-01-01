@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use rever_control_server::as_tool_call;
 use rever_scope::site_pause::SitePause;
-use rever_tools_api::caller::{AgentId, as_own_agent};
+use rever_tool_profile::external_access::READ_TOOLS;
+use rever_tools_api::caller::{AgentId, as_action, as_own_agent};
 use rever_tools_api::tool::{ToolContext, ToolRegistry};
 use rever_tools_browser::browser::{OUTDATED, TICKS};
 use rever_tools_browser::explore_ledger::{
@@ -214,15 +215,18 @@ impl Hands for ScanTab {
         self.share.hears(self.tab, events)
     }
 
-    fn call(&self, tool: &str, args: Value) -> Result<String, String> {
-        match self.registry.find(tool) {
-            // As a worker of the scan: the dialogs and the windows that a press opens are its
-            // own and not the user's.
-            Some(tool) => answer_of(as_tool_call(as_own_agent(
-                presser_on(self.tab),
-                tool.call(&self.context, args),
-            ))),
-            None => Err(format!("no tool named {tool}")),
+    fn call(&self, name: &str, args: Value) -> Result<String, String> {
+        let Some(tool) = self.registry.find(name) else {
+            return Err(format!("no tool named {name}"));
+        };
+        // As a worker of the scan: the dialogs and the windows that a press opens are its own and
+        // not the user's, and the page goes on by the press and not by itself.
+        let agent = presser_on(self.tab);
+        let call = as_tool_call(as_own_agent(agent, tool.call(&self.context, args)));
+        if READ_TOOLS.contains(&name) {
+            answer_of(call)
+        } else {
+            answer_of(as_action(call))
         }
     }
 
@@ -366,8 +370,8 @@ impl Hands for ScanTab {
             return None;
         }
         let done = gesture(&self.context, self.tab, label);
-        let done = run(as_tool_call(as_own_agent(presser_on(self.tab), done)));
-        done?.ok()?
+        let done = as_tool_call(as_own_agent(presser_on(self.tab), done));
+        run(as_action(done))?.ok()?
     }
 
     fn word(&self) -> Option<String> {
@@ -1659,6 +1663,9 @@ impl Worker<'_> {
 mod tests {
     use std::cell::{Cell, RefCell};
 
+    use rever_tools_api::tool::{BoxFuture, Browser, TabInfo, Tool, ToolDef};
+    use rever_tools_api::utils::{ToolResult, ok};
+
     use super::*;
 
     /// A control of a small site: what it is, the press that shows it (it is there from the
@@ -2831,5 +2838,83 @@ mod tests {
             ]
         );
         assert_eq!(told.borrow().len(), 2 * calls.len());
+    }
+
+    /// A tool that says whether it is called as one that acts.
+    struct SaysActing(&'static str);
+
+    impl Tool for SaysActing {
+        fn def(&self) -> ToolDef {
+            ToolDef::new(self.0, "Says it.", json!({ "type": "object" }))
+        }
+
+        fn call<'a>(&'a self, _: &'a ToolContext, _: Value) -> BoxFuture<'a, ToolResult> {
+            Box::pin(async { ok(rever_tools_api::caller::acting().to_string()) })
+        }
+    }
+
+    #[test]
+    fn a_press_acts_in_its_tab_and_a_look_does_not() {
+        let mut registry = ToolRegistry::default();
+        let tools = [
+            ("browser_click", "true"),
+            ("browser_navigate", "true"),
+            ("browser_snapshot", "false"),
+        ];
+        for (name, _) in tools {
+            registry.register(SaysActing(name));
+        }
+        let tab = ScanTab {
+            context: Arc::new(ToolContext::for_tests()),
+            registry,
+            share: Arc::default(),
+            tab: 3,
+            page: None,
+            own_site: false,
+            first: true,
+        };
+        for (name, acts) in tools {
+            assert_eq!(tab.call(name, json!({})), Ok(acts.to_owned()), "{name}");
+        }
+    }
+
+    /// Tab 3, whose page says whether it is asked by a call that acts.
+    struct PageSaysActing;
+
+    impl Browser for PageSaysActing {
+        fn tabs(&self) -> BoxFuture<'_, Result<Vec<TabInfo>, String>> {
+            let tab = TabInfo {
+                number: 3,
+                ..TabInfo::default()
+            };
+            Box::pin(async { Ok(vec![tab]) })
+        }
+
+        fn for_tab_number(&self, _: u32) -> Option<Arc<dyn Browser>> {
+            Some(Arc::new(Self))
+        }
+
+        fn evaluate<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Value, String>> {
+            Box::pin(async { Ok(rever_tools_api::caller::acting().into()) })
+        }
+    }
+
+    #[test]
+    fn a_gesture_acts_in_its_tab_like_a_press() {
+        let browser = Arc::new(PageSaysActing);
+        let context = ToolContext::new(Arc::default(), browser, std::env::temp_dir());
+        let share = context.state::<ExploreShare>();
+        share.start();
+        share.add_worker(0, 3);
+        let tab = ScanTab {
+            context: Arc::new(context),
+            registry: ToolRegistry::default(),
+            share,
+            tab: 3,
+            page: None,
+            own_site: false,
+            first: true,
+        };
+        assert_eq!(tab.gesture("dblclick \"0\""), Some(true));
     }
 }

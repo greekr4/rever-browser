@@ -14,8 +14,7 @@ use serde_json::{Value, json};
 
 use crate::args::{text, validate};
 use crate::common::{
-    apply_payload, form_slot_to_marker, has_marker, is_form_urlencoded, pick_prime, query_has,
-    random_nonce, url_slot_to_marker,
+    apply_payload, has_marker, is_form_urlencoded, mark_or_add_param, pick_prime, random_nonce,
 };
 use crate::{pretty, schema};
 
@@ -135,14 +134,7 @@ impl Tool for CmdProbe {
             };
 
             if let Some(param) = param {
-                if query_has(&base.url, param) {
-                    base.url = url_slot_to_marker(&base.url, param);
-                } else {
-                    base.body = Some(form_slot_to_marker(
-                        base.body.as_deref().unwrap_or(""),
-                        param,
-                    ));
-                }
+                mark_or_add_param(&mut base, param);
             }
             if !has_marker(&base) {
                 return err(

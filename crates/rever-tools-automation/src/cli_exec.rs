@@ -93,7 +93,7 @@ pub(crate) fn compile_captured_counted(
                 .unwrap_or_default(),
             resource_type: Some(row.resource_type.clone()),
             status: row.status,
-            held: row.kept_back(),
+            held: row.held_by_fence(),
             mime_type: row.mime_type.clone(),
             request_headers: headers.map(|headers| headers.clone().into_iter().collect()),
             request_post_data: body_to_compile(row),
@@ -712,6 +712,16 @@ mod tests {
 
         let none = compile_captured(&ctx, &["gone".to_owned()], &CompileOptions::default());
         assert!(none.unwrap().commands.is_empty());
+        // The 204 of the fence is no status of the site, and that of an intercept rule is one.
+        for (id, status) in [("servo-1", 418), ("servo-2", 204)] {
+            capture(&ctx, id, "GET", "https://shop.test/api/tea", |patch| {
+                patch.status = Some(status);
+            });
+        }
+        let teas = ["servo-1", "servo-2"].map(str::to_owned);
+        let data = compile_captured(&ctx, &teas, &CompileOptions::default()).unwrap();
+        let desc = &data.commands[0].desc;
+        assert!(desc.contains("2 time(s), last status 418"), "{desc}");
         // What compileCli throws comes back as the error text.
         let opts = CompileOptions {
             base_url: Some("not a url".to_owned()),

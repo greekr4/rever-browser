@@ -21,7 +21,9 @@ use rever_analysis::operation::{name_operations, named};
 use rever_cli_spec::calls::is_listed_call;
 use rever_cli_spec::cli_spec::answer_shape;
 use rever_core::call_kind::{CallKind, call_kind};
-use rever_core::traffic::{ListFilter, MAX_ENTRIES, StoredRequest, TrafficStore};
+use rever_core::traffic::{
+    HELD, ListFilter, MAX_ENTRIES, StoredRequest, TrafficStore, status_text,
+};
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::{Theme, ThemeMode};
 
@@ -496,7 +498,7 @@ impl EndpointMap {
                 tab_id: request.tab_id,
                 key: key.clone(),
                 kind: call_kind(request).unwrap_or_default(),
-                status: request.status,
+                status: request.site_status(),
             });
             if self.folding && request.method.eq_ignore_ascii_case("GET") {
                 self.pending.push(request.request_id.clone());
@@ -516,10 +518,11 @@ impl EndpointMap {
             return;
         };
         // The store's `response` event: seen once per status the request reports.
-        if counted.status == request.status {
+        let status = request.site_status();
+        if counted.status == status {
             return;
         }
-        let before = std::mem::replace(&mut counted.status, request.status);
+        let before = std::mem::replace(&mut counted.status, status);
         let kind = call_kind(request).unwrap_or_default();
         // The bucket may have been dropped since the request was counted.
         let Some(bucket) = self.buckets.iter_mut().find(|ep| ep.key == counted.key) else {
@@ -527,14 +530,14 @@ impl EndpointMap {
         };
         // Only its answer tells a stream a script posted for.
         bucket.kind = bucket.kind.max(kind);
-        move_call(&mut bucket.status_counts, before, request.status);
+        move_call(&mut bucket.status_counts, before, status);
         for (name, by_field) in &counted.operations {
             let mut operations = bucket.operations.iter_mut();
             if let Some(one) = operations.find(|one| one.is(name, *by_field)) {
-                move_call(&mut one.status_counts, before, request.status);
+                move_call(&mut one.status_counts, before, status);
             }
         }
-        if let Some(status) = request.status
+        if let Some(status) = status
             && !bucket.statuses.contains(&status)
         {
             bucket.statuses.push(status);
@@ -545,6 +548,11 @@ impl EndpointMap {
     fn operation(&self, id: &str) -> Option<&str> {
         let (name, _) = self.counted.get(id)?.operations.first()?;
         (!name.is_empty()).then_some(name)
+    }
+
+    /// The key of the endpoint that a request still in the capture counts for.
+    pub fn key_of(&self, id: &str) -> Option<&str> {
+        self.counted.get(id).map(|counted| counted.key.as_str())
     }
 
     pub fn forget_request(&mut self, id: &str) {
@@ -563,7 +571,7 @@ impl EndpointMap {
             // A key no bucket has: a status the request reports later finds no bucket.
             let skipped = Counted {
                 key: String::new(),
-                status: request.status,
+                status: request.site_status(),
                 operations: Vec::new(),
             };
             self.counted.insert(request.request_id.clone(), skipped);
@@ -1147,7 +1155,7 @@ fn call_bar(parts: Vec<(usize, Rgba)>, max: usize, t: &Tokens) -> Div {
 }
 
 /// Up to three codes in their status colors; more than that shows two and a count.
-fn status_codes(codes: &[u16], t: &Tokens) -> Div {
+fn status_codes(codes: &[u16], t: &Tokens, lang: Lang) -> Div {
     let shown = if codes.len() > 3 { 2 } else { codes.len() };
     div()
         .flex_none()
@@ -1158,7 +1166,7 @@ fn status_codes(codes: &[u16], t: &Tokens) -> Div {
         .children(codes[..shown].iter().map(|&code| {
             div()
                 .text_color(t.theme.http_status(Some(code)))
-                .child(code.to_string())
+                .child(status_text(code, lang.t("status.held")))
         }))
         .when(codes.len() > shown, |codes_box| {
             codes_box.child(
@@ -1298,6 +1306,10 @@ impl Scene {
             if line.batch {
                 title += &format!("\n{}", self.lang.t("apimap.batch"));
             }
+        }
+        if ep.statuses.contains(&HELD) {
+            let [held, note] = ["status.held", "status.heldNote"].map(|key| self.lang.t(key));
+            title += &format!("\n{held}: {note}");
         }
         title
     }
@@ -1609,7 +1621,7 @@ fn tree_row(
         }
     };
     el.child(calls_text(calls, CALLS_W, t.theme.text_2))
-        .child(status_codes(&row.statuses, t))
+        .child(status_codes(&row.statuses, t, s.lang))
 }
 
 /// Which node `key` names in this layout.
@@ -1944,17 +1956,16 @@ fn flow_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
     let sent = s.endpoints(lay.rows.iter().flat_map(|row| row.leaves.iter().copied()));
     for (index, status) in lay.statuses.iter().enumerate() {
         let same = |code: u16| match status.class_only {
-            true => code / 100 == status.code / 100,
+            true => flow_layout::class_of(code) == status.code,
             false => code == status.code,
         };
         let answers = sent.iter().flat_map(|ep| ep.status_counts.iter());
         let answers = answers.filter(|entry| same(entry.0));
         let calls: usize = answers.map(|entry| entry.1).sum();
         let color = t.theme.http_status(Some(status.code));
-        let label = if status.class_only {
-            format!("{}xx", status.code / 100)
-        } else {
-            status.code.to_string()
+        let label = match status.code {
+            100.. if status.class_only => format!("{}xx", status.code / 100),
+            code => status_text(code, s.lang.t("status.held")),
         };
         let slab = div()
             .id(SharedString::from(format!("apimap-status:{}", status.key)))
@@ -3267,18 +3278,37 @@ mod tests {
         assert_eq!(shown(&lines), [(Some("HomeFeed"), 2, "2", &[(200, 2)][..])]);
     }
 
-    /// A batch has two lines, and is one of the requests that were sent.
+    /// The fence answers 204 itself, so that is no status of the site.
     #[test]
-    fn a_batch_counts_once_beside_the_lines_of_its_operations() {
+    fn a_call_that_was_held_shows_as_held_and_not_as_the_204_of_the_fence() {
+        let url = "https://a.test/api/cart";
+        let mut store = TrafficStore::default();
+        store.upsert(fetch("1", url), 1);
+        let held = format!("{}2", rever_core::traffic::HOOK_ID);
+        store.upsert(asked(&held, url), 2);
+        store.upsert(status(&held, 204), 2);
         let mut map = EndpointMap::folding();
-        map.apply(&four_calls());
+        map.apply(&store);
         let eps = map.folded().endpoints;
-        let lines = lines_of(&eps);
-        let scene = Scene {
+        assert_eq!(eps[0].statuses, [200, HELD]);
+        assert_eq!(eps[0].status_counts, [(200, 1), (HELD, 1)]);
+        let mut scene = scene_of(eps);
+        let tip = "GET https://a.test/api/cart\nheld: Rever held it and did not send it.";
+        assert_eq!(scene.title(0), tip);
+        scene.lang = Lang::Ko;
+        assert!(
+            scene
+                .title(0)
+                .ends_with("막음: Rever가 막아서 보내지 않았습니다.")
+        );
+    }
+
+    fn scene_of(eps: Vec<ApiEndpoint>) -> Scene {
+        Scene {
             view: MapView::Flow,
             domain: "a.test".into(),
+            lines: lines_of(&eps),
             eps,
-            lines,
             overrides: HashMap::new(),
             flow_host: None,
             hover: None,
@@ -3287,7 +3317,15 @@ mod tests {
             scroll: ScrollHandle::new(),
             tokens: Tokens::light(),
             lang: Lang::En,
-        };
+        }
+    }
+
+    /// A batch has two lines, and is one of the requests that were sent.
+    #[test]
+    fn a_batch_counts_once_beside_the_lines_of_its_operations() {
+        let mut map = EndpointMap::folding();
+        map.apply(&four_calls());
+        let scene = scene_of(map.folded().endpoints);
         let drawn: usize = scene.lines.iter().map(|line| line.ep.count).sum();
         assert_eq!(drawn, 5);
         let sent = scene.endpoints(0..scene.lines.len());

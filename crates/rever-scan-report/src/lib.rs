@@ -21,6 +21,7 @@ use rever_analysis::source_scan::{SourceEndpoint, SourceFindings};
 use rever_cli_spec::cli_spec::CliCommand;
 use rever_cli_spec::shelf::ShelfEndpoint;
 use rever_core::call_kind::CallKind;
+use rever_core::traffic::HELD;
 use rever_scope::findings_dedupe::DedupableFinding;
 use rever_tools_redteam::findings::{
     Finding, ReportBucket, merge_reported, report_bucket, reported,
@@ -655,9 +656,13 @@ fn card(out: &mut String, i: usize, ep: &EndpointRow, badge: Badge, kind: Report
     if let Some(sev) = badge.severity {
         out.push_str(&format!("<span class=\"sev {sev}\">{sev}</span>"));
     }
+    let of_site = |status: &u16| *status > 0 && *status != HELD;
+    // The shelf may have a status of an older scan, or the 204 of a call that was held.
+    let all_held = ep.statuses.contains(&HELD) && !ep.statuses.iter().any(of_site);
     let last_status = match &ep.shelf {
-        Some(shelf) => Some(shelf.last_status),
-        None => ep.statuses.last().copied(),
+        Some(_) if all_held => None,
+        Some(shelf) => Some(shelf.last_status).filter(of_site),
+        None => ep.statuses.iter().rev().copied().find(of_site),
     };
     let calls = match &ep.named_in {
         Some(place) => {
@@ -667,13 +672,15 @@ fn card(out: &mut String, i: usize, ep: &EndpointRow, badge: Badge, kind: Report
         None => count(lang, ep.calls, ["apimap.call", "apimap.calls"]),
     };
     out.push_str(&format!("</div>\n<div class=\"kv\">{calls}."));
-    if let Some(status) = last_status.filter(|s| *s > 0) {
+    if let Some(status) = last_status {
         let last = say(
             lang,
             "report.card.lastStatus",
             &[("n", &status.to_string())],
         );
         out.push_str(&format!(" {last}"));
+    } else if ep.statuses.contains(&HELD) {
+        out.push_str(&format!(" {}", lang.t("status.heldNote")));
     }
     if ep.earlier_session {
         out.push_str(&format!(" {}", lang.t("report.card.earlier")));
