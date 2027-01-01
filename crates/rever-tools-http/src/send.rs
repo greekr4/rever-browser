@@ -42,16 +42,32 @@ pub fn stop_on(stop: Arc<AtomicBool>) {
     STOP.set(Some(stop));
 }
 
-/// [`STOPPED`] once this thread was told to stop. The two transports ask before all else.
+/// [`STOPPED`] once this thread was told to stop, or the running call is of a session whose
+/// scan was. The two transports ask before all else.
 pub(crate) fn not_stopped() -> Result<(), String> {
     let stopped = STOP.with_borrow(|stop| {
         stop.as_ref()
             .is_some_and(|stop| stop.load(Ordering::Relaxed))
     });
-    if stopped {
+    if stopped || rever_tools_api::caller::is_stopped() {
         return Err(STOPPED.to_owned());
     }
     Ok(())
+}
+
+/// What `work` gives, or `None` once its scan is stopped: a tool that has a page ask the site
+/// many times ends then, also while the page does not answer.
+pub async fn unless_stopped<T>(work: impl Future<Output = T>) -> Option<T> {
+    let stopped = async {
+        while not_stopped().is_ok() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = stopped => None,
+        answer = work => Some(answer),
+    }
 }
 
 /// Requests this thread has sent through [`send`] and [`send_raw_over_socket`].
@@ -870,6 +886,41 @@ pub(crate) mod tests {
         assert_eq!(tool_writes().0.len(), 1);
         set_own_site_scan(None);
         rever_scope::fence::clear_owned_hosts();
+    }
+
+    /// A check that a session of the scan asked for ends with the scan, and one that the user or
+    /// their own agent asked for goes on.
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn a_session_of_a_stopped_scan_sends_nothing_more() {
+        use rever_tools_api::caller::{
+            AgentId, add_scan_session, as_external, as_own_agent, set_scan_stop,
+        };
+
+        let _serial = serial();
+        let (port, asked) = site(|_, _| "200 OK".to_owned());
+        let page = spec(&format!("http://127.0.0.1:{port}/"), "GET");
+        add_scan_session(900_031, Some(7));
+        let second = Duration::from_secs(1);
+        let session = || as_own_agent(AgentId::own("pid:900031:7"), send(&page, second));
+        let stop = Arc::new(AtomicBool::new(false));
+        set_scan_stop(stop.clone());
+        assert_eq!(session().await.status, 200);
+        stop.store(true, Ordering::Relaxed);
+        let (refused, others) = (
+            session().await,
+            [
+                send(&page, second).await.status,
+                as_external(send(&page, second)).await.status,
+            ],
+        );
+        set_scan_stop(Arc::default());
+        assert_eq!(refused.error.as_deref(), Some(STOPPED));
+        assert_eq!(others, [200, 200]);
+        assert_eq!(asked.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]

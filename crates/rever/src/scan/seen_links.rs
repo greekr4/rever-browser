@@ -113,7 +113,7 @@ impl ScanRun {
             if port_key(&link.url) != site {
                 continue;
             }
-            if fence::signs_out(&link.url) || fence::says_sign_out(&link.text) {
+            if super::endpoints::ends_session(&link.url, Some(&link.text)) {
                 self.ends.entry(link.url).or_insert(link.page);
             } else if super::endpoints::stays_closed(&link.url, wide) {
                 let page = super::endpoints::page_of_link(&link.url, wide);
@@ -138,7 +138,7 @@ impl ScanRun {
             let Some(url) = url.filter(|url| port_key(url) == site) else {
                 continue;
             };
-            if is_file_address(url) && !fence::signs_out(url) {
+            if is_file_address(url) && !super::endpoints::ends_session(url, None) {
                 self.note_file(url.to_owned(), page.to_owned());
             }
         }
@@ -432,20 +432,30 @@ mod tests {
             ["https://a.test/img/delete.png", ""],
             ["https://a.test/remove-background", "Start"],
             ["https://b.test/cart/clear", "Clear"],
+            ["https://a.test/#/account/delete", "Close"],
+            ["https://a.test/#/logout", "Bye"],
         ] });
         scan.share.saw_links(1, page, &shown);
         scan.queue_seen_pages();
         // A page that no link showed, such as one that a script names.
-        assert!(!scan.queue_new_page("https://a.test/cart/clear"));
+        for page in ["cart/clear", "#/cart/clear", "#/logout", "board/del.php"] {
+            assert!(
+                !scan.queue_new_page(&format!("https://a.test/{page}")),
+                "{page}"
+            );
+        }
         let queued: Vec<&str> = scan.queue.iter().map(|job| job.url.as_str()).collect();
         assert_eq!(queued, ["https://a.test/orders"]);
         let told: Vec<(&str, &str)> = scan.takes().collect();
         // The request hook of an exploring scan would hold the page of the filter.
         let closed = [
+            "https://a.test/#/account/delete",
             "https://a.test/orders/7/cancel",
             "https://a.test/orders?status=cancelled",
         ];
         assert_eq!(told, closed.map(|url| (url, page)));
+        let ends: Vec<(&str, &str)> = scan.ends().collect();
+        assert_eq!(ends, [("https://a.test/#/logout", page)]);
     }
 
     /// No other link leads to these pages. The page of the last one is known.
@@ -470,6 +480,26 @@ mod tests {
         assert_eq!(queued, pages);
         let told: Vec<&str> = scan.takes().map(|(url, _)| url).collect();
         assert_eq!(told, named);
+    }
+
+    #[test]
+    fn a_link_of_a_visitor_and_a_window_of_a_press_that_only_name_a_deletion_queue_their_page() {
+        let mut scan = ScanRun::api_scan("https://a.test", None);
+        scan.set_explore(true, true);
+        scan.share.start();
+        let links = [
+            "https://a.test/plans?status=cancelled",
+            "https://a.test/plans",
+            "https://a.test/account/delete",
+            "https://a.test/list.php?mode=del&id=7",
+        ];
+        let said = serde_json::json!({ "read": ["https://a.test/"], "links": links });
+        scan.visitor_links(&said.to_string());
+        assert!(scan.queue_link("https://a.test/orders?status=cancelled&page=2", true));
+        assert!(!scan.queue_link("https://a.test/orders/7/cancel?x=1", true));
+        let queued: Vec<&str> = scan.queue.iter().map(|job| job.url.as_str()).collect();
+        let pages = ["https://a.test/plans", "https://a.test/orders?page=2"];
+        assert_eq!(queued, pages);
     }
 
     #[test]

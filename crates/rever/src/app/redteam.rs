@@ -19,7 +19,7 @@ use url::Url;
 use crate::bridge;
 use crate::engine::TabId;
 use crate::scan::ScanPurpose;
-use crate::scan_report::{link_rows, path_row, takes_row};
+use crate::scan_report::{ends_row, link_rows, path_row, takes_row};
 
 use super::chat::model_names;
 use super::{Browser, SCAN_SPACE, Tab, TabKind, data_dir, is_web_url, now_ms, tool_registry};
@@ -178,15 +178,20 @@ fn red_team_input(
         now_ms(),
     );
     meta.model = scan.answered_by();
+    let seen = scan.capture.lock().unwrap().map.sorted();
     let mut input = crate::scan_report::report_input(
         meta,
         scan.target(),
-        &scan.capture.lock().unwrap().map.sorted(),
+        &seen,
         captured,
         shelf,
         findings,
         scan.report.clone(),
     );
+    scan.drop_tried(&seen, &mut input.endpoints);
+    input
+        .notes
+        .extend(scan.unchecked_note(lang).map(str::to_owned));
     input.notes.extend(scan.start_note(lang));
     input
 }
@@ -938,6 +943,8 @@ impl Browser {
         if !self.can_start_scan(target, ScanHold::limits(&scan), cx) {
             return;
         }
+        // The stop of the scan before this one is not for the sessions of this one.
+        rever_tools_api::caller::set_scan_stop(scan.stop_of_checks());
         // A scan without model workers takes a limit of its own: the field shows it.
         let taken = scan
             .pages()
@@ -1541,14 +1548,16 @@ impl Browser {
                 .take_events(),
         );
         let mut actions = scan.pump_rows(&mut spawn, &captured);
+        let reports = |action: &crate::scan::ScanAction| {
+            matches!(action, crate::scan::ScanAction::ExportReport)
+        };
+        if scan.by_calls() && actions.iter().any(reports) {
+            scan.leave_out_tried(captured());
+        }
         // The report is the app's to write (it holds the findings), and writing it
         // ends the scan: what the scan asks for after that is asked for right here.
         // An API scan's report waits for its endpoint summaries.
-        if actions
-            .iter()
-            .any(|action| matches!(action, crate::scan::ScanAction::ExportReport))
-            && self.scan_summaries_ready(&mut scan, cx)
-        {
+        if actions.iter().any(reports) && self.scan_summaries_ready(&mut scan, cx) {
             // An API scan's sections and tables, read once for both reports.
             let api = scan.api_tables.take();
             let report = match &api {
@@ -2043,9 +2052,9 @@ impl Browser {
                 scan.note(format!("Names out of scripts that are not listed: {why}"));
             }
             type Shown = fn(&url::Url) -> String;
-            let (path, takes): (Shown, Shown) = (path_row, takes_row);
+            let (path, takes, ends): (Shown, Shown, Shown) = (path_row, takes_row, ends_row);
             for (links, place, shown) in [
-                (Vec::from_iter(scan.ends()), "apiScan.map.endsSession", path),
+                (Vec::from_iter(scan.ends()), "apiScan.map.endsSession", ends),
                 (
                     Vec::from_iter(scan.takes()),
                     "apiScan.map.readsLikeDeletion",
@@ -3771,7 +3780,7 @@ mod hold_tests {
             websocket: false,
         };
         hold_reason("POST", url)
-            .or_else(|| strict_hold_reason(url, sender))
+            .or_else(|| strict_hold_reason(None, url, [None; 2], sender))
             .or_else(|| own_site_hold_reason("POST", url, None, sender))
             .is_some()
     }
@@ -4113,8 +4122,9 @@ mod start_tests {
         let ctx = ToolContext::new(traffic, front.clone(), dir.path().to_owned());
         let tool = tool_registry().find("path_probe").unwrap();
         let search = |args: Value| {
-            let runtime = tokio::runtime::Builder::new_current_thread().build();
-            runtime.unwrap().block_on(tool.call(&ctx, args));
+            let mut runtime = tokio::runtime::Builder::new_current_thread();
+            let runtime = runtime.enable_time().build().unwrap();
+            runtime.block_on(tool.call(&ctx, args));
         };
         front.sends("page-before".to_owned(), &format!("{SITE}healthz"), 3);
         // Words of the caller alone. The page asks for /health in the same moment.

@@ -7023,6 +7023,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -7154,6 +7155,7 @@ dependencies = [
  "percent-encoding",
  "regex",
  "rever-analysis",
+ "rever-cli-spec",
  "rever-core",
  "rever-scope",
  "rever-tools-api",

@@ -83,8 +83,8 @@ use book::{Foreign, Held, LOADS, LetIn, names_note};
 use checks::{MACHINE_CHECKS, checklist_for, checklist_keeping};
 use endpoints::{
     KINDS_OF_ROWS, api_endpoints, calls_of, capture_note, captures_of, connected_hosts,
-    is_signed_in, merge_query_endpoints, page_key, page_templates, parse_ends, parse_takes,
-    parse_varied_links, path_of, takes_away, template_masks,
+    ends_session, is_signed_in, merge_query_endpoints, page_key, page_of_link, page_templates,
+    parse_ends, parse_takes, parse_varied_links, path_of, template_masks,
 };
 use leads::{Lead, SecondRound, Walked};
 use log::{
@@ -1400,8 +1400,8 @@ pub struct ScanRun {
     /// The links that end the session, each with the page it stands on. No worker opens one.
     ends: std::collections::BTreeMap<String, String>,
     /// One link of each row of the report ([`takes_row`]) that reads like it takes something away
-    /// ([`takes_away`]), by its origin and that row, with the page it stands on. The scan opens
-    /// none.
+    /// ([`endpoints::takes_away`]), by its origin and that row, with the page it stands on. The scan
+    /// opens none.
     takes: std::collections::BTreeMap<(String, String), (String, String)>,
     /// What the elements of the pages loaded from addresses that end like no file: their
     /// origin and path, with the requests and their answers.
@@ -1459,6 +1459,8 @@ pub struct ScanRun {
     pub(crate) searched_before: Arc<std::collections::HashSet<String>>,
     /// What sessions sent, those of the scans before this one too.
     pub(crate) session_calls: Arc<book::SessionCalls>,
+    /// The requests that [`Self::without_tried`] leaves out, each with its key in the map.
+    only_tried: std::collections::HashMap<String, String>,
     /// The one-line tool signatures the app adds to every prompt ([`tool_cards`]).
     tool_cards: String,
     /// The number of each page's tab, once the app opened it. A tab keeps its number
@@ -1637,6 +1639,8 @@ pub struct ScanRun {
     end_why: Option<String>,
     /// It went there because of a stop, so its checks can be missing.
     cut_short: bool,
+    /// And none of them had begun.
+    unchecked: bool,
     /// What the explore workers share: the app's own once it calls [`ScanRun::set_share`].
     share: Arc<ExploreShare>,
     /// How many agents run at once, as the user set it. `None` takes the number each
@@ -1760,6 +1764,7 @@ impl ScanRun {
             start: Default::default(),
             searched_before: Default::default(),
             session_calls: Default::default(),
+            only_tried: Default::default(),
             tool_cards: String::new(),
             tab_of: Default::default(),
             closed_tabs: Default::default(),
@@ -1847,6 +1852,7 @@ impl ScanRun {
             tokens_total: 0,
             end_why: None,
             cut_short: false,
+            unchecked: false,
             share: Arc::default(),
             slots: Vec::new(),
             loading: std::collections::HashMap::new(),
@@ -1954,10 +1960,10 @@ impl ScanRun {
     }
 
     /// Whether the request hook of this scan also holds a page whose query only names a deletion
-    /// ([`rever_scope::fence::names_a_deletion`]): that of an exploring scan does, and on the user's
-    /// own site that of every scan. A tab with a link to it would stay empty.
+    /// ([`rever_scope::fence::names_a_deletion`]): that of an exploring scan does, but not on the
+    /// user's own site. A tab with a link to it would stay empty.
     fn holds_wide(&self) -> bool {
-        self.explore || is_own_site(&self.target)
+        self.explore && !is_own_site(&self.target)
     }
 
     /// Whether this scan holds writes back while it runs: an API scan of a public host, or
@@ -2012,6 +2018,7 @@ impl ScanRun {
                         ScanPurpose::RedTeam => {
                             !crate::scan_report::hidden_endpoint(ep.kind, &ep.method, &ep.path)
                                 && !rever_core::traffic::only_missing(&ep.statuses)
+                                && !self.is_only_tried(ep)
                         }
                         ScanPurpose::ApiScan => {
                             crate::scan_report::api_endpoint(ep, self.since_ms)
@@ -2488,13 +2495,17 @@ impl ScanRun {
     }
 
     /// [`Self::queue_new_page`]. A press `opened` it: the site made its address for that press, so
-    /// it is no repeat of others that look like it, `/print?code=8f2a` beside `/print`.
+    /// it is no repeat of others that look like it, `/print?code=8f2a` beside `/print`. Of a link
+    /// that only names a deletion the page is queued ([`page_of_link`]).
     fn queue_link(&mut self, link: &str, opened: bool) -> bool {
+        let Some(page) = page_of_link(link, self.holds_wide()) else {
+            return false;
+        };
+        let link = &*page;
         let full = |max: u32| self.explore_queued >= max as usize;
         let full = self.pages.is_some_and(full);
-        let opens = !rever_scope::fence::signs_out(link)
+        let opens = !ends_session(link, None)
             && !rever_scope::fence::query_takes_away(link)
-            && !takes_away(link, self.holds_wide())
             && open_to_scan(link);
         let Some(shape) = shape_of(link).filter(|_| opens) else {
             return false;
@@ -3347,7 +3358,8 @@ impl ScanRun {
     }
 
     /// Whether a queued page has no tab yet: none holds it, loads it or is opening for it. A page
-    /// whose tab was given back had one: it was read and is not opened again.
+    /// whose tab was given back had one: it was read and is not opened again. A session asks once
+    /// more for the tab of a page that did not open, and begins without one after that.
     fn without_a_tab(&self) -> impl Fn(&Job) -> bool + use<> {
         let taken: std::collections::HashSet<String> = self
             .tab_of
@@ -3356,7 +3368,12 @@ impl ScanRun {
             .chain(self.awaiting_tab.iter())
             .cloned()
             .collect();
-        move |job: &Job| !taken.contains(&job.url)
+        let unopened = self.book.unopened.iter().filter(|(_, times)| **times > 1);
+        let unopened: std::collections::HashSet<String> =
+            unopened.map(|(url, _)| url.clone()).collect();
+        move |job: &Job| {
+            !taken.contains(&job.url) && (job.task.is_none() || !unopened.contains(&job.url))
+        }
     }
 
     /// Put back in the queue the pages skipped for a worker that only passed
@@ -3572,8 +3589,8 @@ impl ScanRun {
             .map(|(url, page)| (url.as_str(), page.as_str()))
     }
 
-    /// Keep the link to `url` on `page`, which stays closed ([`takes_away`]). The page that the scan
-    /// was started at has a tab.
+    /// Keep the link to `url` on `page`, which stays closed ([`endpoints::takes_away`]). The page
+    /// that the scan was started at has a tab.
     fn note_takes(&mut self, url: String, page: &str) {
         if page_key(&url) == page_key(&self.target) {
             return;
@@ -3738,6 +3755,7 @@ impl ScanRun {
                 self.loading.retain(|_, loading| loading != url);
                 self.mark_tile(url, TabStatus::Failed, 0);
                 self.unanswered("open tab", Some(format!("{url}: the tab was not opened")));
+                *self.book.unopened.entry(url.to_owned()).or_default() += 1;
                 // The next page of a Red Team scan's list is asked for all the same.
                 self.open_failed = self.explore;
                 self.drop_pages_without_a_tab();
@@ -5819,7 +5837,7 @@ impl ScanRun {
 
     /// Put the calls of the endpoints to probe in the scan's map, also those a page made
     /// before the scan: the report shows what the scan worked on. A call counts once.
-    fn take_in(&mut self, endpoints: &[String], captured: &[CapturedRequest]) {
+    pub(crate) fn take_in(&mut self, endpoints: &[String], captured: &[CapturedRequest]) {
         let site = self.site();
         let mut capture = self.capture.lock().unwrap();
         // Oldest first, as the pages called them.
@@ -5830,6 +5848,7 @@ impl ScanRun {
                 url: call.url.clone(),
                 resource_type: call.resource_type.clone(),
                 status: call.status,
+                let_go: call.let_go,
                 ..Default::default()
             });
         }
@@ -5874,6 +5893,7 @@ impl ScanRun {
         for request in captured {
             self.note_own_host(request.tab_id, &request.url);
         }
+        self.leave_out_tried(captured);
         let captured = &*self.without_tried(captured);
         let site = self.site();
         self.note_closed_pages();
@@ -6246,12 +6266,22 @@ impl ScanRun {
             .collect()
     }
 
+    /// That a Red Team scan was stopped before anything was checked and found nothing: its empty
+    /// list would read like a safe site.
+    pub fn unchecked_note(&self, lang: Lang) -> Option<&'static str> {
+        (self.unchecked && self.findings == 0).then(|| lang.t("scan.stoppedUnchecked"))
+    }
+
     /// What the reports of the scan say above its findings, a few sentences each: that a Red
     /// Team scan was stopped, that the site refused the start page, what Claude refused, what a
     /// cap left out, for how long the site wanted a pause, and how much did not run.
     pub fn notes(&self, lang: Lang) -> Vec<String> {
         let red_team = self.purpose == ScanPurpose::RedTeam;
-        let stopped = (self.cut_short && red_team).then(|| lang.t("scan.stoppedEarly").to_owned());
+        let early = || (self.cut_short && red_team).then(|| lang.t("scan.stoppedEarly"));
+        let stopped = self
+            .unchecked_note(lang)
+            .or_else(early)
+            .map(ToOwned::to_owned);
         let cuts = self
             .cuts
             .iter()
@@ -6338,6 +6368,17 @@ impl ScanRun {
 
     fn start_report(&mut self) {
         self.cut_short = self.stop;
+        // A session that got its calls checks them, and one looks for hidden paths.
+        let checks = matches!(
+            self.phase,
+            Phase::Probing | Phase::ProbeWorkers | Phase::Escalate
+        ) || self.book.sessions > 0
+            || self.swept
+            || self
+                .early
+                .as_ref()
+                .is_some_and(|early| !early.probes.is_empty());
+        self.unchecked = self.stop && !checks && self.purpose == ScanPurpose::RedTeam;
         self.site_pause.end();
         self.keep_left_early();
         if self.explore {
@@ -7079,6 +7120,7 @@ mod tests {
             endless: false,
             tab_id: None,
             server_action: false,
+            let_go: Default::default(),
         }
     }
 
@@ -10214,7 +10256,11 @@ done
             scan.set_report(Ok("# Findings".to_owned()), lang);
             scan.report
         };
-        let red_team = || ScanRun::new("http://localhost:8099/", 1, "full");
+        let red_team = || {
+            let mut scan = ScanRun::new("http://localhost:8099/", 1, "full");
+            scan.phase = Phase::ProbeWorkers;
+            scan
+        };
         for (lang, said) in [
             (
                 Lang::En,
@@ -10232,6 +10278,66 @@ done
             let api = ScanRun::api_scan("http://localhost:8099/", None);
             assert_eq!(times(report(api, true, lang)), 0);
         }
+    }
+
+    /// An empty list would read like a safe site.
+    #[test]
+    fn a_red_team_scan_that_was_stopped_before_its_checks_says_that_none_ran() {
+        let stop = |mut scan: ScanRun| {
+            scan.stop();
+            scan.start_report();
+            scan
+        };
+        let run = |phase: Phase, early: Option<Early>, findings: u32| {
+            let mut scan = ScanRun::new("http://localhost:8099/", 1, "full");
+            (scan.phase, scan.early, scan.findings) = (phase, early, findings);
+            scan
+        };
+        let stopped = |phase, early, findings| stop(run(phase, early, findings));
+        let probe = probes::refused_paths("http://localhost:8099");
+        let early = |probes: Vec<Probe>| Early {
+            running: false,
+            outcomes: vec![Ok("{}".to_owned()); probes.len()],
+            probes,
+            sources: Vec::new(),
+            asked_again: Default::default(),
+        };
+        for (lang, said) in [
+            (
+                Lang::En,
+                "The scan was stopped before its checks ran. No finding here does not mean that the site is safe.",
+            ),
+            (
+                Lang::Ko,
+                "점검을 시작하기 전에 스캔을 멈췄습니다. 발견 항목이 없어도 안전하다는 뜻은 아닙니다.",
+            ),
+        ] {
+            for phase in [Phase::Auth, Phase::Workers] {
+                let mut scan = stopped(phase, Some(early(Vec::new())), 0);
+                scan.set_report(Ok("No findings recorded yet for a.test.".to_owned()), lang);
+                assert!(scan.report.starts_with(&format!("> {said}\n\nNo findings")));
+            }
+            let some = lang.t("scan.stoppedEarly");
+            let mut with_calls = run(Phase::Workers, None, 0);
+            with_calls.book.sessions = 1;
+            let mut with_paths = run(Phase::Workers, Some(early(Vec::new())), 0);
+            with_paths.swept = true;
+            for scan in [
+                stopped(Phase::Probing, None, 0),
+                stopped(Phase::Workers, Some(early(vec![probe.clone()])), 0),
+                // A session found it.
+                stopped(Phase::Workers, None, 1),
+                // A session is at work on its calls, or looks for hidden paths.
+                stop(with_calls),
+                stop(with_paths),
+            ] {
+                assert_eq!(scan.unchecked_note(lang), None);
+                assert_eq!(scan.notes(lang), [some]);
+            }
+        }
+        let mut ends = ScanRun::new("http://localhost:8099/", 1, "full");
+        ends.start_report();
+        assert_eq!(ends.unchecked_note(Lang::En), None);
     }
 
     #[test]
@@ -10482,6 +10588,7 @@ done
             endless: false,
             tab_id: None,
             server_action: false,
+            let_go: Default::default(),
         }
     }
 
@@ -10834,14 +10941,18 @@ mod api_scan_tests {
         assert_eq!(told, [""; 0]);
         let clears = |url: &String| url.ends_with("/cart/clear");
         assert!(opened.iter().any(clears), "{opened:?}");
-        // On the user's own site the request hook would hold the page of the filter, so the page
-        // without it opens.
+        // On the user's own site a filter is a page too, also for a scan that explores it.
         let _own = own_hosts_for_test(&["notes.own-site.test"]);
         let site = "https://notes.own-site.test/";
         let (opened, told) = watched(site);
-        let pages = ["", "cart", "orders", "me"].map(|path| format!("{site}{path}"));
-        assert_eq!(opened, pages);
-        assert_eq!(told.len(), left_out.len() + 1, "{told:?}");
+        let pages = ["", "cart", "orders?status=cancelled", "me"];
+        assert_eq!(opened, pages.map(|path| format!("{site}{path}")));
+        assert_eq!(told.len(), left_out.len(), "{told:?}");
+        for (target, wide) in [(site, false), (TARGET, true)] {
+            let mut scan = ScanRun::api_scan(target, 9);
+            scan.explore = true;
+            assert_eq!(scan.holds_wide(), wide, "{target}");
+        }
     }
 
     #[test]
@@ -11617,6 +11728,9 @@ mod api_scan_tests {
 
         #[test]
         fn only_an_answer_to_a_tab_of_the_scan_begins_a_pause() {
+            // The scans come first: what is older than its scan begins no pause.
+            let scans = || [ScanRun::api_scan(LAB, 1), ScanRun::new(LAB, 1, "full")];
+            let scans = [(); 5].map(|()| scans());
             let row = |method| refused(method, "5");
             let elsewhere = StoredRequest {
                 tab_id: Some(8),
@@ -11627,18 +11741,18 @@ mod api_scan_tests {
                 ..row("GET")
             };
             let before = StoredRequest {
-                started_at: crate::app::now_ms() - 5_000,
+                started_at: 1,
                 ..row("GET")
             };
-            for (row, api, red_team) in [
+            let answers = [
                 (row("GET"), true, true),
                 // The sessions of a Red Team scan try the limit of a sign-in on purpose.
                 (row("POST"), true, false),
                 (elsewhere, false, false),
                 (of_nobody, false, false),
                 (before, false, false),
-            ] {
-                let scans = [ScanRun::api_scan(LAB, 1), ScanRun::new(LAB, 1, "full")];
+            ];
+            for (scans, (row, api, red_team)) in scans.into_iter().zip(answers) {
                 let waits = scans.map(|scan| {
                     hear(&scan, &row);
                     scan.site_pause.is_on()

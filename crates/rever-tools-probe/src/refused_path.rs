@@ -21,7 +21,7 @@ use rever_analysis::endpoint_template::fold_items;
 use rever_core::traffic::StoredRequest;
 use rever_scope::fence::{beyond_a_yes, is_lab_host, is_loopback_host};
 use rever_scope::scope::port_key;
-use rever_tools_api::sent::{SEEN_IN_PAGE, SentLog};
+use rever_tools_api::sent::{PageFetch, PageFetches, SEEN_IN_PAGE, SentLog};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use rever_tools_http::{
@@ -340,7 +340,7 @@ impl Tool for RefusedPathProbe {
             };
             let sent = ctx.state::<SentLog>().rows().into_iter();
             rows.extend(sent.filter(|row| port_key(&row.url) == site));
-            let addresses = refused_in(&rows);
+            let addresses = refused_in(&rows, &ctx.state::<PageFetches>().all());
             let mut opened = Vec::new();
             for url in &addresses {
                 let query = url
@@ -387,8 +387,12 @@ impl Tool for RefusedPathProbe {
     }
 }
 
-/// The addresses that `rows` say are refused, one of each kind: nobody got them.
-fn refused_in(rows: &[Arc<StoredRequest>]) -> Vec<Url> {
+/// The addresses that `rows` say are refused, one of each kind: nobody got them. Those that a
+/// search for paths guessed (`fetches`) come last: a site can refuse every address it does not
+/// have, and these would take the places of the ones it has.
+fn refused_in(rows: &[Arc<StoredRequest>], fetches: &[PageFetch]) -> Vec<Url> {
+    let guessed = fetches.iter().filter_map(|fetch| fetch.row_in(rows));
+    let guessed: BTreeSet<&str> = guessed.map(|row| row.request_id.as_str()).collect();
     let answered = |row: &StoredRequest| {
         let empty = rever_core::traffic::Headers::default();
         let headers = row.response_headers.as_ref().unwrap_or(&empty);
@@ -417,11 +421,13 @@ fn refused_in(rows: &[Arc<StoredRequest>]) -> Vec<Url> {
         }
         let answer = answered(row);
         if is_refused(&answer) {
-            refused.push(url);
+            refused.push((guessed.contains(row.request_id.as_str()), url));
         } else if (200..300).contains(&answer.status) && !is_login(&answer) {
             open.insert(url.path().to_owned());
         }
     }
+    refused.sort_by_key(|(guess, _)| *guess);
+    let mut refused: Vec<Url> = refused.into_iter().map(|(_, url)| url).collect();
     let mut kinds = BTreeSet::new();
     // The login itself, and an address that somebody got, are not refused.
     refused.retain(|url| !open.contains(url.path()) && kinds.insert(fold_items(url.path())));
@@ -618,8 +624,45 @@ mod tests {
             r#"<input type="password" name="pass">"#,
         );
         let rows = [&rows[..], &[login]].concat();
-        let asked = refused_in(&rows);
+        let asked = refused_in(&rows, &[]);
         let paths: Vec<&str> = asked.iter().map(Url::path).collect();
         assert_eq!(paths, ["/desk/people", "/desk/money"]);
+    }
+
+    /// A site that refuses every address it does not have, and a search that asked for more of
+    /// them than are looked at.
+    #[test]
+    fn the_guesses_of_a_search_do_not_take_the_place_of_a_refused_page() {
+        let at = |path: &str| format!("http://127.0.0.1:8099{path}");
+        let row = |id: usize, path: &str| {
+            Arc::new(StoredRequest {
+                request_id: format!("r{id}"),
+                method: "GET".to_owned(),
+                url: at(path),
+                resource_type: "Fetch".to_owned(),
+                status: Some(401),
+                started_at: id as u64,
+                ..StoredRequest::default()
+            })
+        };
+        let words = ('a'..='z').flat_map(|a| ('a'..='c').map(move |b| format!("/{a}{b}x")));
+        let guesses: Vec<String> = words.take(ADDRESSES + 5).collect();
+        let mut rows: Vec<_> = guesses
+            .iter()
+            .enumerate()
+            .map(|(id, path)| row(id, path))
+            .collect();
+        // The search guessed one that a page calls too, before it did.
+        rows.extend([row(900, &guesses[3]), row(901, "/desk/people")]);
+        let fetch = |(id, path): (usize, &String)| PageFetch {
+            url: at(path),
+            from: id as u64,
+            until: id as u64,
+        };
+        let fetches: Vec<PageFetch> = guesses.iter().enumerate().map(fetch).collect();
+        let asked = refused_in(&rows, &fetches);
+        let paths: Vec<&str> = asked.iter().map(Url::path).collect();
+        assert_eq!(paths[..2], [guesses[3].as_str(), "/desk/people"]);
+        assert_eq!((paths.len(), paths[2]), (ADDRESSES, guesses[0].as_str()));
     }
 }

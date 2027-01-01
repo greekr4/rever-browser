@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use rever_core::traffic::status_text;
 use rever_ui_apimap::tree_layout::{Leaf, NodeKind, RowKind, curve, layout};
 use rever_ui_kit::i18n::Lang;
 
@@ -122,7 +123,9 @@ pub(crate) fn map(
             .nth(prefix_chars)
             .map_or(ep.path.len(), |(i, _)| i);
         let (prefix, rest) = ep.path.split_at(split);
-        let codes: Vec<String> = ep.statuses.iter().take(3).map(u16::to_string).collect();
+        let held = lang.t("status.held");
+        let codes = ep.statuses.iter().take(3);
+        let codes: Vec<String> = codes.map(|code| status_text(*code, held)).collect();
         let code_color = if ep.statuses.iter().any(|s| *s >= 400) {
             "#e5484d"
         } else {

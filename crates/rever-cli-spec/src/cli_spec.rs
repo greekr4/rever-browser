@@ -805,9 +805,33 @@ static TAKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     let things =
         format!("(?:(?:{THINGS}|{MORE_THINGS}|chat|log)s?|history|inbox|recyclebin|trashbin)+");
     fixed_regex(&format!(
-        "^(?:clear|empty|erase)(?:all|shopping)?{things}$|^{things}(?:clear|erase)(?:all)?$",
+        "^(?:clear|empty|erase|wipe)(?:all|shopping)?{things}$\
+         |^{things}(?:clear|erase|wipe)(?:all)?$",
     ))
 });
+/// A part of a path, in lower case and with a `_` before its inner capitals, that deletes by `del`
+/// ([`del_in_path`]) wherever it stands: `del_ok`, `comment_del`, `del-item`. With other words
+/// around it `del` is Spanish and Italian (`costa-del-sol`, `mapa_del_sitio`), or an airport
+/// (`bom-del`).
+static DEL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    let things = format!("(?:(?:{THINGS}|{MORE_THINGS})s?[-_]?)+");
+    fixed_regex(&format!(
+        "(?:^|[-_])del[-_]?(?:ok|all|act(?:ion)?|confirm|exec?|proc(?:ess)?)$\
+         |^del[-_]{things}$|^{things}[-_]del$",
+    ))
+});
+/// The same of a part that has the ending of a program or an id, where these are names of other
+/// things without: `del.php`, `/deluser/7`, `/article/del?id=7`.
+static DEL_OF_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    let things = format!("(?:(?:{THINGS}|{MORE_THINGS})s?_?)+");
+    fixed_regex(&format!(
+        "(?:^|!)(?:do)?del$|^del{things}$|^{things}del$|_del_{things}$"
+    ))
+});
+/// The same of names that an id in the query says nothing about: `del_post.php`, `/del_post/7` and
+/// `boardDelPro.jsp`, but `/brands/del_monte?store_id=3`.
+static MAY_DEL_RE: LazyLock<Regex> =
+    LazyLock::new(|| fixed_regex(r"(?:^|!)(?:do)?del_|_del(?:_(?:pro|save))?$"));
 /// What an earlier step of a macro fills in, as in `{{login}}` and `{{ found.id }}`.
 static STEP_VALUE_RE: LazyLock<Regex> =
     LazyLock::new(|| fixed_regex(r"\{\{\s*[A-Za-z0-9_.-]+\s*\}\}"));
@@ -1105,7 +1129,9 @@ const PART_VERBS: &[&str] = &[
 ];
 
 /// The verbs that take a thing away, and that say so only beside one: `/clear`, `/orders/empty`.
-const TAKING_VERBS: &[&str] = &["clear", "empty", "erase"];
+/// `del` has a rule of its own ([`del_in_path`]). No `drop` (`/products/drop`), no `rm` (a
+/// language) and no `trash` (a folder).
+const TAKING_VERBS: &[&str] = &["clear", "empty", "erase", "wipe"];
 
 /// The verbs that take something away wherever a query gives an order ([`order_in_query`]). So do
 /// `del` and `drop`, but these are other things too: a place, a word of Spanish, a lower price.
@@ -1125,6 +1151,15 @@ const ORDERS: &[&str] = &[
 const NO_ORDER: &[&str] = &[
     "keyword", "name", "q", "query", "reason", "s", "search", "state", "status", "tab", "term",
     "text", "title",
+];
+
+/// How the last word of the names ends that are a state whatever stands before it: `del_flag`,
+/// `deleteYn`, `delyn`.
+const STATES: &[&str] = &["flag", "flg", "yn"];
+
+/// The last word of the names whose value is the id of an item.
+const ID_NAMES: &[&str] = &[
+    "aid", "bno", "cid", "id", "ids", "idx", "nid", "no", "num", "pid", "seq", "srl", "uid", "uuid",
 ];
 
 /// The last word of the names of a query whose value is an operation.
@@ -1240,6 +1275,14 @@ fn may_change(value: &str) -> bool {
     })
 }
 
+/// Whether the field `name` gives an operation (`cmd=ban`, `filter[action]=assign`) and `value`
+/// may name one that changes something.
+pub fn may_order(name: &str, value: &str) -> bool {
+    let kind = words_of(name).pop().unwrap_or_default();
+    OPERATIONS.contains(&kind.as_str())
+        && (may_change(value) || words_of(value).iter().any(|word| word == "del"))
+}
+
 /// The change that `word` names alone or in one word with something else, as `deleteuser`,
 /// `userdelete` and `userdeleteall` do. The rule: a [`CLEAR_CHANGES`] word anywhere in it is a
 /// change, unless nothing but an ending of its own follows ([`ENDING_RE`]), as in `cancelled`
@@ -1300,18 +1343,9 @@ fn names_in(text: &str) -> impl Iterator<Item = &str> {
 /// thing ([`NAMED_THING_RE`]), whatever their endings are: `/cart/clear`, `/clear/cart.json`. Slots
 /// and ids between the two do not count (`/cart/{id0}/clear`), and `clear-all` is `clear`.
 fn verb_beside_a_thing(path: &str, verbs: &[&'static str]) -> Option<&'static str> {
-    let path = decoded(path);
-    let mut sent = Vec::new();
-    // A `\` and dots are gone when the request goes out: `/cart/x/../clear` is `/cart/clear`.
-    for part in path.split(['/', '\\']) {
-        match part.trim_end_matches(['=', '&']) {
-            "." => {}
-            ".." => drop(sent.pop()),
-            _ => sent.push(stem_of(part)),
-        }
-    }
-    let parts: Vec<String> = sent
+    let parts: Vec<String> = sent_parts(&decoded(path))
         .into_iter()
+        .map(stem_of)
         .filter(|stem| !stem.is_empty() && !stem.contains('{') && id_ending(stem).is_none())
         .map(|stem| words_of(stem).join("-"))
         .collect();
@@ -1323,6 +1357,83 @@ fn verb_beside_a_thing(path: &str, verbs: &[&'static str]) -> Option<&'static st
         };
         NAMED_THING_RE.is_match(thing).then_some(verb)
     })
+}
+
+/// The parts of a [`decoded`] path as they go out. A `\` and dots are gone then:
+/// `/cart/x/../clear` is `/cart/clear`.
+fn sent_parts(path: &str) -> Vec<&str> {
+    let mut sent = Vec::new();
+    for part in path.split(['/', '\\']) {
+        match part.trim_end_matches(['=', '&']) {
+            "." => {}
+            ".." => drop(sent.pop()),
+            part => sent.push(part),
+        }
+    }
+    sent.retain(|part| !part.is_empty());
+    sent
+}
+
+/// `del` where `path`, sent with `query`, deletes by it, as the pages of older sites do. A name of
+/// two words says it by itself ([`DEL_RE`], `delComment`, `board_del`). `del` alone and names that
+/// can be something else ([`DEL_OF_ID_RE`], [`MAY_DEL_RE`]) say it with the ending of a program or
+/// with an id behind them (`/board/del.php`, `/item/del/7`), the first ones also with an id in the
+/// query (`/article/del?id=7`), and `del` alone behind an id at the end (`/user/7/del`) or beside a
+/// thing (`/item/del`).
+///
+/// The rest are names: `/noticias/del/dia`, `/costa-del-sol`, `/wiki/Ctrl_Alt_Del`, `/commands/del`
+/// of a database, the file `hash_del.html`, the state `isDel`, and the airport of Delhi, in capitals
+/// or where the path names flights. A number behind such a name is taken for an id
+/// (`/hoteles/del/7`), a date is not.
+pub fn del_in_path(path: &str, query: &str) -> Option<&'static str> {
+    let path = decoded(path);
+    let lower = path.to_ascii_lowercase();
+    if !lower.contains("del") || static_asset(lower.trim_end_matches(['=', '&'])) {
+        return None;
+    }
+    let parts = sent_parts(&path);
+    let flights = lower
+        .split('/')
+        .any(|part| matches!(part, "flight" | "flights"));
+    let beside_a_thing = verb_beside_a_thing(&path, &["del"]).is_some();
+    let is_date = |part: &str| part.split('-').map(str::len).eq([4, 2, 2]);
+    let is_id = |part: &str| part.contains('{') || id_ending(part).is_some() && !is_date(part);
+    let names_an_id = |name: &str| {
+        let words = words_of(name);
+        let is_id = |last: &String| ID_NAMES.contains(&last.as_str());
+        // `pageNo`, and the flag of a header.
+        words.last().is_some_and(is_id) && words[0] != "page" && !name.starts_with("x-")
+    };
+    let id_in_query = query_keys(query).any(names_an_id);
+    let small = |text: &str| text.contains(|c: char| c.is_ascii_lowercase());
+    let beside_small = parts.iter().any(|part| !part.contains('{') && small(part));
+    let deletes = |(at, part): (usize, &&str)| {
+        let program = names_a_program(part.split(';').next().unwrap_or(part));
+        let name = stem_of(part);
+        if !small(name) && beside_small && (flights || !program) {
+            return false;
+        }
+        let split = split_camel(name, '_').to_lowercase();
+        if split.starts_with("is_") {
+            return false;
+        }
+        let behind = parts.get(at + 1);
+        // `/del/id/7`
+        let named = |next: &str| names_an_id(next) && parts.get(at + 2).is_some_and(|id| is_id(id));
+        let id_behind = behind.is_some_and(|next| is_id(next) || named(next));
+        let has_id = id_behind || behind.is_none() && id_in_query;
+        let ends_behind_an_id = behind.is_none() && at > 0 && is_id(parts[at - 1]);
+        let verb = name.strip_prefix("del");
+        let first = split.strip_suffix("_del").filter(|_| !part.contains('.'));
+        let two_words = first.is_some_and(|word| word.bytes().all(|b| b.is_ascii_alphanumeric()));
+        DEL_RE.is_match(&split)
+            || verb.is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase()))
+            || two_words
+            || (program || has_id && !flights) && DEL_OF_ID_RE.is_match(&split)
+            || (program || id_behind && !flights) && MAY_DEL_RE.is_match(&split)
+            || !flights && split == "del" && (ends_behind_an_id || beside_a_thing)
+    };
+    parts.iter().enumerate().any(deletes).then_some("del")
 }
 
 /// The verb of `verbs` that `name` is: `clear`, `Clear-All`.
@@ -1339,7 +1450,8 @@ fn stem_of(part: &str) -> &str {
 }
 
 /// Whether `address`, a path with its query, takes something away by a verb that says so only
-/// beside a thing: `/clear-cart`, `/cart/clear`, `?action=emptyTrash`. The fence of a scan asks
+/// beside a thing, `/clear-cart`, `/cart/clear`, `?action=emptyTrash`, or by `del` in its path
+/// ([`del_in_path`]). The fence of a scan asks
 /// this and loses a page by a wrong yes, so `clear-cart-policy` is a text. A piece of a script is a
 /// file, whatever it is named (`EmptyCart.1a2b.js`), but `/cart/clear.js` clears the cart of a shop.
 pub fn takes_a_thing_away(address: &str) -> bool {
@@ -1348,7 +1460,10 @@ pub fn takes_a_thing_away(address: &str) -> bool {
     let is_file = [".js", ".mjs", ".css", ".svg", ".map"]
         .iter()
         .any(|end| name.ends_with(end));
-    let of_path = || taken_in(path).or_else(|| verb_beside_a_thing(path, TAKING_VERBS));
+    let of_path = || {
+        let verb = taken_in(path).or_else(|| verb_beside_a_thing(path, TAKING_VERBS));
+        verb.or_else(|| del_in_path(path, query))
+    };
     taken_in(query).is_some()
         || (!is_file || verb_of(stem_of(name), TAKING_VERBS).is_some()) && of_path().is_some()
 }
@@ -1374,8 +1489,9 @@ pub fn operation_takes_a_thing_away(name: &str) -> bool {
 
 /// The verb by which `pair`, one `name=value` of a query, orders to take something away, as the
 /// pages of older sites do: `mode=del`, `act=comment_del_ok`, `do=clear_cart`, `remove_item=7`. A
-/// state (`status=cancelled`), a field (`deleted_at=is.null`), a search (`q=cancel`) and what is
-/// switched off (`del_yn=N`) order nothing.
+/// state (`status=cancelled`, `del_flag=0`), a field (`deleted_at=is.null`), a search (`q=cancel`),
+/// a place (`to=del`, `page=ofertas_del_dia`) and what is switched off (`delete=false`) order
+/// nothing.
 pub fn order_in_query(pair: &str) -> Option<&'static str> {
     let (name, value) = form_urlencoded::parse(pair.as_bytes()).next()?;
     let (named, said) = (words_of(&name), words_of(&value));
@@ -1397,16 +1513,28 @@ pub fn order_in_query(pair: &str) -> Option<&'static str> {
         let mut words = said.iter().filter(|_| names_one);
         words.find_map(|word| one_of(&["del", "drop"], word))
     };
-    // `DEL` is an airport, and between spaces or hyphens it is Spanish: `costa-del-sol`.
-    let mut parts = value.split(['_', '/', '.']);
-    let del = || parts.any(|part| part == "del").then_some("del");
+    let is_state = |words: &[String]| {
+        let ends = |word: &String| STATES.iter().any(|end| word.ends_with(end));
+        words.last().is_some_and(ends) || words.first().is_some_and(|word| word == "is")
+    };
+    // The name of a page as in a path, `page=user_del`, in small letters, since `DEL` is an airport.
+    let of_page = |part: &str| {
+        let mut patterns = [&DEL_RE, &DEL_OF_ID_RE, &MAY_DEL_RE].into_iter();
+        patterns.any(|pattern| pattern.is_match(part))
+    };
+    let airport = value == "del" && ["destination", "from", "origin", "to"].contains(&kind);
+    let del = || {
+        let names_it = !airport && !is_state(&said) && value.split(['/', '.']).any(of_page);
+        names_it.then_some("del")
+    };
     let of_name = || {
-        // `cancel_url` is a field, `is_delete` a state and `del_yn=` a filter left open. `&delete`
-        // says it alone.
-        let first = named.first()?;
-        let no_order = kind == "url" || first == "is" || value.is_empty() && pair.contains('=');
-        let verb = || named.iter().find_map(order).or(one_of(&["del"], first));
-        (!no_order).then(verb).flatten()
+        // `cancel_url` is a field and `del_yn=` a filter left open. `&delete` says it alone.
+        let open = value.is_empty() && pair.contains('=');
+        if kind == "url" || is_state(&named) || open {
+            return None;
+        }
+        let first = || one_of(&["del"], named.first()?);
+        named.iter().find_map(order).or_else(first)
     };
     taken_in(&name)
         .or_else(|| taken_in(&value))
@@ -1416,12 +1544,15 @@ pub fn order_in_query(pair: &str) -> Option<&'static str> {
         .or_else(of_name)
 }
 
-/// The [`TAKING_VERBS`] verb in a name of `text` that takes a thing away ([`TAKEN_RE`]).
+/// The [`TAKING_VERBS`] verb in a name of `text` that takes a thing away ([`TAKEN_RE`]). `user-swipe`
+/// is no `users-wipe`, and `userswipe` can be both.
 pub fn taken_in(text: &str) -> Option<&'static str> {
     names_in(text).find_map(|name| {
-        let name = words_of(name).concat();
+        let words = words_of(name);
+        let swipes = words.iter().any(|word| word.contains("swipe"));
+        let name = words.concat();
         let mut verbs = TAKING_VERBS.iter().copied();
-        verbs.find(|verb| name.contains(verb) && TAKEN_RE.is_match(&name))
+        verbs.find(|verb| !swipes && name.contains(verb) && TAKEN_RE.is_match(&name))
     })
 }
 
@@ -1433,21 +1564,26 @@ fn verb_of_a_thing(path: &str) -> Option<&'static str> {
 
 /// The words of `text` in lower case, past camel case and separators.
 fn words_of(text: &str) -> Vec<String> {
-    let mut split = String::with_capacity(text.len());
-    let mut previous = '\0';
-    for c in text.chars() {
-        if c.is_ascii_uppercase() && (previous.is_ascii_lowercase() || previous.is_ascii_digit()) {
-            split.push('-');
-        }
-        split.push(c);
-        previous = c;
-    }
-    split
+    split_camel(text, '-')
         .to_lowercase()
         .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
         .filter(|word| !word.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// `text` with `between` where a word begins inside of a name: `clear-Cart`.
+fn split_camel(text: &str, between: char) -> String {
+    let mut split = String::with_capacity(text.len());
+    let mut previous = '\0';
+    for c in text.chars() {
+        if c.is_ascii_uppercase() && (previous.is_ascii_lowercase() || previous.is_ascii_digit()) {
+            split.push(between);
+        }
+        split.push(c);
+        previous = c;
+    }
+    split
 }
 
 /// The word in `text`, one without percent encoding, that [`dangerous_intent`] looks for.
@@ -1618,6 +1754,12 @@ fn changes_named(command: &CliCommand, given: &Record<String>) -> Vec<String> {
         (format!("--{name}"), act_in(&decoded(&pair)))
     });
     let address = act_in(&decoded(&path)).or_else(|| verb_of_a_thing(&path));
+    let (page, fixed) = path.split_once('?').unwrap_or((&path, ""));
+    let names = given.iter().filter(|(_, value)| !value.is_empty());
+    let names = names.fold(fixed.to_owned(), |names, (name, _)| {
+        format!("{names}&{name}")
+    });
+    let address = address.or_else(|| del_in_path(page, &names));
     flags
         .chain([("its address".to_owned(), address)])
         .filter_map(|(place, word)| Some(format!("{place} holds \"{}\"", word?)))
@@ -2362,19 +2504,18 @@ fn page_path(path: &str, query: &[&str], routed: bool) -> bool {
 /// the path is one.
 fn effect_for(method: &str, template: &str, name: &str, raw: &str, page: bool) -> CliEffect {
     let upper = method.to_uppercase();
+    let in_path = || change_in_path(template).or_else(|| del_in_path(template, raw));
     match upper.as_str() {
         "HEAD" | "OPTIONS" => CliEffect::Read,
         "GET" => {
-            if acts(raw) || (change_in_path(template).is_some() && !page) {
+            if acts(raw) || (in_path().is_some() && !page) {
                 CliEffect::Write
             } else {
                 CliEffect::Read
             }
         }
         "POST" | "PUT" | "PATCH" | "DELETE" => CliEffect::Write,
-        _ if change_in_path(template).is_some() || dangerous_intent(name) || acts(raw) => {
-            CliEffect::Write
-        }
+        _ if in_path().is_some() || dangerous_intent(name) || acts(raw) => CliEffect::Write,
         _ => CliEffect::Unknown,
     }
 }
@@ -2515,7 +2656,7 @@ fn absorb(cluster: &mut Cluster, call: &CapturedCall, url: &Url, path_values: &[
     cluster.count += 1;
     cluster.kind = cluster.kind.max(call.kind);
     cluster.answers |= !call.kind.is_open_ended();
-    if !call.held || cluster.last_status == 0 {
+    if !call.held {
         cluster.last_status = call.status.unwrap_or(cluster.last_status);
     }
     cluster.ids.push(call.request_id.clone());
@@ -2744,7 +2885,6 @@ pub(crate) fn compile_shaped(
                 origin,
                 template,
                 first_index: index,
-                last_status: call.status.unwrap_or(0),
                 ..Cluster::default()
             });
         absorb(
@@ -7326,6 +7466,7 @@ mod tests {
             describe_cli(&data, None)
         };
         assert!(old("/deleteuser").contains("\n  effect: write\n"));
+        assert!(old("/board/del.php").contains("\n  effect: write\n"));
         assert!(old("/users").contains("\n  effect: read\n"));
     }
 
@@ -7586,6 +7727,146 @@ mod tests {
     }
 
     #[test]
+    fn a_del_in_the_path_deletes_by_what_stands_beside_it() {
+        for path in [
+            // The ending of a program.
+            "/board/del.php",
+            "/board/del.php?id=7",
+            "/%64el.php",
+            "/board/del.do;jsessionid=1A2B",
+            "/deluser.php",
+            "/userdel.asp",
+            "/del_post.php",
+            "/cart_del_item.php",
+            "/board/boardDelPro.jsp",
+            "/board_del_save.asp",
+            "/user!del.action",
+            "/flight/del.php",
+            // Two words that say it.
+            "/bbs/del_ok.asp",
+            "/BBS/DEL_OK.ASP",
+            "/bbs/boardDelProc.jsp",
+            "/board_del_ok",
+            "/comment_del.php",
+            "/comment_del",
+            "/api/comment_del.json",
+            "/comment-del",
+            "/del-item",
+            "/api/delComment",
+            "/api/delPost",
+            "/delUser.do",
+            "/board/boardDel",
+            // An id behind it, in the path or in the query.
+            "/item/del/7",
+            "/board/del/7",
+            "/board/del/{id0}",
+            "/del_post/7",
+            "/deluser/7",
+            "/ITEM/DEL/7",
+            "/ITEM/DEL/{id0}",
+            "/Article/del/id/7",
+            "/index.php/Admin/Goods/del/goods_id/7.html",
+            "/Admin/News/dodel/id/7",
+            "/article/del?id=7",
+            "/article/del?article_id=7",
+            "/board/del?boardNo=7",
+            "/board/del?bno=7",
+            "/board_del?no=7",
+            "/dodel?id=7",
+            "/deluser?id=7",
+            "/cart_del_item?id=7",
+            // The end of the path behind an id, or beside a thing.
+            "/user/7/del",
+            "/board/{id0}/del/",
+            "/item/del",
+            "/item/del.json",
+            "/del/comment/7",
+            "/board/x/../7/del",
+        ] {
+            assert!(takes_a_thing_away(path), "{path}");
+            assert_eq!(named_and_not(path, &[]), HELD, "{path}");
+        }
+        for path in [
+            // An airport.
+            "/flights/DEL",
+            "/flights/DEL-BOM",
+            "/flights/DEL.aspx",
+            "/airports/DEL",
+            "/airports/DEL/7",
+            "/flights/bom-del",
+            "/transport/flights/bom/del/270105/",
+            "/routes/bom/del/2027-01-05",
+            // Spanish and Italian.
+            "/costa-del-sol",
+            "/costaDelSol",
+            "/noticias/del/dia",
+            "/noticias/del?page=7",
+            "/noticias/del?pageNo=7",
+            "/noticias/del/2026-12-31",
+            "/noticias/del/no",
+            "/mapa-del-sitio.php",
+            "/mapa_del_sitio.php",
+            "/wiki/Costa_del_Sol",
+            "/wiki/Nome_del_file",
+            "/nome-del-file",
+            // Names and words.
+            "/model",
+            "/models/7",
+            "/delta",
+            "/delivery",
+            "/delaware",
+            "/delegates/7",
+            "/citadel/7",
+            "/product/dell",
+            "/del-monte",
+            "/DelMonte",
+            "/wiki/Del_Taco?oldid=7",
+            "/wiki/Ctrl_Alt_Del",
+            "/CtrlAltDel",
+            "/wiki/Faust,_f\u{f8}rste_del",
+            "/wiki/F%C3%B8rste_del",
+            "/api/user/isDel",
+            "/api/user/isDel/7",
+            // The id of something else in the query.
+            "/v1/deliveries/del_8Kq2xY?account_id=7",
+            "/brands/del_monte?store_id=3",
+            "/restaurants/del_mar?cid=mail",
+            "/board_del.html?no=7",
+            // The command of a database, a package and a tool.
+            "/commands/del",
+            "/package/del",
+            "/npm/del@7.1.0/index.html",
+            "/man/deluser.8.html",
+            "/docs/hash_del.html",
+            "/js/del_ok.js",
+            "/blob/main/list_del.c",
+        ] {
+            assert!(!takes_a_thing_away(path), "{path}");
+            assert_eq!(named_and_not(path, &[])[0], CliEffect::Read, "{path}");
+        }
+        // A picture and a piece of a script.
+        for path in ["/img/btn_del.gif", "/js/delComment.1a2b.js"] {
+            assert!(!takes_a_thing_away(path), "{path}");
+        }
+        let refused = run_gate(
+            &command("get-it", "GET", "/board/del.php"),
+            &record([("id", "7".to_owned())]),
+            false,
+        );
+        let refused = refused.expect("a write");
+        assert!(refused.ends_with("its address holds \"del\""), "{refused}");
+        // Only with an id it is one.
+        let by_id = command("get-it", "GET", "/article/del");
+        assert_eq!(run_gate(&by_id, &record([]), false), None);
+        let refused = run_gate(&by_id, &record([("id", "7".to_owned())]), false);
+        let refused = refused.expect("a write");
+        assert!(refused.ends_with("its address holds \"del\""), "{refused}");
+        // A header is no query.
+        let header = record([("x-request-id", "7".to_owned())]);
+        assert_eq!(run_gate(&by_id, &header, false), None);
+    }
+
+    #[test]
     fn an_address_takes_a_thing_away_by_a_verb_beside_it() {
         for address in [
             "/clear-cart",
@@ -7609,6 +7890,10 @@ mod tests {
             "/trash/empty",
             "/account/erase",
             "/history/clear?from=7",
+            "/devices/7/wipe",
+            "/wipeDevice",
+            "/users-wipe",
+            "/api/devicewipe",
             // A shop answers this one with the empty cart.
             "/cart/clear.js",
             "/cart/clearAll.js",
@@ -7632,6 +7917,12 @@ mod tests {
             "/bags/clear",
             "/clear-glass-basket",
             "/cart-empty",
+            // A swipe.
+            "/api/profile-swipe",
+            "/user-swipe",
+            "/productSwipe",
+            "/userswipe",
+            "/ajax.php?action=message_swipe",
             // Files.
             "/static/js/EmptyCart.chunk.js.map",
             "/static/js/EmptyCart.1a2b3c4d.chunk.js",
@@ -7649,6 +7940,7 @@ mod tests {
         ] {
             assert!(!takes_a_thing_away(address), "{address}");
         }
+        assert_eq!(named_and_not("/api/user-swipe", &[]), ASKED);
     }
 
     #[test]
@@ -7667,6 +7959,9 @@ mod tests {
             "ClearCartMutation",
             "woocommerce_clear_cart",
             "shop.cart.emptyAll",
+            "wipeDevice",
+            "delComment",
+            "user_del",
         ] {
             assert!(operation_takes_a_thing_away(name), "{name}");
         }
@@ -7677,6 +7972,10 @@ mod tests {
             "isCartEmpty",
             "cart_empty",
             "clearanceItems",
+            "getItemsDelCarrito",
+            "CtrlAltDel",
+            "profileSwipe",
+            "Model",
             "clear",
             "cart",
         ] {
@@ -7710,7 +8009,7 @@ mod tests {
     }
 
     #[test]
-    fn a_held_call_gives_the_last_status_only_when_the_site_gave_none() {
+    fn a_held_call_gives_no_last_status() {
         let answered = |id: &str, status| CapturedCall {
             status: Some(status),
             held: status == 204,
@@ -7721,10 +8020,7 @@ mod tests {
         let of_the_site = "Observed GET 2 time(s), last status 200.";
         assert_eq!(last(&[sent("s"), held("h")]), of_the_site);
         assert_eq!(last(&[held("h"), sent("s")]), of_the_site);
-        assert_eq!(
-            last(&[held("h")]),
-            "Observed GET 1 time(s), last status 204."
-        );
+        assert_eq!(last(&[held("h")]), "Observed GET 1 time(s), no status.");
     }
 
     #[test]

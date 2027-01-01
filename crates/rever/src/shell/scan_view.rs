@@ -11,6 +11,7 @@ use gpui::{
     ScrollEvent, TextAlign, TextRun, canvas, div, point, prelude::*, px, quad, relative, rgb, size,
     transparent_black, uniform_list,
 };
+use rever_core::traffic::{HELD, status_text};
 use rever_tools_browser::action_marks::{ActionMark, MarkKind};
 use rever_ui_kit::i18n::Lang;
 
@@ -981,6 +982,8 @@ impl Browser {
                 .replace("{n}", &working.to_string())
         } else if running {
             lang.t("scan.view.starting").to_owned()
+        } else if scan.unchecked_note(lang).is_some() {
+            lang.t("scan.view.stopped").to_owned()
         } else {
             lang.t("scan.view.done").to_owned()
         };
@@ -1395,6 +1398,7 @@ impl Browser {
                             scan.ui_shot_time.is_some(),
                         ))
                     });
+                    let api = api.map(|card| (card, lang));
                     activity_row(index, line, api, picture, theme, cx.weak_entity())
                 }),
             )
@@ -1459,12 +1463,19 @@ impl Browser {
     }
 }
 
-fn discovery_text(api: &crate::app::discoveries::Card) -> gpui::Div {
+/// The status of the call, `…` until it has one.
+fn call_status(api: &crate::app::discoveries::Card, lang: Lang) -> String {
+    let held = lang.t("status.held");
+    api.status
+        .map_or_else(|| "…".to_owned(), |code| status_text(code, held))
+}
+
+fn discovery_text(api: &crate::app::discoveries::Card, lang: Lang) -> gpui::Div {
     let status = match api.status {
         Some(200..=299) => rgb(0x22c55e),
         Some(300..=499) => rgb(0xf59e0b),
+        Some(HELD) | None => rgb(CRT_DIM),
         Some(_) => rgb(0xef4444),
-        None => rgb(CRT_DIM),
     };
     div()
         .flex()
@@ -1498,7 +1509,7 @@ fn discovery_text(api: &crate::app::discoveries::Card) -> gpui::Div {
                 .border_1()
                 .border_color(status)
                 .text_color(status)
-                .child(api.status_text.clone()),
+                .child(call_status(api, lang)),
         )
         .children(api.shape.clone().map(|shape| {
             div()
@@ -1517,17 +1528,18 @@ fn discovery_text(api: &crate::app::discoveries::Card) -> gpui::Div {
 fn activity_row(
     index: usize,
     line: &Activity,
-    api: Option<&crate::app::discoveries::Card>,
+    api: Option<(&crate::app::discoveries::Card, Lang)>,
     picture: Option<gpui::Canvas<()>>,
     theme: super::Theme,
     browser: gpui::WeakEntity<Browser>,
 ) -> AnyElement {
-    let agent = api.map_or(line.agent, |card| card.number);
+    let agent = api.map_or(line.agent, |(card, _)| card.number);
     let whole = api.map_or_else(
         || line.text.clone(),
-        |api| {
+        |(api, lang)| {
             let shape = api.shape.as_deref().unwrap_or_default();
-            format!("{}{} {} {shape}", api.endpoint, api.query, api.status_text)
+            let status = call_status(api, lang);
+            format!("{}{} {status} {shape}", api.endpoint, api.query)
         },
     );
     let text = div()
@@ -1581,13 +1593,13 @@ fn activity_row(
                     }),
             )
         })
-        .child(if let Some(api) = api {
+        .child(if let Some((api, lang)) = api {
             div()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .child(text.w_full().child(discovery_text(api)))
+                .child(text.w_full().child(discovery_text(api, lang)))
                 .children(picture)
                 .into_any_element()
         } else {

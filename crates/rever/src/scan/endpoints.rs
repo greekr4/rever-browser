@@ -127,21 +127,25 @@ pub(super) fn parse_varied_links(
     (links, others)
 }
 
-/// Whether a link to `url` that says `text` ends the session. No scan opens it.
-fn ends_session(url: &str, text: Option<&str>) -> bool {
-    fence::signs_out(url) || text.is_some_and(fence::says_sign_out)
+/// Whether a link to `url` that says `text` ends the session, also by its route behind a `#`
+/// ([`fence::route_of`]). No scan opens such a link by itself.
+pub(super) fn ends_session(url: &str, text: Option<&str>) -> bool {
+    fence::signs_out(url)
+        || fence::route_of(url).is_some_and(|route| fence::signs_out(route.as_str()))
+        || text.is_some_and(fence::says_sign_out)
 }
 
 /// Whether the address `url` reads like it takes something away, so that no scan opens a link to
 /// it: by the `wide` rule when the request hook goes by that (`ScanRun::holds_wide`), or else by
-/// the narrow one. Not on loopback and a lab host: the checks need such pages, and nothing there
-/// has to stay.
+/// the narrow one. A route behind a `#` always goes by the narrow one, since the hook never sees
+/// it. Not on loopback and a lab host: the checks need such pages, and nothing there has to stay.
 pub(super) fn takes_away(url: &str, wide: bool) -> bool {
     let rule = match wide {
         true => fence::names_a_deletion,
         false => fence::takes_away,
     };
-    !fence::is_disposable(url) && rule(url)
+    let route = || fence::route_of(url).is_some_and(|route| fence::takes_away(route.as_str()));
+    !fence::is_disposable(url) && (rule(url) || route())
 }
 
 /// The page that a link to `url` opens: `url`, or when [`takes_away`] keeps that closed by the
@@ -152,7 +156,9 @@ pub(super) fn page_of_link(url: &str, wide: bool) -> Option<Cow<'_, str>> {
         return Some(url.into());
     }
     let page = fence::page_without_names(url)?;
-    (open_to_scan(&page) && !is_file_address(&page)).then(|| page.into())
+    // Its route can still take something away.
+    let opens = !takes_away(&page, wide) && open_to_scan(&page) && !is_file_address(&page);
+    opens.then(|| page.into())
 }
 
 /// Whether `url` would be a page of the scan if [`takes_away`] did not keep it closed.
@@ -706,6 +712,8 @@ pub struct CapturedRequest {
     /// Whether it is a Next.js Server Action: its address is the page's, and the id in its
     /// header names nothing.
     pub server_action: bool,
+    /// What became of it when a rule held it.
+    pub let_go: rever_core::traffic::LetGo,
 }
 
 /// How much of a binary body is read for its fields: a scan does this for every row at
@@ -809,6 +817,7 @@ impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
                     && request.response_headers.is_some()
                     && request.completed_at.is_none(),
             tab_id: request.tab_id,
+            let_go: request.let_go,
             server_action: request.request_headers.as_ref().is_some_and(|headers| {
                 headers
                     .iter()
@@ -943,6 +952,44 @@ mod tests {
         "/list.php?mode=del&id=7",
         "/ajax.php?do=clear_cart",
     ];
+
+    #[test]
+    fn a_route_behind_a_hash_is_judged_like_a_path_and_an_anchor_is_not() {
+        let host = "https://a.test";
+        let on = |paths: &[&str]| -> Vec<String> {
+            paths.iter().map(|path| format!("{host}{path}")).collect()
+        };
+        let takes = [
+            "/#/account/delete",
+            "/#!/cart/clear",
+            "/app?x=1#/list?mode=del&id=7",
+            "/#/item/del/7",
+            // The page without the filter has the route too.
+            "/orders?status=cancelled#/account/delete",
+        ];
+        let ends = ["/#/logout", "/#!/me/sign-out", "/app#/?do=logout"];
+        let pages = [
+            "/#/orders",
+            // No request says it, so no hook holds it.
+            "/#/orders?status=cancelled",
+            "/#!/weather/clear",
+        ];
+        let anchors = ["/help#delete-account", "/faq#logout", "/faq2#!delete"];
+        let links = [&takes[..], &ends, &pages, &anchors].concat();
+        let text = Value::from(on(&links)).to_string();
+        let site = port_key(host).unwrap();
+        for wide in [false, true] {
+            let mut opened = on(&pages);
+            opened.extend(on(&["/help", "/faq", "/faq2#!delete"]));
+            assert_eq!(parse_links(&text, &site, 99, wide), opened, "{wide}");
+            assert_eq!(parse_takes(&text, &site, wide), on(&takes), "{wide}");
+        }
+        assert_eq!(parse_ends(&text, &site), on(&ends));
+        // Nothing on this computer has to stay, but the session.
+        let here = |path: &str| format!("http://127.0.0.1:8099{path}");
+        assert!(!takes_away(&here("/#/account/delete"), true));
+        assert!(ends_session(&here("/#/logout"), None));
+    }
 
     /// A list that names what was taken away.
     const FILTER: &str = "/orders?status=cancelled";

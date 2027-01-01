@@ -300,34 +300,15 @@ impl ScanRun {
     }
 
     /// Keeps out of what the scan reads what a search for paths had a page send before it: of
-    /// `rows`, the GET that each of `fetches` sent, by its address and begun while it ran. When
-    /// more than one fits, a page called that address too, and they all stay.
+    /// `rows`, the GET that each of `fetches` sent. When more than one fits, a page called that
+    /// address too, and they all stay.
     pub(crate) fn leave_out_searches(
         &mut self,
         rows: &[Arc<StoredRequest>],
         fetches: &[PageFetch],
     ) {
-        let address = |url: &str| {
-            let mut url = url::Url::parse(url).ok()?;
-            url.set_fragment(None);
-            Some(url)
-        };
-        let mut searched = HashSet::new();
-        for fetch in fetches {
-            let Some(asked) = address(&fetch.url) else {
-                continue;
-            };
-            let mut fits = rows.iter().filter(|row| {
-                (fetch.from..=fetch.until).contains(&row.started_at)
-                    && ["Fetch", "XHR"].contains(&row.resource_type.as_str())
-                    && row.method == "GET"
-                    && address(&row.url).as_ref() == Some(&asked)
-            });
-            if let (Some(row), None) = (fits.next(), fits.next()) {
-                searched.insert(row.request_id.clone());
-            }
-        }
-        self.searched_before = Arc::new(searched);
+        let searched = fetches.iter().filter_map(|fetch| fetch.row_in(rows));
+        self.searched_before = Arc::new(searched.map(|row| row.request_id.clone()).collect());
     }
 
     /// The links `text` of `page` with the addresses that the refusal of the start page names.
@@ -495,7 +476,8 @@ mod tests {
             url: format!("{LAB}{path}"),
             resource_type: "Document".to_owned(),
             status: Some(status),
-            started_at: crate::app::now_ms() + 1,
+            // Many tests make the scan after the answer, and a scan leaves out what is older.
+            started_at: crate::app::now_ms() + 60_000,
             tab_id: Some(TAB),
             ..StoredRequest::default()
         }

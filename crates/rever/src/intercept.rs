@@ -342,7 +342,7 @@ pub fn on_load(
         let led_from = [first, page.filter(|_| leaves)];
         let reason = fence::rule_hold_reason(tab, page, &url, sender, leaves)
             .or_else(|| fence::hold_reason(method, &url))
-            .or_else(|| fence::strict_hold_reason(&url, sender))
+            .or_else(|| fence::strict_hold_reason(tab, &url, led_from, sender))
             .or_else(|| fence::watch_hold_reason(tab, &url, led_from, sender))
             .or_else(|| own_site_hold(method, &url, &load.request.headers, body.as_ref(), sender))
             // Its body is spent: whatever the rule says by now, it cannot be sent.

@@ -6730,8 +6730,9 @@ pub(crate) mod tests {
         fence::release_strict_fence();
         rules.set_rules(Vec::new());
         page.engine.on_resource_load(|_, _| {});
-        for ((address, action, rows), (status, held)) in
-            found.into_iter().zip([(200, false), (204, true)])
+        for ((address, action, rows), (status, held)) in found
+            .into_iter()
+            .zip([(200, false), (rever_core::traffic::HELD, true)])
         {
             assert_eq!(action, Some((1, vec![status])), "{address}: {rows:?}");
             let row = rows.iter().find(|row| row.method == "POST").unwrap();
@@ -6787,7 +6788,10 @@ pub(crate) mod tests {
             crate::intercept::Held::default(),
             move |patch| {
                 let path = patch.url.unwrap().replace(SITE, "/");
-                note.lock().unwrap().insert(path, patch.status.is_none());
+                // Servo asks for the icon by itself, at any time after the page is done.
+                if path != "/favicon.ico" {
+                    note.lock().unwrap().insert(path, patch.status.is_none());
+                }
             },
         ));
         fence::set_own_site_scan(Some(fence::OwnSiteScan::Held));
@@ -7243,6 +7247,23 @@ pub(crate) mod tests {
         assert!(page.spin(loaded), "the page did not load");
     }
 
+    /// `leave` sends the page of `key` to an address that is held. True when `held` says so and
+    /// the navigation is over: until its 204 is there Servo drops the next one without a word.
+    fn leave_and_be_held(
+        page: &mut Headless,
+        key: u64,
+        leave: impl FnOnce(&mut Headless),
+        held: impl Fn() -> bool,
+    ) -> bool {
+        let state = |page: &Headless| page.engine.page_loads.get(key).unwrap();
+        let before = state(page).navigations;
+        leave(page);
+        page.spin(|page| {
+            let now = state(page);
+            held() && now.navigations > before && !now.loading
+        })
+    }
+
     /// Method and reason of the block of `url`.
     fn block_of(url: &str) -> Option<(String, rever_scope::fence::FenceReason)> {
         let blocks = rever_scope::fence::get_fence_blocks();
@@ -7320,7 +7341,6 @@ pub(crate) mod tests {
                     .iter()
                     .all(|path| block_of(&format!("{site}{path}")).is_some())
         });
-        // One after the other: a second submit takes the place of one that is not judged yet.
         let forms = [
             ("notes/9", URLENCODED, vec![("_method", "delete")]),
             (
@@ -7330,8 +7350,9 @@ pub(crate) mod tests {
             ),
         ]
         .map(|(path, kind, fields)| {
-            submit(page, &format!("/{path}"), kind, &fields);
-            page.spin(|_| block_of(&format!("{site}{path}")).is_some())
+            let submit = |page: &mut Headless| submit(page, &format!("/{path}"), kind, &fields);
+            let held = || block_of(&format!("{site}{path}")).is_some();
+            leave_and_be_held(page, key, submit, held)
         });
         let kinds = [("/login?plain", URLENCODED), ("/login?parts", MULTIPART)];
         let signed_in = kinds.map(|(path, kind)| {
@@ -7508,10 +7529,12 @@ pub(crate) mod tests {
         let (stopped, signs_out) = (fetch.stopped(), sign_out.stopped());
         rever_scope::scope::clear_scope();
         let left_the_scope = went("GET /tool");
-        submit(page, "/notes?page", FORM, &[("a", "made-up")]);
-        let posted = page.spin(|_| held("orders?page").is_some());
-        page.evaluate("location.href = '/leave?page'; 1");
-        let left = page.spin(|_| held("logout?page").is_some());
+        let post = |page: &mut Headless| submit(page, "/notes?page", FORM, &[("a", "made-up")]);
+        let posted = leave_and_be_held(page, key, post, || held("orders?page").is_some());
+        let leave = |page: &mut Headless| {
+            page.evaluate("location.href = '/leave?page'; 1");
+        };
+        let left = leave_and_be_held(page, key, leave, || held("logout?page").is_some());
         let asked = page.engine.page_loads.get(key).unwrap().asked;
         submit(page, "/drafts?page", FORM, &[("a", "made-up")]);
         let moved = page.spin(|_| came("POST /drafts/new?page", "a=made-up"));

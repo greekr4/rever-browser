@@ -206,6 +206,21 @@ impl StoredRequest {
         self.request_id.starts_with(HOOK_ID) && self.let_go == LetGo::No
     }
 
+    /// Whether the fence answered this request, with its 204. The answer that an intercept rule
+    /// of the user gives stays what the user wrote.
+    pub fn held_by_fence(&self) -> bool {
+        self.kept_back() && self.status == Some(204)
+    }
+
+    /// The status for a list that a person reads: [`HELD`] for a call that the fence held.
+    pub fn site_status(&self) -> Option<u16> {
+        if self.held_by_fence() {
+            Some(HELD)
+        } else {
+            self.status
+        }
+    }
+
     /// Whether only the request hook saw this request: the row has neither the body nor
     /// what the engine adds when it sends one, the cookies.
     pub fn seen_by_the_hook_only(&self) -> bool {
@@ -1471,6 +1486,18 @@ pub fn after_id(segment: &str) -> &str {
         .split_at_checked(36)
         .filter(|(id, rest)| id.split('-').map(str::len).eq([8, 4, 4, 4, 12]) && endings(rest))
         .map_or_else(|| file_ending(segment), |(_, rest)| rest)
+}
+
+/// Stands among the status codes of an endpoint for a call that the fence of a scan held
+/// ([`StoredRequest::site_status`]): the site gave no status. It is never exported.
+pub const HELD: u16 = 1;
+
+/// `code` as a list shows it, with `held` for [`HELD`].
+pub fn status_text(code: u16, held: &str) -> String {
+    match code {
+        HELD => held.to_owned(),
+        code => code.to_string(),
+    }
 }
 
 /// Whether every answer an address gave was 404: a guess at something that is not
@@ -3158,6 +3185,16 @@ mod tests {
         assert_eq!(rows, ["servo-2", "servo-3", "44"]);
         let kept_back = |id: &str| store.get(id).unwrap().kept_back();
         assert!(kept_back("servo-1") && !kept_back("servo-2"));
+        // Only what the fence answered reads as held, and what waits has no status yet.
+        let read = |id: &str, status| {
+            let row = store.get(id).unwrap().clone();
+            StoredRequest { status, ..row }.site_status()
+        };
+        assert_eq!(read("servo-1", Some(204)), Some(HELD));
+        assert_eq!(read("servo-1", None), None);
+        // A rule of the user gave this one.
+        assert_eq!(read("servo-1", Some(200)), Some(200));
+        assert_eq!(read("servo-2", Some(204)), Some(204));
         // Nothing is on its way any more, so no request looks for a row.
         assert!(store.on_their_way.is_empty());
         // One that got no answer does not take the next one to its address, long after it.

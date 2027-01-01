@@ -117,6 +117,15 @@ impl ScanRun {
         )
     }
 
+    /// The endpoints that the findings of the scan name with their method.
+    pub(super) fn found_at(&self) -> Vec<Place> {
+        let read = self.read_findings.as_ref();
+        let mut found = read.map(|read| reported(&read())).unwrap_or_default();
+        found.retain(|f| f.category != "endpoint");
+        let places = found.iter().filter_map(Place::of);
+        places.filter(Place::is_named).collect()
+    }
+
     /// Whether somebody has proven a weakness of the kind `check` at `endpoint`.
     pub(super) fn is_proven(&self, endpoint: &str, check: &str) -> bool {
         let Some(read) = &self.read_findings else {

@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use rever_cli_spec::cli_spec::{
-    operation_takes_a_thing_away, order_in_query, taken_in, takes_a_thing_away,
+    del_in_path, operation_takes_a_thing_away, order_in_query, taken_in, takes_a_thing_away,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -90,6 +90,9 @@ struct State {
     worker_tabs: Vec<(String, u64)>,
     /// The windows those tabs opened, each with its opener ([`add_scan_window`]).
     scan_windows: Vec<(u64, u64)>,
+    /// Where the page the user started an exploring scan at went on to by itself, for when it
+    /// loads anew ([`strict_hold_reason`]).
+    start_leads: Vec<String>,
     /// The tabs an agent acted in last and not the user ([`agent_acts`]).
     agent_tabs: Vec<AgentTab>,
     blocks: VecDeque<FenceBlock>,
@@ -126,6 +129,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     scan_origins: Vec::new(),
     worker_tabs: Vec::new(),
     scan_windows: Vec::new(),
+    start_leads: Vec::new(),
     agent_tabs: Vec::new(),
     blocks: VecDeque::new(),
     lab_hosts: Vec::new(),
@@ -511,6 +515,7 @@ pub fn release_strict_fence() {
     let mut state = lock(&STATE);
     state.strict = state.strict.saturating_sub(1);
     if state.strict == 0 {
+        state.start_leads.clear();
         state.scan_tabs.clear();
         state.scan_origins.clear();
         state.worker_tabs.clear();
@@ -720,7 +725,16 @@ pub struct Sender {
 ///
 /// A request that signs out is held on every host: without its session an exploring scan sees
 /// nothing of the site any more, also on a site that is there to be changed.
-pub fn strict_hold_reason(url: &str, sender: Sender) -> Option<FenceReason> {
+///
+/// The page the user started the scan at loads ([`is_of_start`]). While an agent acts in `tab`, the
+/// page that went on is no way to pass, since a press on it goes on from there too: only where it
+/// went by itself before is.
+pub fn strict_hold_reason(
+    tab: Option<u64>,
+    url: &str,
+    led_from: [Option<&str>; 2],
+    sender: Sender,
+) -> Option<FenceReason> {
     if !sender.scan || !is_strict_fence_active() {
         return None;
     }
@@ -733,7 +747,32 @@ pub fn strict_hold_reason(url: &str, sender: Sender) -> Option<FenceReason> {
     if sender.websocket {
         return Some(FenceReason::WebSocket);
     }
-    (sender.page_request && names_a_deletion(url)).then_some(FenceReason::DestructivePath)
+    if !sender.page_request || !names_a_deletion(url) {
+        return None;
+    }
+    let [redirected, page] = led_from;
+    let by_itself = page.filter(|_| !is_an_agents(tab, None));
+    if !is_of_start(url, [redirected, by_itself], names_a_deletion) {
+        return Some(FenceReason::DestructivePath);
+    }
+    let mut state = lock(&STATE);
+    if !state.start_leads.iter().any(|led| led == url) {
+        state.start_leads.push(url.to_owned());
+    }
+    None
+}
+
+/// Whether `url`, an address that a hold keeps back by `rule`, is the page the user started the scan
+/// at, or its site leads on there from that page: `/remove-background` can be a tool. `led_from` is
+/// where the redirects began and the page that went on by itself. Where an exploring scan saw it go
+/// on counts at each load (`start_leads`).
+fn is_of_start(url: &str, led_from: [Option<&str>; 2], rule: fn(&str) -> bool) -> bool {
+    let Some(target) = scan_target().filter(|target| rule(target)) else {
+        return false;
+    };
+    let mut ways = [Some(url)].into_iter().chain(led_from).flatten();
+    ways.any(|from| is_same_page(from, &target))
+        || (lock(&STATE).start_leads.iter()).any(|led| is_same_page(led, url))
 }
 
 /// Why the request hook answers a request of a scan that only watches with a 204: `tab` is one
@@ -741,9 +780,8 @@ pub fn strict_hold_reason(url: &str, sender: Sender) -> Option<FenceReason> {
 /// script of a page sends it. A WebSocket opens, and loopback and lab hosts pass.
 ///
 /// It holds next to the write fence: a scan of the local network holds neither, and one of the
-/// user's own site has [`own_site_hold_reason`]. The page the user started the scan at loads,
-/// also when its site leads on from there: `/remove-background` can be a tool. `led_from` is where
-/// the redirects began and the page that went on by itself.
+/// user's own site has [`own_site_hold_reason`]. The page the user started the scan at loads
+/// ([`is_of_start`]).
 pub fn watch_hold_reason(
     tab: Option<u64>,
     url: &str,
@@ -755,20 +793,22 @@ pub fn watch_hold_reason(
         return None;
     }
     let target = scan_target()?;
-    let mut ways = [Some(url)].into_iter().chain(led_from).flatten();
     let held = takes_away(url)
         && !is_loopback_host(url)
         && !is_lab_host(url)
         && !is_verified_owned_host(&target)
-        && !(takes_away(&target) && ways.any(|from| is_same_page(from, &target)));
+        && !is_of_start(url, led_from, takes_away);
     held.then_some(FenceReason::DestructivePath)
 }
 
-/// Whether two addresses are one but for what follows a `#`.
+/// Whether two addresses are one but for what follows a `#`, and for a `?` with nothing behind it.
 fn is_same_page(one: &str, other: &str) -> bool {
     let page = |url: &str| {
         let mut url = Url::parse(url).ok()?;
         url.set_fragment(None);
+        if url.query() == Some("") {
+            url.set_query(None);
+        }
         Some(url)
     };
     page(one).is_some_and(|one| page(other) == Some(one))
@@ -896,8 +936,26 @@ fn leaves_the_site(url: &str) -> bool {
 
 /// [`ends_session`], also where the address joins its words: `/userLogout`, `/log-off-all`.
 pub fn signs_out(url: &str) -> bool {
-    let address = path_and_query(url);
-    ends_session(url) || SIGN_OUT_ADDRESS.is_match(&INNER_WORD.replace_all(&address, "$1-$2"))
+    sign_out_in(&path_and_query(url)).is_some()
+}
+
+/// What signs out in `text`, of an address without percent encoding.
+fn sign_out_in(text: &str) -> Option<String> {
+    let split = INNER_WORD.replace_all(text, "$1-$2");
+    let word = AUTH_INVALIDATION.find(text);
+    let word = word.or_else(|| SIGN_OUT_ADDRESS.find(&split))?.as_str();
+    let word = word.trim_matches(|c: char| !c.is_ascii_alphabetic());
+    Some(word.to_lowercase())
+}
+
+/// [`taken_by`] for what signs out: `do=logout`.
+pub fn signed_out_by(url: &Url) -> Option<(&str, String)> {
+    let query = url.query().filter(|_| !signs_out(url.path()))?;
+    let mut pairs = query.split('&');
+    pairs.find_map(|pair| {
+        let text = percent_encoding::percent_decode_str(pair).decode_utf8_lossy();
+        Some((pair, sign_out_in(&text)?))
+    })
 }
 
 /// Whether the text of a link or a button says that it ends the session, in the languages
@@ -942,13 +1000,23 @@ pub fn says_sign_out(text: &str) -> bool {
 }
 
 /// Whether the request reads like it deletes or cancels something, by its method or its
-/// address. On loopback and a lab host `/cart/clear` does not: the checks try it there. An agent
-/// that marks the user's own site a lab target opens nothing.
+/// address. On loopback and a lab host `/cart/clear` and `?mode=del` do not: the checks try them
+/// there. An agent that marks the user's own site a lab target opens nothing.
+///
+/// A read is judged by what it orders ([`takes_away`]) and not by a word that its query only has:
+/// `?deleted=0` and `?status=cancelled` are filters of a list. The name of an operation is an order.
 pub fn deletes(method: &str, url: &str) -> bool {
+    let operation = || {
+        let name = named_operation(url, None);
+        name.is_some_and(|name| DESTRUCTIVE_PATH.is_match(&name))
+    };
+    if is_read(method) && !takes_away(url) && !operation() {
+        return false;
+    }
     let address = path_and_query(url);
     method.eq_ignore_ascii_case("DELETE")
         || DESTRUCTIVE_PATH.is_match(&address)
-        || (!is_disposable(url) && takes_a_thing_away(&address))
+        || (!is_disposable(url) && (takes_a_thing_away(&address) || query_takes_away(url)))
 }
 
 /// Whether the host of `url` is there to be changed: loopback or a lab host, and never the
@@ -969,6 +1037,26 @@ pub fn takes_away(url: &str) -> bool {
 /// where a read held by mistake only loses its response shape.
 pub fn names_a_deletion(url: &str) -> bool {
     reads_like_a_deletion(&path_and_query(url)) || query_takes_away(url)
+}
+
+/// The page that `link` names for an app that runs in the browser, as an address of its own:
+/// `https://a.test/cart/clear` for `https://a.test/#!/cart/clear`. Opening it can act, and no
+/// request says it. `None` for an anchor of a page: `#delete-account`.
+pub fn route_of(link: &str) -> Option<Url> {
+    let mut page = Url::parse(link).ok()?;
+    let route = page.fragment()?;
+    let route = route.strip_prefix('!').unwrap_or(route).to_owned();
+    if !route.starts_with('/') {
+        return None;
+    }
+    let (path, query) = match route.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (&*route, None),
+    };
+    page.set_fragment(None);
+    page.set_path(path);
+    page.set_query(query);
+    Some(page)
 }
 
 /// Whether the query of `url` orders to delete something or to clear a thing: a page of an older
@@ -1012,10 +1100,13 @@ pub fn page_without_names(url: &str) -> Option<String> {
     Some(page.into())
 }
 
-/// Whether the path of `url` alone reads like it takes something away.
+/// Whether the path of `url` alone reads like it takes something away. Of the query only an id
+/// beside `del` counts: `/article/del?id=7`.
 fn path_takes_away(url: &str) -> bool {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    reads_like_a_deletion(&path_and_query(path))
+    let address = url.split('#').next().unwrap_or(url);
+    let (page, query) = address.split_once('?').unwrap_or((address, ""));
+    let path = path_and_query(page);
+    reads_like_a_deletion(&path) || del_in_path(&path, query).is_some()
 }
 
 /// Whether `address`, a path that can have a query, reads like it deletes or cancels something, or
@@ -1153,6 +1244,11 @@ mod tests {
     /// The rule of a scan whose question about the host of [`OWN`] got a yes.
     fn yes() -> OwnSiteScan {
         OwnSiteScan::Forms("https://own.example.com/".to_owned())
+    }
+
+    /// [`super::strict_hold_reason`] of a request that no other page led to.
+    fn strict_hold_reason(url: &str, sender: Sender) -> Option<FenceReason> {
+        super::strict_hold_reason(Some(7), url, [None; 2], sender)
     }
 
     /// The hosts the rules for the user's own site leave alone.
@@ -1885,8 +1981,8 @@ mod tests {
         }
     }
 
-    /// Addresses that clear, empty or erase a thing.
-    const TAKES_A_THING_AWAY: [&str; 18] = [
+    /// Addresses that clear, empty, erase or `del` a thing.
+    const TAKES_A_THING_AWAY: [&str; 27] = [
         "/clear-cart",
         "/clearCart",
         "/clear_cart",
@@ -1905,6 +2001,15 @@ mod tests {
         "/erase-account",
         "/history/clear",
         "/ajax.php?action=clear_cart",
+        "/devices/7/wipe",
+        "/board/del.php?id=7",
+        "/bbs/del_ok.asp",
+        "/comment_del.php",
+        "/item/del/7",
+        "/user/7/del",
+        "/article/del?id=7",
+        "/api/delComment",
+        "/delUser.do",
     ];
 
     #[test]
@@ -1952,6 +2057,12 @@ mod tests {
             "/_next/static/chunks/app/cart/empty/page-1a2b.js",
             "/cart?clear=1",
             "/cart?sort=clear",
+            // An airport and words of Spanish.
+            "/flights/DEL",
+            "/costa-del-sol",
+            "/noticias/del/dia",
+            "/model",
+            "/del-monte",
         ] {
             let url = format!("https://shop.example.com{path}");
             assert_eq!(strict_hold_reason(&url, SCAN_PAGE), None, "{path}");
@@ -1964,7 +2075,8 @@ mod tests {
         set_owned_hosts(&["own.example.com"]);
         // An agent that marks the own host a lab target opens nothing.
         set_lab_hosts(&["own.example.com", "lab.example.org"]);
-        for path in TAKES_A_THING_AWAY {
+        let by_query = ["/list.php?mode=del&id=7", "/?act=comment_del_ok"];
+        for path in TAKES_A_THING_AWAY.iter().chain(&by_query) {
             let held = |site: &str| beyond_a_yes("GET", &format!("{site}{path}"));
             let own = held("https://own.example.com");
             assert_eq!(own, Some(FenceReason::DestructivePath), "{path}");
@@ -1972,7 +2084,29 @@ mod tests {
                 assert_eq!(held(lab), None, "{lab}{path}");
             }
         }
-        for name in ["ClearCart", "emptyTrash", "eraseAccount", "cart.clear"] {
+        // The filter of a list, a place and a field order nothing.
+        for query in [
+            "mode=view&tab=del",
+            "page=1&del_flag=0",
+            "delFlag=0",
+            "del_yn=Y",
+            "deleted=0",
+            "deleteYn=N",
+            "status=cancelled",
+            "page=ofertas_del_dia",
+            "from=bom&to=del",
+            "operationName=GetItems&deleted=0",
+        ] {
+            let list = format!("https://own.example.com/list.php?{query}");
+            assert_eq!(beyond_a_yes("GET", &list), None, "{query}");
+        }
+        // To write such a state deletes too, and so does an operation with that name.
+        let destructive = Some(FenceReason::DestructivePath);
+        let item = "https://own.example.com/items/7?deleted=1";
+        assert_eq!(beyond_a_yes("PUT", item), destructive);
+        let operation = "https://own.example.com/graphql?operationName=DeleteItem";
+        assert_eq!(beyond_a_yes("GET", operation), destructive);
+        for name in ["ClearCart", "emptyTrash", "delComment", "cart.clear"] {
             assert!(operation_beyond_a_yes(name), "{name}");
         }
         for name in ["ClearWeather", "ResetFilters", "CartItems", "isCartEmpty"] {
@@ -2073,6 +2207,78 @@ mod tests {
         assert!(held(there, [Some("https://shop.example.com/leave"), None]));
     }
 
+    #[test]
+    fn the_strict_fence_lets_the_start_page_load_and_no_press_on_it_go_on() {
+        let _clean = isolated(reset);
+        crate::scope::set_scan_target(Some("shop.example.com/remove-background"));
+        acquire_strict_fence();
+        // Both holds of an exploring scan, one after the other as in the hook.
+        acquire_fence();
+        add_scan_tab(7);
+        let held = |url: &str, from| {
+            super::strict_hold_reason(Some(7), url, from, SCAN_PAGE)
+                .or_else(|| watch_hold_reason(Some(7), url, from, SCAN_PAGE))
+        };
+        let start = "https://shop.example.com/remove-background";
+        let there = "https://www.shop.example.com/en/remove-background?ref=x";
+        let cart = "https://shop.example.com/cart";
+        let destructive = Some(FenceReason::DestructivePath);
+        assert_eq!(held(start, [None, Some(cart)]), None);
+        let by_itself = [None, Some(start)];
+        assert_eq!(held(there, [Some(there), Some(cart)]), destructive);
+        for from in [[Some(start), None], by_itself, [Some(there), Some(start)]] {
+            assert_eq!(held(there, from), None, "{from:?}");
+        }
+        // A press on the start page goes on from there too, but the page itself still loads, and
+        // so does the one it leads to.
+        agent_acts(7, Some(start), None);
+        let pressed = "https://shop.example.com/uploads/7/delete";
+        assert_eq!(held(pressed, by_itself), destructive);
+        assert_eq!(held(start, [None; 2]), None);
+        assert_eq!(held(&format!("{start}?"), [None; 2]), None);
+        assert_eq!(held(there, by_itself), None);
+        assert_eq!(held(there, [None; 2]), None);
+        user_acts(7);
+        // The next scan starts anew.
+        release_strict_fence();
+        acquire_strict_fence();
+        assert_eq!(held(there, [None; 2]), destructive);
+        // It still ends no session, and a socket opens nowhere.
+        let out = "https://shop.example.com/logout";
+        assert_eq!(held(out, by_itself), Some(FenceReason::AuthInvalidation));
+        let socket = Sender {
+            websocket: true,
+            ..SCAN_PAGE
+        };
+        let socket = super::strict_hold_reason(Some(7), start, [None; 2], socket);
+        assert_eq!(socket, Some(FenceReason::WebSocket));
+        // A list by a state is a page to start at too. Any other start page leads to no deletion.
+        let list = "https://shop.example.com/orders?status=cancelled";
+        crate::scope::set_scan_target(Some(list));
+        assert_eq!(held(list, [None; 2]), None);
+        crate::scope::set_scan_target(Some(cart));
+        assert_eq!(held(there, [Some(cart), None]), destructive);
+    }
+
+    #[test]
+    fn a_route_behind_a_hash_is_an_address_of_its_own() {
+        let route = |link: &str| route_of(link).map(String::from);
+        for (link, page) in [
+            ("https://a.test/#/cart/clear", "https://a.test/cart/clear"),
+            ("https://a.test/app?x=1#!/a?b=2", "https://a.test/a?b=2"),
+            ("https://a.test/#//b.test/x", "https://a.test//b.test/x"),
+        ] {
+            assert_eq!(route(link).as_deref(), Some(page), "{link}");
+        }
+        for link in [
+            "https://a.test/x",
+            "https://a.test/#del",
+            "https://a.test/#!x",
+        ] {
+            assert_eq!(route(link), None, "{link}");
+        }
+    }
+
     /// Addresses whose query orders to take something away. Their paths say nothing.
     const ORDERS: [&str; 19] = [
         "list.php?action=delete&id=7",
@@ -2153,6 +2359,12 @@ mod tests {
             "index.php?id_product=7&deleteproduct",
             "item.php?post_delete=7",
             "cart.php?remove=0",
+            "cart.php?del=0",
+            "item.php?flag=del&id=7",
+            "index.php?page=user_del&id=7",
+            "index.php?page=del_post&id=7",
+            "index.php?page=board_del_save",
+            "index.php?to=item/del&id=7",
         ];
         let not_seen: Vec<&str> = orders.into_iter().filter(|it| !says(it)).collect();
         assert_eq!(not_seen, [""; 0]);
@@ -2162,6 +2374,19 @@ mod tests {
             "login?cancel_url=/home",
             "api/items?is_delete=1",
             "api/items?del_yn=",
+            "api/items?del_yn=Y",
+            "api/items?delete_yn=Y",
+            "api/items?delyn=Y",
+            "api/items?del_flag=0",
+            "api/items?delFlag=0",
+            "api/items?del_flg=0",
+            "api/items?deleted=0",
+            "api/items?sort=is_del",
+            "api/items?sort=del_yn",
+            "index.php?page=ofertas_del_dia",
+            "api/fares?from=del&to=bom",
+            "api/fares?from=bom&to=del",
+            "api/fares?origin=bom&destination=del",
         ];
         let taken: Vec<&str> = no_orders.into_iter().filter(says).collect();
         assert_eq!(taken, [""; 0]);

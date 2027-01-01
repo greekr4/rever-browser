@@ -17,9 +17,11 @@ use rever_analysis::operation::operation_of;
 use rever_analysis::source_scan::UNKNOWN_METHOD;
 use rever_analysis::unread::is_key;
 use rever_core::traffic::{SCAN_ENTRIES, StoredRequest, only_missing};
+use rever_scan_report::EndpointRow;
 use rever_scope::scope::port_key;
 use rever_tools_api::sent::SEEN_IN_PAGE;
 use rever_tools_redteam::weakness::{is_just, is_one_of, is_screen, means, takes_many};
+use rever_ui_apimap::api_map_panel::{ApiEndpoint, host_of};
 use rever_ui_kit::i18n::Lang;
 use serde_json::{Value, json};
 
@@ -142,7 +144,7 @@ pub(super) struct Book {
     checked: Option<Instant>,
     /// The calls that a session has, or had.
     taken: HashSet<Key>,
-    sessions: usize,
+    pub(super) sessions: usize,
     /// Calls without a session when it was last looked.
     open: usize,
     /// The sessions that wait for a tab. Nobody waits when it is `None`: each round of
@@ -150,6 +152,8 @@ pub(super) struct Book {
     no_tab: Option<NoTab>,
     /// The calls of a larger round whose session waits for a tab. They were not left over.
     tabless: HashSet<Key>,
+    /// How often the tab of a page did not open.
+    pub(super) unopened: HashMap<String, u8>,
     /// The tabs that sessions work in, and since when (epoch milliseconds). What such a tab
     /// calls after that a session sent to try something.
     worked: HashMap<usize, u64>,
@@ -975,6 +979,7 @@ impl ScanRun {
     /// the site refused them (405 or 501), and what no session sent got an answer at the address,
     /// with other methods only. What a page sent stays, since a firewall refuses calls of the site
     /// like that. So does what a form or a script names: a page sends it when a session clicks.
+    /// So does what the site took from a tool of a session (2xx), and what has a finding.
     pub(super) fn without_tried<'a>(
         &self,
         captured: &'a [CapturedRequest],
@@ -1007,13 +1012,59 @@ impl ScanRun {
                 of_site.insert(key(&call.method, &call.url));
             }
         }
+        for row in self.book.sent.iter().flat_map(|read| read()) {
+            let took = row
+                .status
+                .is_some_and(|status| (200..300).contains(&status));
+            if took && row.resource_type != SEEN_IN_PAGE {
+                of_site.insert(key(&row.method, &row.url));
+            }
+        }
+        let found = self.found_at();
         let tried = |row: &&CapturedRequest| {
             refused(row)
                 && by_session(row)
                 && answered.contains(&address(row))
                 && !of_site.contains(&key(&row.method, &row.url))
+                && !found.iter().any(|at| at.has(&row.method, &row.url))
         };
         captured.iter().filter(|row| !tried(row)).cloned().collect()
+    }
+
+    /// Has the map and the number of endpoints go by [`Self::without_tried`] too. A request that
+    /// the capture let go stays what it was.
+    pub(crate) fn leave_out_tried(&mut self, captured: &[CapturedRequest]) {
+        let kept = self.without_tried(captured);
+        let kept: HashSet<&str> = kept.iter().map(|row| row.request_id.as_str()).collect();
+        let mut tried = std::mem::take(&mut self.only_tried);
+        let capture = self.capture.lock().unwrap();
+        for row in captured {
+            if kept.contains(row.request_id.as_str()) {
+                tried.remove(&row.request_id);
+            } else if let Some(key) = capture.map.key_of(&row.request_id) {
+                tried.insert(row.request_id.clone(), key.to_owned());
+            }
+        }
+        drop(capture);
+        self.only_tried = tried;
+        self.refresh_site_endpoints(true);
+    }
+
+    /// Whether each call that the map counts for `ep` is one that a session only tried.
+    pub(super) fn is_only_tried(&self, ep: &ApiEndpoint) -> bool {
+        let tried = self.only_tried.values().filter(|key| **key == ep.key);
+        ep.count > 0 && tried.count() >= ep.count
+    }
+
+    /// Takes the ones of `seen`, the scan's map, that sessions only tried out of its report.
+    pub(crate) fn drop_tried(&self, seen: &[ApiEndpoint], rows: &mut Vec<EndpointRow>) {
+        let tried = |ep: &&ApiEndpoint| self.is_only_tried(ep);
+        for ep in seen.iter().filter(tried) {
+            let is_it = |row: &EndpointRow| {
+                row.method == ep.method && row.path == ep.path && row.host == host_of(ep)
+            };
+            rows.retain(|row| !is_it(row));
+        }
     }
 
     /// Whether a session of the scan has this call (`METHOD URL`), or had it.
@@ -1815,6 +1866,10 @@ impl ScanRun {
         self.book.open = self.book.open.saturating_sub(part.len());
         self.book.sessions += 1;
         self.book.tasks += part.iter().filter(|call| call.is_task()).count();
+        // What this session leaves behind is left over.
+        for call in &part {
+            self.book.tabless.remove(&call.key);
+        }
         self.book
             .taken
             .extend(part.iter().map(|call| call.key.clone()));
@@ -2230,11 +2285,16 @@ impl ScanRun {
 
 #[cfg(test)]
 mod tests {
+    use rever_cli_spec::shelf::ShelfSite;
     use rever_core::traffic::StoredRequest;
+    use rever_scan_report::ReportMeta;
+    use rever_tools_redteam::findings::Finding;
 
     use super::super::probes::Probe;
     use super::*;
     use crate::agent::AgentSession;
+    use crate::scan_report::report_input;
+    use crate::scan_report::tests::{site, structure};
 
     const LAB: &str = "http://127.0.0.1:8099/";
 
@@ -2508,6 +2568,156 @@ mod tests {
         }
     }
 
+    /// The report and the number of endpoints go by the sender too, and keep a call in doubt.
+    #[test]
+    fn a_method_that_a_session_only_tried_is_not_counted_and_not_in_the_report() {
+        let sent = |id: &str, method: &str, path: &str, status: u16| StoredRequest {
+            request_id: id.to_owned(),
+            method: method.to_owned(),
+            url: format!("{LAB}{path}"),
+            resource_type: "Fetch".to_owned(),
+            status: Some(status),
+            ..StoredRequest::default()
+        };
+        let mut rows = vec![
+            sent("p1", "GET", "api/orders", 200),
+            // A firewall can refuse a call of a page like that.
+            sent("p2", "POST", "api/orders", 405),
+            sent("s1", "DELETE", "api/orders", 405),
+            sent("s2", "PATCH", "api/orders", 501),
+            sent("p3", "PUT", "api/orders", 405),
+            sent("s3", "PUT", "api/orders", 405),
+            // Nobody but a session saw that something is there.
+            sent("s4", "POST", "api/alone", 405),
+            // A form names it.
+            sent("p4", "GET", "login", 200),
+            sent("s5", "POST", "login", 405),
+        ];
+        let mut scan = ScanRun::new(LAB, 4, "full");
+        for row in rows.iter().filter(|row| row.request_id.starts_with('s')) {
+            scan.session_calls.note(&row.request_id);
+        }
+        let form = NamedBy::Form {
+            fields: vec!["name".to_owned()],
+            odd: String::new(),
+        };
+        scan.book.site.named = vec![named("POST", "login", form)];
+        let mut look = |rows: &[StoredRequest]| {
+            for row in rows {
+                scan.capture
+                    .lock()
+                    .unwrap()
+                    .map
+                    .observe(row, &mut Vec::new());
+            }
+            let captured: Vec<_> = rows.iter().map(CapturedRequest::from).collect();
+            scan.leave_out_tried(&captured);
+            let rows = report_rows(&scan, &[]);
+            assert_eq!(scan.site_endpoints(), rows.len());
+            rows
+        };
+        let mut kept = vec![
+            "GET /api/orders",
+            "GET /login",
+            "POST /api/alone",
+            "POST /api/orders",
+            "POST /login",
+            "PUT /api/orders",
+        ];
+        assert_eq!(look(&rows), kept);
+        // The capture let go of a try, and a page sends the other one after all.
+        rows.retain(|row| row.request_id != "s1");
+        rows.push(sent("p5", "PATCH", "api/orders", 405));
+        kept.insert(2, "PATCH /api/orders");
+        assert_eq!(look(&rows), kept);
+        // The page of a map that has nothing but a try: the shelf, which has it too, does not
+        // stand in for that map.
+        let mut scan = ScanRun::new(LAB, 4, "full");
+        let page = StoredRequest {
+            resource_type: "Document".to_owned(),
+            ..sent("p1", "GET", "login", 200)
+        };
+        let tried = sent("s1", "DELETE", "login", 405);
+        scan.session_calls.note("s1");
+        scan.capture.lock().unwrap().take_in(&tried);
+        scan.leave_out_tried(&[&page, &tried].map(CapturedRequest::from));
+        let shelf = [site(
+            "http://127.0.0.1:8099",
+            vec![structure("DELETE", "/login")],
+        )];
+        assert!(report_rows(&scan, &shelf).is_empty());
+    }
+
+    /// A page is refused where a request without an Origin gets through.
+    #[test]
+    fn a_method_that_a_tool_got_through_or_that_has_a_finding_is_no_mere_try() {
+        let row = |id: &str, method: &str, status: u16| StoredRequest {
+            request_id: id.to_owned(),
+            resource_type: "Fetch".to_owned(),
+            ..sent_for("me", method, "api/orders", status)
+        };
+        let rows = [
+            row("p1", "GET", 200),
+            row("s1", "DELETE", 405),
+            row("s2", "PUT", 501),
+        ];
+        let captured = rows.each_ref().map(CapturedRequest::from);
+        let counted = |sent: Option<StoredRequest>, title: Option<&str>| {
+            let mut scan = ScanRun::new(LAB, 4, "full");
+            for row in &rows {
+                let mut capture = scan.capture.lock().unwrap();
+                capture.map.observe(row, &mut Vec::new());
+            }
+            for id in ["s1", "s2"] {
+                scan.session_calls.note(id);
+            }
+            let sent: Vec<_> = sent.into_iter().map(Arc::new).collect();
+            scan.read_sent_with(move || sent.clone());
+            let found = title.map(|title| {
+                let found = json!({
+                    "id": "f", "title": title, "category": "auth", "severity": "high",
+                    "status": "validated", "url": format!("{LAB}api/orders")
+                });
+                Finding(found.as_object().unwrap().clone())
+            });
+            let found: Vec<_> = found.into_iter().collect();
+            scan.read_findings_with(move || found.clone());
+            scan.leave_out_tried(&captured);
+            let rows = report_rows(&scan, &[]);
+            assert_eq!(scan.site_endpoints(), rows.len());
+            rows
+        };
+        let (read, delete) = ("GET /api/orders", "DELETE /api/orders");
+        assert_eq!(counted(None, None), [read]);
+        let by_tool = |status| Some(row("sent-1", "DELETE", status));
+        assert_eq!(counted(by_tool(204), None), [delete, read]);
+        assert_eq!(counted(by_tool(403), None), [read]);
+        // Rever wrote this one down, and the site answered nothing.
+        let seen = by_tool(200).map(|row| StoredRequest {
+            resource_type: SEEN_IN_PAGE.to_owned(),
+            ..row
+        });
+        assert_eq!(counted(seen, None), [read]);
+        let of_method = "DELETE /api/orders: anybody deletes an order";
+        assert_eq!(counted(None, Some(of_method)), [delete, read]);
+        // One without a method is about the address, which has a row.
+        assert_eq!(counted(None, Some("Orders without a limit")), [read]);
+    }
+
+    /// The rows of the report of a Red Team scan.
+    fn report_rows(scan: &ScanRun, shelf: &[ShelfSite]) -> Vec<String> {
+        let seen = scan.capture.lock().unwrap().map.sorted();
+        let meta = ReportMeta::default();
+        let mut input = report_input(meta, LAB, &seen, &[], shelf, Vec::new(), String::new());
+        scan.drop_tried(&seen, &mut input.endpoints);
+        let rows = input.endpoints.iter();
+        let mut rows: Vec<_> = rows
+            .map(|row| format!("{} {}", row.method, row.path))
+            .collect();
+        rows.sort();
+        rows
+    }
+
     #[test]
     fn an_answer_of_another_host_of_the_site_makes_no_call_a_try() {
         let at = |id: &str, method: &str, host: &str, status: u16| {
@@ -2746,6 +2956,8 @@ mod tests {
         reads: bool,
         /// The page that closes its tab by itself.
         closes: Option<String>,
+        /// Whether no tab opens.
+        fails: bool,
         /// The sessions start and work until [`Self::end_session`].
         works: Option<super::super::Scratch>,
     }
@@ -2800,6 +3012,7 @@ mod tests {
                 unread: None,
                 reads: true,
                 closes: None,
+                fails: false,
                 works: None,
             };
             row.answer(actions);
@@ -2809,6 +3022,10 @@ mod tests {
         fn answer(&mut self, actions: Vec<ScanAction>) {
             for action in actions {
                 match action {
+                    ScanAction::OpenTab(url) if self.fails => {
+                        self.scan.tab_opened(&url, None);
+                        self.opened.push(url);
+                    }
                     ScanAction::OpenTab(url) => {
                         self.tabs += 1;
                         self.open.push(self.tabs);
@@ -2961,7 +3178,9 @@ mod tests {
         };
         let captured = vec![CapturedRequest::from(start)];
         let named = vec![named("POST", "session", form)];
-        let row = Row::with(None, vec![LAB.to_owned()], captured, named);
+        let mut row = Row::with(None, vec![LAB.to_owned()], captured, named);
+        // The scan was made after the answer, and it leaves out what is older.
+        row.scan.started_ms = start.started_at;
         row.scan.hear_answers(&[start], &[7].into());
         row
     }
@@ -3398,6 +3617,53 @@ mod tests {
                 .iter()
                 .all(|told| told.is_some_and(|(_, open)| open))
         );
+    }
+
+    /// Two calls waited for a tab and got their session, which left them behind. Now they are
+    /// left over.
+    #[test]
+    fn a_call_that_waited_for_a_tab_once_can_be_left_over_later() {
+        let mut row = Row::at_work(4, 20, 8);
+        for _ in 0..3 {
+            row.pump();
+        }
+        row.reads = false;
+        row.scan.book.since = ago(FIRST_PAGES);
+        row.pump();
+        let waited: Vec<Key> = row.scan.book.tabless.iter().cloned().collect();
+        assert_eq!((row.told.len(), waited.len()), (2, 2));
+        row.reads = true;
+        for _ in 0..3 {
+            row.pump();
+        }
+        assert_eq!((row.told.len(), row.scan.book.late), (3, 0));
+        for key in &waited {
+            row.scan.book.taken.remove(key);
+        }
+        row.captured.push(call("m", "GET", "api/more"));
+        for _ in 0..3 {
+            row.pump();
+        }
+        assert_eq!((row.told.len(), row.scan.book.late), (4, 1));
+    }
+
+    /// No tab opens for the start page. The session that waits under its address begins without
+    /// one, and does not have it asked for in each round.
+    #[test]
+    fn a_page_whose_tab_does_not_open_is_asked_for_once_more_at_most() {
+        let calls = (0..4).map(|n| call(&format!("r{n}"), "GET", &format!("api/part{n:02}")));
+        let mut row = Row::with(Some(1), Vec::new(), calls.collect(), Vec::new());
+        row.fails = true;
+        row.scan.pause_until = Some(Instant::now() + Duration::from_secs(600));
+        for _ in 0..12 {
+            row.pump();
+        }
+        let waits = |job: &Job| job.url == LAB && job.task.is_some();
+        assert!(row.scan.queue.iter().any(waits), "{:?}", row.scan.phase);
+        assert_eq!(row.opened, [LAB, LAB]);
+        row.scan.pause_until = None;
+        row.pump();
+        assert_eq!(row.told, [None]);
     }
 
     /// A wait that ended a minute ago does not count for the next session: it would work in a tab

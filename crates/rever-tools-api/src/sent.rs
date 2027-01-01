@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rever_core::traffic::StoredRequest;
+use url::Url;
 
 use crate::caller;
 use crate::tool::ToolContext;
@@ -98,6 +99,27 @@ pub struct PageFetch {
     /// Just before it and just after it, in epoch milliseconds.
     pub from: u64,
     pub until: u64,
+}
+
+impl PageFetch {
+    /// The row of `rows` that this fetch is: a GET of its address that began while it ran.
+    /// `None` when more than one fits: a page called that address too, and nobody can tell which
+    /// one is the page's.
+    pub fn row_in<'a>(&self, rows: &'a [Arc<StoredRequest>]) -> Option<&'a Arc<StoredRequest>> {
+        let address = |url: &str| {
+            let mut url = Url::parse(url).ok()?;
+            url.set_fragment(None);
+            Some(url)
+        };
+        let asked = address(&self.url)?;
+        let mut fits = rows.iter().filter(|row| {
+            (self.from..=self.until).contains(&row.started_at)
+                && ["Fetch", "XHR"].contains(&row.resource_type.as_str())
+                && row.method == "GET"
+                && address(&row.url).as_ref() == Some(&asked)
+        });
+        fits.next().filter(|_| fits.next().is_none())
+    }
 }
 
 /// The fetches of one app, oldest first, in `ctx.state::<PageFetches>()`.

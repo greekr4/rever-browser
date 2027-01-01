@@ -12,7 +12,9 @@ use rever_scope::scope::scope_block_for_url;
 use rever_tools_api::sent::Fetching;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
-use rever_tools_http::{build_request_spec, count_answer_of_page, restore_marker, send};
+use rever_tools_http::{
+    STOPPED, build_request_spec, count_answer_of_page, restore_marker, send, unless_stopped,
+};
 use serde_json::{Value, json};
 
 use crate::args::{strings, text, validate};
@@ -115,7 +117,8 @@ impl Tool for PathProbe {
 
             // Learn the "absent" response so a real hidden path is one whose
             // status differs from it.
-            let baseline_status = match fetch_status(ctx, &baseline_url).await {
+            let baseline = unless_stopped(fetch_status(ctx, &baseline_url)).await;
+            let baseline_status = match baseline.unwrap_or_else(|| Err(STOPPED.to_owned())) {
                 Ok(status) => status,
                 Err(error) => {
                     return err(format!(
@@ -129,7 +132,8 @@ impl Tool for PathProbe {
     }
 }
 
-/// Ask for each address of `queue`, one after the other, for as long as `budget`.
+/// Ask for each address of `queue`, one after the other, for as long as `budget` or until the
+/// scan is stopped.
 async fn sweep(
     ctx: &ToolContext,
     base: &str,
@@ -143,8 +147,11 @@ async fn sweep(
         if Instant::now() > deadline {
             break;
         }
+        let Some(answer) = unless_stopped(fetch_probe(ctx, u)).await else {
+            break;
+        };
         // The page gave no answer: that says nothing about the path.
-        let Ok((status, length, content_type)) = fetch_probe(ctx, u).await else {
+        let Ok((status, length, content_type)) = answer else {
             continue;
         };
         let interesting = is_interesting_status(status, baseline_status);
@@ -391,6 +398,48 @@ mod tests {
         clear_rules();
         let text = format!("{:?}", answer.content);
         assert!(answer.is_error && text.contains("Out of scope"), "{text}");
+    }
+
+    /// The user stops the scan while a session sweeps: it asks for no other path, and does not
+    /// wait for a page that gives no answer.
+    #[tokio::test]
+    async fn a_sweep_ends_with_the_scan_of_its_session() {
+        use std::sync::atomic::AtomicBool;
+
+        use rever_tools_api::caller::{AgentId, add_scan_session, as_own_agent, set_scan_stop};
+
+        /// A page that answers so many scripts and stops the scan with the last one. The one
+        /// after that gets no answer when it `hangs`.
+        struct Stops(AtomicUsize, usize, Arc<AtomicBool>, bool);
+        impl Browser for Stops {
+            fn evaluate<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Value, String>> {
+                let ran = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+                Box::pin(async move {
+                    if ran == self.1 {
+                        self.2.store(true, Ordering::Relaxed);
+                        if self.3 {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    Ok(json!({ "status": 404, "length": 1, "ct": "text/html" }))
+                })
+            }
+        }
+
+        add_scan_session(900_041, Some(7));
+        for (last, hangs) in [(1, true), (3, false), (3, true)] {
+            let stop = Arc::new(AtomicBool::new(false));
+            set_scan_stop(stop.clone());
+            let page = Arc::new(Stops(AtomicUsize::new(0), last, stop, hangs));
+            let ctx = ToolContext::new(Arc::default(), page.clone(), std::env::temp_dir());
+            let args = json!({ "baseUrl": "https://a.test/" });
+            let call = PathProbe.call(&ctx, args);
+            let call = as_own_agent(AgentId::own("pid:900041:7"), call);
+            let ended = tokio::time::timeout(Duration::from_secs(5), call).await;
+            set_scan_stop(Arc::default());
+            assert!(ended.is_ok(), "the sweep went on after {last} ({hangs})");
+            assert_eq!(page.0.load(Ordering::Relaxed), last, "{hangs}");
+        }
     }
 
     /// A path that was never asked for must not read as one that is not there.

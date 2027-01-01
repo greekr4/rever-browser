@@ -257,6 +257,21 @@ pub fn mark_param(url: &mut String, body: &mut Option<String>, param: &str) -> b
     found
 }
 
+/// Mark the slot `param` names. One that the request does not have is added where its method
+/// takes parameters, as the scan does it: the body of a POST, PUT or PATCH, else the query.
+pub fn mark_or_add_param(base: &mut RequestSpec, param: &str) {
+    if mark_param(&mut base.url, &mut base.body, param) {
+        return;
+    }
+    let method = base.method.to_ascii_uppercase();
+    if ["POST", "PUT", "PATCH"].contains(&method.as_str()) {
+        let body = base.body.as_deref().unwrap_or_default();
+        base.body = Some(form_slot_to_marker(body, param));
+    } else {
+        base.url = url_slot_to_marker(&base.url, param);
+    }
+}
+
 /// The captured value of `param`: decoded from the query, or as the body has it.
 pub fn param_value(url: &str, body: Option<&str>, param: &str) -> Option<String> {
     if let Ok(parsed) = url::Url::parse(url)
@@ -292,10 +307,9 @@ pub fn url_slot_to_marker(url: &str, param: &str) -> String {
             })
             .into_owned();
     }
-    format!(
-        "{url}{}{encoded}=§",
-        if url.contains('?') { "&" } else { "?" }
-    )
+    let (address, fragment) = url.split_at(url.find('#').unwrap_or(url.len()));
+    let first = if address.contains('?') { "&" } else { "?" };
+    format!("{address}{first}{encoded}=§{fragment}")
 }
 
 /// Rewrite one form field of a URL-encoded body to the `§` marker (append if
