@@ -2,22 +2,24 @@
 //! an agent can call revb cold.
 
 use rever_control::client::ControlClient;
+use rever_core::paths::LAUNCH_LOCK;
 use serde::Deserialize;
 use serde_json::json;
+#[cfg(not(windows))]
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
+#[cfg(unix)]
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(not(windows))]
 pub const DEFAULT_APP: &str = "/Applications/Rever Browser.app";
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const ENDPOINT_FILE: &str = "control-endpoint.json";
-const LOCK_FILE: &str = "revb-launch.lock";
 const POLL: Duration = Duration::from_millis(250);
 
 #[derive(Deserialize)]
@@ -35,6 +37,7 @@ pub trait Launcher {
 
 /// `open -g -a <app>` in the background with the caller's data folder. No URL is
 /// ever passed.
+#[cfg(not(windows))]
 pub struct Open {
     /// Adds `-n`, only for a non-default data folder: an app already running on
     /// another folder would otherwise just be brought forward. Without it Launch
@@ -42,6 +45,7 @@ pub struct Open {
     pub new_instance: bool,
 }
 
+#[cfg(not(windows))]
 fn open_args(app: &Path, data_dir: &Path, new_instance: bool) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     if new_instance {
@@ -55,6 +59,7 @@ fn open_args(app: &Path, data_dir: &Path, new_instance: bool) -> Vec<OsString> {
     args
 }
 
+#[cfg(not(windows))]
 impl Launcher for Open {
     fn launch(&self, app: &Path, data_dir: &Path) -> Result<(), String> {
         if !cfg!(target_os = "macos") {
@@ -75,8 +80,18 @@ impl Launcher for Open {
     }
 }
 
+/// The app to start: `REVER_APP`, else the `rever.exe` beside this program.
+#[cfg(windows)]
+pub fn app_bundle(exe: Option<&Path>, override_app: Option<&str>) -> PathBuf {
+    match override_app.filter(|app| !app.is_empty()) {
+        Some(app) => PathBuf::from(app),
+        None => exe.unwrap_or(Path::new("")).with_file_name("rever.exe"),
+    }
+}
+
 /// The app to start: `REVER_APP`, else the `.app` holding this binary, else the
 /// default install.
+#[cfg(not(windows))]
 pub fn app_bundle(exe: Option<&Path>, override_app: Option<&str>) -> PathBuf {
     if let Some(app) = override_app.filter(|app| !app.is_empty()) {
         return PathBuf::from(app);
@@ -113,20 +128,29 @@ pub fn read_endpoint(dir: &Path) -> Result<Endpoint, String> {
     if ep.socket.is_empty() || ep.token.is_empty() || ep.pid <= 0 {
         return Err("invalid control endpoint. Restart the app.".into());
     }
-    // Signal zero checks for a stale endpoint without sending a signal.
-    // SAFETY: kill with signal 0 only probes the pid and touches no memory.
-    if unsafe { libc::kill(ep.pid, 0) } == -1
-        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-    {
+    if is_gone(ep.pid) {
         return Err("Rever Browser is not running. Start the app, then retry.".into());
     }
     Ok(ep)
 }
 
+#[cfg(unix)]
+fn is_gone(pid: i32) -> bool {
+    // Signal zero checks for a stale endpoint without sending a signal.
+    // SAFETY: kill with signal 0 only probes the pid and touches no memory.
+    let failed = unsafe { libc::kill(pid, 0) } == -1;
+    failed && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(windows)]
+fn is_gone(pid: i32) -> bool {
+    rever_control::agent::process(pid as u32).is_none()
+}
+
 /// A live endpoint whose socket accepts a connection.
 pub fn live(dir: &Path) -> Result<Endpoint, String> {
     let ep = read_endpoint(dir)?;
-    UnixStream::connect(&ep.socket)
+    ControlClient::connect(&ep.socket, &ep.token)
         .map(|_| ep)
         .map_err(|_| "the control socket does not answer. Start the app, then retry.".into())
 }
@@ -148,17 +172,12 @@ fn try_lock(dir: &Path) -> Result<Option<File>, String> {
         .create(true)
         .truncate(false)
         .write(true)
-        .open(dir.join(LOCK_FILE))
+        .open(dir.join(LAUNCH_LOCK))
         .map_err(|e| format!("cannot open the launch lock in {}: {e}", dir.display()))?;
-    // SAFETY: the descriptor belongs to `file`, which is alive for this call.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(Some(file));
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
-        Ok(None)
-    } else {
-        Err(format!("cannot take the launch lock: {error}"))
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(format!("cannot take the launch lock: {error}")),
     }
 }
 
@@ -175,14 +194,25 @@ pub fn ensure(
     if found.is_ok() || wait.is_zero() {
         return found;
     }
-    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    // As Rever makes it, so that it is the user's alone from the first start on.
+    #[cfg(windows)]
+    let made = rever_core::windows_rights::make_private(dir);
+    #[cfg(not(windows))]
+    let made = fs::create_dir_all(dir);
+    made.map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let deadline = Instant::now() + wait;
     let mut lock = None;
     loop {
         if lock.is_none() {
             lock = try_lock(dir)?;
             if lock.is_some() && ready(dir).is_none() {
-                if !app.is_dir() {
+                // A bundle is a folder, and on Windows the program is a file.
+                let found = if cfg!(windows) {
+                    app.is_file()
+                } else {
+                    app.is_dir()
+                };
+                if !found {
                     return Err(format!(
                         "Rever Browser not found at {}. Install it or set REVER_APP to the app, then retry.",
                         app.display()
@@ -195,11 +225,14 @@ pub fn ensure(
             return Ok(ep);
         }
         if Instant::now() >= deadline {
+            let (app, waited) = (app.display(), wait.as_secs());
+            let by_hand = if cfg!(windows) {
+                String::new()
+            } else {
+                format!(" with open -a \"{app}\"")
+            };
             return Err(format!(
-                "Rever Browser at {} was not ready after {}s. Start it by hand with open -a \"{}\", wait for the first tab, then retry.",
-                app.display(),
-                wait.as_secs(),
-                app.display()
+                "Rever Browser at {app} was not ready after {waited}s. Start it by hand{by_hand}, wait for the first tab, then retry."
             ));
         }
         thread::sleep(POLL);
@@ -217,11 +250,15 @@ mod tests {
     const SECRET: &str = "launch-test-secret";
 
     fn dir() -> TempDir {
-        tempfile::tempdir_in("/tmp").unwrap()
+        // Short, for the path of a Unix socket.
+        #[cfg(unix)]
+        return tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(windows)]
+        return tempfile::tempdir().unwrap();
     }
 
-    fn write_endpoint(dir: &Path, pid: i32) {
-        let ep = json!({"socket": dir.join("c.sock"), "token": SECRET, "version": "0", "pid": pid});
+    fn write_endpoint(dir: &Path, socket: &Path, pid: i32) {
+        let ep = json!({"socket": socket, "token": SECRET, "version": "0", "pid": pid});
         fs::write(dir.join(ENDPOINT_FILE), ep.to_string()).unwrap();
     }
 
@@ -249,9 +286,9 @@ mod tests {
         fn launch(&self, _app: &Path, data_dir: &Path) -> Result<(), String> {
             self.calls.set(self.calls.get() + 1);
             if self.start {
-                self.server
-                    .set(Some(serve(data_dir, "0 * Home about:blank")));
-                write_endpoint(data_dir, std::process::id() as i32);
+                let server = serve(data_dir, "0 * Home about:blank");
+                write_endpoint(data_dir, server.path(), std::process::id() as i32);
+                self.server.set(Some(server));
             }
             Ok(())
         }
@@ -259,10 +296,53 @@ mod tests {
 
     fn app_dir(dir: &Path) -> PathBuf {
         let app = dir.join("Rever Browser.app");
-        fs::create_dir_all(&app).unwrap();
+        if cfg!(windows) {
+            fs::write(&app, "").unwrap();
+        } else {
+            fs::create_dir_all(&app).unwrap();
+        }
         app
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn the_folder_made_for_the_first_start_is_for_the_user_alone() {
+        use rever_core::windows_rights::is_for_user_alone;
+        // What is made in here can be read by every user of the computer.
+        let public = tempfile::tempdir_in(std::env::var_os("PUBLIC").unwrap()).unwrap();
+        let data = public.path().join("rever");
+        let fake = Fake {
+            start: true,
+            ..Fake::default()
+        };
+        ensure(
+            &data,
+            &app_dir(public.path()),
+            &fake,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(!is_for_user_alone(public.path()).unwrap());
+        assert!(is_for_user_alone(&data).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_app_is_the_program_beside_revb() {
+        let exe = Path::new(r"C:\Rever\revb.exe");
+        assert_eq!(
+            app_bundle(Some(exe), None),
+            Path::new(r"C:\Rever\rever.exe")
+        );
+        assert_eq!(
+            app_bundle(Some(exe), Some("")),
+            Path::new(r"C:\Rever\rever.exe")
+        );
+        let other = r"D:\other\rever.exe";
+        assert_eq!(app_bundle(Some(exe), Some(other)), Path::new(other));
+    }
+
+    #[cfg(not(windows))]
     #[test]
     fn bundle_is_the_app_holding_the_binary() {
         let exe = Path::new("/Apps/Rever Browser.app/Contents/MacOS/revb");
@@ -272,6 +352,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn bundle_falls_back_to_the_default_install_outside_a_bundle() {
         let exe = Path::new("/repo/target/debug/revb");
@@ -279,6 +360,7 @@ mod tests {
         assert_eq!(app_bundle(None, Some("")), PathBuf::from(DEFAULT_APP));
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn rever_app_overrides_the_bundle() {
         let exe = Path::new("/Apps/Rever Browser.app/Contents/MacOS/revb");
@@ -308,6 +390,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn open_adds_a_new_instance_only_when_asked() {
         let (app, data) = (Path::new("/A.app"), Path::new("/d"));
@@ -340,30 +423,31 @@ mod tests {
     #[test]
     fn dead_pid_is_not_live() {
         let dir = dir();
-        write_endpoint(dir.path(), i32::MAX);
+        write_endpoint(dir.path(), &dir.path().join("c.sock"), i32::MAX);
         assert!(live(dir.path()).err().unwrap().contains("not running"));
     }
 
     #[test]
     fn live_pid_without_a_socket_is_not_live() {
         let dir = dir();
-        write_endpoint(dir.path(), std::process::id() as i32);
+        let socket = dir.path().join("c.sock");
+        write_endpoint(dir.path(), &socket, std::process::id() as i32);
         assert!(live(dir.path()).err().unwrap().contains("does not answer"));
     }
 
     #[test]
     fn live_pid_with_an_answering_socket_is_live() {
         let dir = dir();
-        write_endpoint(dir.path(), std::process::id() as i32);
-        let _server = serve(dir.path(), "0 * Home about:blank");
+        let server = serve(dir.path(), "0 * Home about:blank");
+        write_endpoint(dir.path(), server.path(), std::process::id() as i32);
         assert!(live(dir.path()).is_ok());
     }
 
     #[test]
     fn live_app_is_used_without_launching() {
         let dir = dir();
-        write_endpoint(dir.path(), std::process::id() as i32);
-        let _server = serve(dir.path(), "no attached tabs");
+        let server = serve(dir.path(), "no attached tabs");
+        write_endpoint(dir.path(), server.path(), std::process::id() as i32);
         let fake = Fake::default();
         ensure(dir.path(), Path::new("/missing.app"), &fake, Duration::ZERO).unwrap();
         assert_eq!(fake.calls.get(), 0);
@@ -408,7 +492,15 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(fake.calls.get(), 1);
-        assert!(error.contains(&format!("open -a \"{}\"", app.display())));
+        let app = app.display();
+        if cfg!(windows) {
+            assert!(
+                error.contains(&format!("at {app} was not ready")),
+                "{error}"
+            );
+        } else {
+            assert!(error.contains(&format!("open -a \"{app}\"")));
+        }
     }
 
     #[test]

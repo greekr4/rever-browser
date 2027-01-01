@@ -31,6 +31,10 @@ url = "2"
 # O_NOFOLLOW and O_NONBLOCK for the file an outside upload copies.
 libc = "0.2"
 
+# Which file a path is, and how many names it has.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 # The pill's wording, to prove an upload detail shows whole in both languages.
 rever-ui-kit = { path = "../rever-ui-kit" }

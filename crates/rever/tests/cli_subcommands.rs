@@ -122,7 +122,7 @@ fn run_at_an_empty_home(args: &[&str]) -> Ran {
     std::fs::create_dir_all(&home).expect("makes the folder");
     let mut command = rever(args);
     command.env("HOME", &home);
-    for elsewhere in ["REVER_USER_DATA_DIR", "XDG_CONFIG_HOME", "APPDATA"] {
+    for elsewhere in ["REVER_USER_DATA_DIR", "XDG_CONFIG_HOME", "LOCALAPPDATA"] {
         command.env_remove(elsewhere);
     }
     let ran = run(command);

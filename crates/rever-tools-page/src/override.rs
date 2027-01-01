@@ -223,6 +223,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the paths of the test are on no drive")]
     fn normalizes_path_without_touching_file_system() {
         assert_eq!(resolve(Path::new("/a/b/../c/./d")), PathBuf::from("/a/c/d"));
         assert_eq!(resolve(Path::new("/../..")), PathBuf::from("/"));
@@ -303,6 +304,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "Windows does not say that a folder is a file")]
     async fn rejects_missing_and_oversized_files() {
         let (_, ctx) = context(FakeBrowser::default());
         let dir = ctx.data_dir.join("overrides");

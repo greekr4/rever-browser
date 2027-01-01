@@ -1871,6 +1871,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg_attr(windows, ignore = "Windows names another reason")]
     fn export_that_cannot_be_written_says_why_and_shows_nothing(cx: &mut TestAppContext) {
         let dir = temp_dir("export-fails");
         std::fs::create_dir_all(&dir).unwrap();

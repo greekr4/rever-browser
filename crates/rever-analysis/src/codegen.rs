@@ -1371,6 +1371,7 @@ console.log(res.status, await res.text())"#
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "Windows has no shell in /bin")]
     fn curl_sends_an_upload_with_its_carriage_returns_from_a_shell() {
         let body = "--b1\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n\
             it's !new $HOME `id` \\n 100%\u{85}\u{7f}\r\n--b1\r\n\
@@ -1384,6 +1385,7 @@ console.log(res.status, await res.text())"#
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "Windows has no shell in /bin")]
     fn a_body_of_several_lines_runs_in_a_shell_that_knows_only_plain_quotes() {
         let body = "{\n  \"a\": \"it's !new $HOME\"\n}";
         for (_, sent) in run_in(&["/bin/sh", "/bin/dash", "/bin/zsh"], &[], Some(body)) {
@@ -1392,6 +1394,7 @@ console.log(res.status, await res.text())"#
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "Windows has no shell in /bin")]
     fn curl_sends_both_cookies_of_one_name_from_a_shell() {
         let cookies = "sid=of-the-site; theme=dark; sid=of-the-app";
         for (head, _) in run_in_shells(&[("cookie", cookies)], None) {
@@ -1411,6 +1414,7 @@ console.log(res.status, await res.text())"#
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "Windows has no shell in /bin")]
     fn curl_sends_an_empty_header_empty_from_a_shell() {
         for (head, _) in run_in_shells(&[("x-empty", ""), ("accept", " "), ("x-full", "1")], None) {
             for line in ["x-empty:", "accept:", "x-full: 1"] {
@@ -1420,6 +1424,7 @@ console.log(res.status, await res.text())"#
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "Windows has no shell in /bin")]
     fn curl_asks_a_shell_for_encodings_it_can_read() {
         let browser = "gzip, deflate, br, zstd";
         for (head, _) in run_in_shells(&[("accept-encoding", browser)], None) {

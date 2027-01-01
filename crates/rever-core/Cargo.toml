@@ -12,5 +12,18 @@ base64 = "0.22"
 indexmap = { version = "2", features = ["serde"] }
 regex = "1"
 url = "2"
+
 # The write barrier of macOS, and in the tests the processor time of one thread.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Who may read the data folder, whose process it is, the jobs of the agents, and the keys.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }

@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use rever_core::approval::SITE_LIMIT;
+use rever_core::paths::is_on_a_drive;
 use rever_tools_api::handoff::{Approval, ApprovalDetail, user_control_refusal};
 use rever_tools_api::tool::ToolContext;
 
@@ -94,39 +95,87 @@ struct Stamp {
     modified: Option<SystemTime>,
 }
 
-impl Stamp {
-    fn of(meta: &std::fs::Metadata) -> Self {
-        #[cfg(unix)]
-        let (dev, ino) = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
-        };
-        #[cfg(not(unix))]
-        let (dev, ino) = (0, 0);
+/// A file as it lies on its disk, and how many names it has there.
+struct Found {
+    meta: std::fs::Metadata,
+    stamp: Stamp,
+    links: u64,
+}
+
+#[cfg(unix)]
+impl Found {
+    fn of(file: &std::fs::File) -> std::io::Result<Self> {
+        file.metadata().map(Self::new)
+    }
+
+    /// The link itself, when `path` is one.
+    fn at(path: &Path) -> std::io::Result<Self> {
+        std::fs::symlink_metadata(path).map(Self::new)
+    }
+
+    fn new(meta: std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
         Self {
-            dev,
-            ino,
-            len: meta.len(),
-            modified: meta.modified().ok(),
+            stamp: Stamp {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            },
+            links: meta.nlink(),
+            meta,
         }
     }
 }
 
-fn links(meta: &std::fs::Metadata) -> u64 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        meta.nlink()
+#[cfg(windows)]
+impl Found {
+    fn of(file: &std::fs::File) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut found = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the file is open, and the answer goes into a value of ours.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut found) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let meta = file.metadata()?;
+        Ok(Self {
+            stamp: Stamp {
+                dev: found.dwVolumeSerialNumber.into(),
+                ino: u64::from(found.nFileIndexHigh) << 32 | u64::from(found.nFileIndexLow),
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            },
+            links: found.nNumberOfLinks.into(),
+            meta,
+        })
     }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        1
+
+    /// The link itself, when `path` is one.
+    fn at(path: &Path) -> std::io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        let file = std::fs::File::options()
+            // To ask about it, not to read it. The first flag is for folders.
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        Self::of(&file)
     }
 }
 
 fn real_or_same(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// How many names `path` has. The drive of Windows is none.
+fn names(path: &Path) -> usize {
+    let is_name = |part: &Component| matches!(part, Component::Normal(_));
+    path.components().filter(is_name).count()
 }
 
 /// The one refusal for a path, so nobody learns whether the file exists.
@@ -139,9 +188,9 @@ fn refusal(raw: &str) -> String {
 impl Guard {
     pub fn new(home: Option<&Path>, data_dir: &Path) -> Self {
         Self {
-            // A home of `/` or `/Users` would open the whole disk.
+            // A home of `/` or `/Users` would open the whole disk, and so would `C:\Users`.
             home: home
-                .filter(|home| home.is_absolute() && home.components().count() >= 3)
+                .filter(|home| home.is_absolute() && names(home) >= 2)
                 .map(real_or_same),
             data_dir: real_or_same(data_dir),
         }
@@ -156,7 +205,7 @@ impl Guard {
     /// The file at `raw`, or the one refusal.
     pub fn check(&self, raw: &str) -> Result<Checked, String> {
         let path = Path::new(raw);
-        if !path.is_absolute() {
+        if !path.is_absolute() || !is_on_a_drive(path) {
             return Err(refusal(raw));
         }
         // Symlinks and `..` are resolved first, so the real path is judged.
@@ -164,13 +213,13 @@ impl Guard {
         if real.to_str().is_none() || !self.allows(&real) || is_secret_name(&real) {
             return Err(refusal(raw));
         }
-        let meta = std::fs::metadata(&real).map_err(|_| refusal(raw))?;
+        let found = Found::at(&real).map_err(|_| refusal(raw))?;
         // A second link may be a copy of a refused file under a harmless name.
-        if !meta.is_file() || links(&meta) >= 2 {
+        if !found.meta.is_file() || found.links >= 2 {
             return Err(refusal(raw));
         }
         Ok(Checked {
-            stamp: Stamp::of(&meta),
+            stamp: found.stamp,
             real,
         })
     }
@@ -180,8 +229,7 @@ impl Guard {
         let Ok(real) = file.real.canonicalize() else {
             return false;
         };
-        real == file.real
-            && std::fs::metadata(&real).is_ok_and(|meta| Stamp::of(&meta) == file.stamp)
+        real == file.real && Found::at(&real).is_ok_and(|found| found.stamp == file.stamp)
     }
 
     fn allows(&self, real: &Path) -> bool {
@@ -192,7 +240,9 @@ impl Guard {
             return false;
         }
         if let Ok(below) = real.strip_prefix(home) {
-            return !below.starts_with("Library");
+            // Where programs keep their data, logins among it.
+            return !below.starts_with("Library")
+                && !(cfg!(windows) && below.starts_with("AppData"));
         }
         // Outside the home folder only an external disk, without another system's or
         // user's data. A /Volumes path that leads back into the system disk was
@@ -250,8 +300,7 @@ impl Drop for Staged {
 
 impl Staged {
     fn unchanged(&self) -> bool {
-        std::fs::symlink_metadata(&self.path)
-            .is_ok_and(|meta| meta.is_file() && Stamp::of(&meta) == self.stamp)
+        Found::at(&self.path).is_ok_and(|found| found.meta.is_file() && found.stamp == self.stamp)
     }
 
     /// Keep the copy for the page, and remove it after [`COPY_KEEP`].
@@ -319,8 +368,8 @@ fn copy_out(raw: &str, file: &Checked, root: &Path) -> Result<Staged, String> {
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut source = options.open(&file.real).map_err(|_| refusal(raw))?;
-    let meta = source.metadata().map_err(|_| refusal(raw))?;
-    if !meta.is_file() || links(&meta) >= 2 || Stamp::of(&meta) != file.stamp {
+    let found = Found::of(&source).map_err(|_| refusal(raw))?;
+    if !found.meta.is_file() || found.links >= 2 || found.stamp != file.stamp {
         return Err(refusal(raw));
     }
     let mut head = Vec::new();
@@ -364,8 +413,7 @@ fn copy_out(raw: &str, file: &Checked, root: &Path) -> Result<Staged, String> {
     if head.len() as u64 + rest != file.stamp.len {
         return Err(refusal(raw));
     }
-    let written = std::fs::symlink_metadata(&copy.path).map_err(failed)?;
-    copy.stamp = Stamp::of(&written);
+    copy.stamp = Found::at(&copy.path).map_err(failed)?.stamp;
     Ok(copy)
 }
 
@@ -599,12 +647,12 @@ mod tests {
             symlink(home.0.join(".ssh"), home.0.join("Downloads/keys")).unwrap();
             symlink(home.0.join("Library"), home.0.join("Downloads/lib")).unwrap();
             symlink(&normal, home.0.join("Downloads/alias.pdf")).unwrap();
-            std::fs::hard_link(
-                home.0.join("Library/Cookies/c.txt"),
-                home.0.join("Downloads/hard.txt"),
-            )
-            .unwrap();
         }
+        std::fs::hard_link(
+            home.0.join("Library/Cookies/c.txt"),
+            home.0.join("Downloads/hard.txt"),
+        )
+        .unwrap();
         let guard = home.guard();
         let refused = [
             // A dot folder and a dot file.
@@ -634,6 +682,9 @@ mod tests {
             assert_eq!(guard.check(path), Err(refusal(path)), "{path}");
         }
         assert_eq!(guard.check(&normal).unwrap().real, PathBuf::from(&normal));
+        // What the Library is on macOS. There it is a folder like any other.
+        let app_data = home.file("AppData/Local/c.txt", "c");
+        assert_eq!(guard.check(&app_data).is_err(), cfg!(windows));
         #[cfg(unix)]
         assert_eq!(
             guard.check(&home.path("Downloads/alias.pdf")).unwrap().real,
@@ -688,17 +739,11 @@ mod tests {
         let home = Home::new();
         let normal = home.file("Downloads/report.pdf", "pdf");
         assert!(Guard::new(None, &home.0).check(&normal).is_err());
-        assert!(Guard::new(Some(Path::new("/")), &home.0).home.is_none());
-        assert!(
-            Guard::new(Some(Path::new("/Users")), &home.0)
-                .home
-                .is_none()
-        );
-        assert!(
-            Guard::new(Some(Path::new("/Users/me")), &home.0)
-                .home
-                .is_some()
-        );
+        let disk = if cfg!(windows) { "C:" } else { "" };
+        for (folder, is_home) in [("/", false), ("/Users", false), ("/Users/me", true)] {
+            let guard = Guard::new(Some(Path::new(&format!("{disk}{folder}"))), &home.0);
+            assert_eq!(guard.home.is_some(), is_home, "{folder}");
+        }
     }
 
     #[test]
@@ -769,6 +814,23 @@ mod tests {
     }
 
     #[test]
+    fn another_file_of_the_same_size_and_time_is_not_the_checked_one() {
+        let home = Home::new();
+        let guard = home.guard();
+        let file = home.file("Desktop/report.txt", "one");
+        let checked = guard.check(&file).unwrap();
+        let other = home.file("Desktop/other.txt", "two");
+        let written = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let handle = std::fs::File::options().write(true).open(&other).unwrap();
+        handle.set_modified(written).unwrap();
+        drop(handle);
+        std::fs::rename(&other, &file).unwrap();
+        assert!(!guard.unchanged(&checked));
+        assert!(copy_out(&file, &checked, &home.0.join("copies")).is_err());
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "Windows takes no such name")]
     fn the_detail_names_the_checked_file_in_plain_text() {
         let home = Home::new();
         let guard = home.guard();
@@ -905,7 +967,10 @@ mod tests {
             arms[0].starts_with(&format!("arm:t3:https://a.test:{}", copy.display())),
             "{arms:?}"
         );
-        assert!(arms[0].ends_with("/report.pdf"), "{arms:?}");
+        assert!(
+            arms[0].ends_with(&format!("{}report.pdf", std::path::MAIN_SEPARATOR)),
+            "{arms:?}"
+        );
         assert_eq!(arms[1], "arm:t3:https://a.test:");
         // The copy stays for the page to read.
         assert_eq!(copies(&ctx), 1);

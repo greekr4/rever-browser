@@ -460,7 +460,6 @@ struct Snapshot {
 
 impl Snapshot {
     fn of(db: &Path) -> Result<Self, ImportError> {
-        use std::os::unix::fs::DirBuilderExt;
         let name = db
             .file_name()
             .ok_or_else(|| ImportError::NoProfile(db.display().to_string()))?;
@@ -475,9 +474,12 @@ impl Snapshot {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        #[cfg_attr(not(unix), expect(unused_mut))]
+        let mut private = std::fs::DirBuilder::new();
         // 0700: the copy holds the user's (still encrypted) cookies.
-        std::fs::DirBuilder::new()
-            .mode(0o700)
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
+        private
             .create(&dir)
             .map_err(|err| ImportError::DbUnreadable(err.to_string()))?;
         let snapshot = Self {
@@ -1118,6 +1120,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_db_file_the_user_cannot_read_is_unreadable() {
         use std::os::unix::fs::PermissionsExt;
@@ -1132,6 +1135,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_snapshot_is_private_holds_the_side_files_and_is_removed() {
         use std::os::unix::fs::PermissionsExt;

@@ -12,6 +12,7 @@ use gpui::{
     prelude::*, px, rgba,
 };
 use rever_ui_kit::i18n::Lang;
+use rever_ui_kit::platform::SECONDARY;
 use serde::{Deserialize, Serialize};
 
 use crate::ui::{LookFn, Tokens, Z_TOAST, css_ease, fill, shadow, text};
@@ -79,6 +80,10 @@ pub enum PageEvent {
     NoTools {
         error: Option<String>,
     },
+    /// Nor did it start because other users of the computer can open the data folder.
+    FolderOpen {
+        folder: String,
+    },
 }
 
 /// What a file in the app's data folder holds.
@@ -115,12 +120,14 @@ impl PageEventQueue {
         &self.items
     }
 
-    /// Add a notice, dropping the oldest ones beyond [`MAX_VISIBLE`]. The returned key
-    /// is what [`Self::expire`] takes [`SHOW_MS`] later.
+    /// Add a notice, dropping the oldest one beyond [`MAX_VISIBLE`] that does not stay. The
+    /// returned key is what [`Self::expire`] takes [`SHOW_MS`] later.
     pub fn push(&mut self, event: PageEvent) -> u64 {
         self.seq += 1;
-        let keep_from = self.items.len().saturating_sub(MAX_VISIBLE - 1);
-        self.items.drain(..keep_from);
+        if self.items.len() == MAX_VISIBLE {
+            let oldest = self.items.iter().position(|item| !stays(&item.event));
+            self.items.remove(oldest.unwrap_or(0));
+        }
         self.items.push(Item {
             key: self.seq,
             event,
@@ -218,7 +225,7 @@ pub fn toast_content(lang: Lang, event: &PageEvent) -> (String, Option<i64>) {
             };
             (fill(lang.t(key), &[("file", file)]), None)
         }
-        PageEvent::ScopeUnread => (lang.t("scope.lost").to_owned(), None),
+        PageEvent::ScopeUnread => (fill(lang.t("scope.lost"), &[("key", SECONDARY)]), None),
         PageEvent::WindowNotOpened { name, error: None } => {
             (fill(lang.t("toast.windowOpen"), &[("name", name)]), None)
         }
@@ -239,7 +246,16 @@ pub fn toast_content(lang: Lang, event: &PageEvent) -> (String, Option<i64>) {
         PageEvent::NoTools { error: Some(error) } => {
             (fill(lang.t("toast.noTools"), &[("error", error)]), None)
         }
+        PageEvent::FolderOpen { folder } => (
+            fill(lang.t("toast.folderOpen"), &[("folder", folder)]),
+            None,
+        ),
     }
+}
+
+/// The owner has to read that others can open the logins: this notice waits for its button.
+fn stays(event: &PageEvent) -> bool {
+    matches!(event, PageEvent::FolderOpen { .. })
 }
 
 /// Shows a finished download in the file manager, by its id.
@@ -270,8 +286,12 @@ impl PageEventToast {
     }
 
     pub fn page_event(&mut self, event: PageEvent, cx: &mut Context<Self>) {
+        let stays = stays(&event);
         let key = self.queue.push(event);
         cx.notify();
+        if stays {
+            return;
+        }
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(SHOW_MS))
@@ -313,6 +333,19 @@ impl Render for PageEventToast {
             let (message, reveal_id) = toast_content(look.lang, &item.event);
             let reveal = self.reveal.clone();
             let hover = theme.border_2;
+            // A plain `button`, with the size `.page-event-toast button` gives it.
+            let button = || {
+                div()
+                    .flex_none()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(theme.surface_3)
+                    .text_size(px(11.0))
+                    .line_height(px(16.0))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+            };
             // `.page-event-toast`
             let key = item.key;
             text(12.0)
@@ -334,21 +367,23 @@ impl Render for PageEventToast {
                 .child(div().min_w_0().child(message))
                 .when_some(reveal_id, |toast, id| {
                     toast.child(
-                        // A plain `button`, with the size `.page-event-toast button` gives it.
-                        div()
-                            .id(("page-event-reveal", item.key))
+                        button()
+                            .id(("page-event-reveal", key))
                             .debug_selector(move || format!("page-event-reveal-{key}"))
-                            .flex_none()
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(theme.surface_3)
-                            .text_size(px(11.0))
-                            .line_height(px(16.0))
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(hover))
                             .on_click(move |_, window, cx| reveal(id, window, cx))
                             .child(look.lang.t("toast.showInFolder")),
+                    )
+                })
+                .when(stays(&item.event), |toast| {
+                    toast.child(
+                        button()
+                            .id(("page-event-close", key))
+                            .debug_selector(move || format!("page-event-close-{key}"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.queue.expire(key);
+                                cx.notify();
+                            }))
+                            .child(look.lang.t("common.close")),
                     )
                 })
                 .with_animation(
@@ -501,12 +536,15 @@ mod tests {
         for (lang, words) in [
             (
                 Lang::En,
-                ["agents and scans send nothing", "under Scope (Cmd+K)"],
+                ["agents and scans send nothing", "under Scope (KEY+K)"],
             ),
-            (Lang::Ko, ["아무것도 보내지 않습니다", "Scope(Cmd+K)에서"]),
+            (Lang::Ko, ["아무것도 보내지 않습니다", "Scope(KEY+K)에서"]),
         ] {
             let (said, button) = toast_content(lang, &PageEvent::ScopeUnread);
-            assert!(words.iter().all(|word| said.contains(word)), "{said}");
+            let said_all = words
+                .iter()
+                .all(|word| said.contains(&word.replace("KEY", SECONDARY)));
+            assert!(said_all, "{said}");
             assert_eq!(button, None);
         }
     }
@@ -549,6 +587,13 @@ mod tests {
         assert_eq!(
             toast_content(Lang::Ko, &PageEvent::NoTools { error: None }).0,
             "이 창에서는 에이전트가 도구를 쓸 수 없습니다. 다른 프로그램이 같은 데이터 폴더를 쓰고 있습니다"
+        );
+        let open = PageEvent::FolderOpen {
+            folder: r"D:\data".into(),
+        };
+        assert_eq!(
+            toast_content(Lang::En, &open).0,
+            r"Other users of this computer can open D:\data and your logins in it. The agent gets its tools in a folder that only you can open"
         );
     }
 
@@ -819,6 +864,23 @@ mod view_tests {
         assert_eq!(*revealed.borrow(), vec![7]);
         // The notice stays until its time is up.
         assert_eq!(showing(&toast, cx), vec![1]);
+    }
+
+    #[gpui::test]
+    fn the_notice_about_an_open_folder_stays_until_it_is_closed(cx: &mut TestAppContext) {
+        let (toast, _, cx) = toast(cx);
+        let folder = r"D:\data".to_owned();
+        push(PageEvent::FolderOpen { folder }, &toast, cx);
+        for id in 1..=4 {
+            push(download(id, "completed"), &toast, cx);
+        }
+        assert_eq!(showing(&toast, cx), vec![1, 4, 5]);
+        wait(SHOW_MS * 100, cx);
+        assert_eq!(showing(&toast, cx), vec![1]);
+        let close = cx.debug_bounds("page-event-close-1").unwrap().center();
+        cx.simulate_click(close, Modifiers::none());
+        cx.run_until_parked();
+        assert!(showing(&toast, cx).is_empty());
     }
 
     /// A notice in a window whose first start guide covers everything.

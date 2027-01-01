@@ -20,7 +20,8 @@ pub(crate) const STRIP_HEIGHT: f32 = 40.0;
 /// Room the three traffic lights take at the left end, before the first tab. The lights
 /// start at x=14 (main.rs) and span ~54px at the native 20px pitch, so the green button
 /// ends near 68px; 90 leaves a ~22px gap after it, the clear space Chrome and Safari keep.
-const TRAFFIC_LIGHTS_WIDTH: f32 = 90.0;
+/// The window of Windows has its buttons in a title bar above the strip.
+const TRAFFIC_LIGHTS_WIDTH: f32 = if cfg!(windows) { 8.0 } else { 90.0 };
 
 /// The ring of an agent tab's favicon, as the pill's edge glow.
 const AGENT_RING: u32 = 0x3ddc84;

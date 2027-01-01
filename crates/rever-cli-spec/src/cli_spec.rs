@@ -4952,6 +4952,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "bash is the starter of WSL on Windows")]
     fn a_path_or_query_value_is_encoded_by_the_line_in_every_shell() {
         let command = CliCommand {
             params: record([("id0", param(CliParamKind::String, true))]),
@@ -5008,6 +5009,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "bash is the starter of WSL on Windows")]
     fn a_line_with_a_value_in_its_url_runs_in_a_strict_shell() {
         let command = CliCommand {
             params: record([("id0", param(CliParamKind::String, true))]),

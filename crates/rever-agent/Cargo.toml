@@ -14,3 +14,8 @@ serde_json = { version = "1", features = ["preserve_order"] }
 [target.'cfg(unix)'.dependencies]
 # access(2), the check behind Node's fs.access(path, X_OK); std has no equivalent.
 libc = "0.2"
+
+# What an agent started ends with it.
+[target.'cfg(windows)'.dependencies]
+rever-core = { path = "../rever-core" }
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }

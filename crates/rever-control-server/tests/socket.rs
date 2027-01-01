@@ -1,8 +1,9 @@
 //! End-to-end control socket tests.
 
-#![cfg(unix)]
-
+#[cfg(windows)]
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -94,6 +95,23 @@ fn data_dir(label: &str) -> PathBuf {
     dir
 }
 
+#[cfg(unix)]
+fn connect(server: &rever_control_server::ToolServer) -> UnixStream {
+    UnixStream::connect(server.url.as_str()).unwrap()
+}
+
+/// A named pipe opens like a file.
+#[cfg(windows)]
+fn connect(server: &rever_control_server::ToolServer) -> File {
+    const PIPE_BUSY: i32 = 231;
+    loop {
+        match File::options().read(true).write(true).open(&server.url) {
+            Err(error) if error.raw_os_error() == Some(PIPE_BUSY) => std::thread::yield_now(),
+            stream => return stream.unwrap(),
+        }
+    }
+}
+
 /// A running server and a client that already knows its token.
 struct Fixture {
     dir: PathBuf,
@@ -158,7 +176,7 @@ impl Fixture {
     }
 
     fn send(&self, line: &str) -> Value {
-        let stream = UnixStream::connect(self.server.url.as_str()).unwrap();
+        let stream = connect(&self.server);
         let mut writer = stream.try_clone().unwrap();
         writeln!(writer, "{line}").unwrap();
         writer.flush().unwrap();
@@ -524,7 +542,7 @@ fn tab_server(
 }
 
 fn call_on(server: &rever_control_server::ToolServer, tool: &str, args: Value) -> Value {
-    let stream = UnixStream::connect(server.url.as_str()).unwrap();
+    let stream = connect(server);
     let mut writer = stream.try_clone().unwrap();
     let line = json!({ "token": server.token, "tool": tool, "args": args });
     writeln!(writer, "{line}").unwrap();
@@ -582,7 +600,7 @@ fn a_temporary_tab_closes_when_its_client_goes_and_a_tab_of_the_user_stays() {
     let server = tab_server("tmp", browser.clone(), outside);
     // t1 is the user's by now. t4 was opened to stay.
     for (number, temporary) in [(4, false), (1, true), (3, true)] {
-        let mut stream = UnixStream::connect(server.url.as_str()).unwrap();
+        let mut stream = connect(&server);
         let args = json!({ "action": "open", "tab": number });
         let line = json!({ "token": server.token, "tool": "browser_tabs", "args": args, "temporary": temporary });
         writeln!(stream, "{line}").unwrap();
@@ -621,7 +639,7 @@ impl Tool for Endless {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn a_call_stops_once_its_client_hung_up() {
     let (started, ended) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let mut registry = ToolRegistry::default();
@@ -632,7 +650,7 @@ fn a_call_stops_once_its_client_hung_up() {
         ..ServerOptions::default()
     };
     let server = start_with(Arc::new(registry), Arc::new(context), outside).unwrap();
-    let mut stream = UnixStream::connect(server.url.as_str()).unwrap();
+    let mut stream = connect(&server);
     let line = json!({ "token": server.token, "tool": "browser_wait_for", "args": {} });
     writeln!(stream, "{line}").unwrap();
     wait_until("the call starts", || started.load(Ordering::SeqCst) == 1);
@@ -688,6 +706,7 @@ fn an_outside_agent_is_told_its_action_opened_a_popup() {
 
 /// The browser hands a window only to a worker of a scan, and it knows one by the
 /// process the app started.
+#[cfg(unix)]
 #[test]
 fn a_process_the_app_started_asks_for_its_popups_by_its_own_id() {
     let browser = Arc::new(UserTabAndPopup::default());
@@ -1111,7 +1130,9 @@ fn a_data_folder_too_deep_for_a_socket_has_a_server_all_the_same() {
     assert_eq!(reply["ok"], true, "{reply}");
     let socket = PathBuf::from(&fixture.server.url);
     drop(fixture.server);
-    assert!(!socket.parent().unwrap().exists() && !file.exists());
+    // The name of a pipe is in no folder of ours.
+    assert!(cfg!(windows) || !socket.parent().unwrap().exists());
+    assert!(!file.exists());
 }
 
 /// A window that notes what it is asked to show.
@@ -1163,7 +1184,7 @@ fn version_comes_from_server_options() {
     };
     let server =
         rever_control_server::start_with(Arc::new(registry), Arc::new(context), options).unwrap();
-    let stream = UnixStream::connect(server.url.as_str()).unwrap();
+    let stream = connect(&server);
     let mut writer = stream.try_clone().unwrap();
     writeln!(
         writer,
@@ -1401,4 +1422,20 @@ fn a_read_from_another_tab_of_a_held_site_is_refused() {
     );
     let reply = free.call("local_storage_get", json!({}));
     assert_eq!(reply["result"]["content"][0]["text"], "ran", "{reply}");
+}
+
+/// Whoever writes in the data folder decides what the app and its agents read there.
+#[cfg(windows)]
+#[test]
+fn a_data_folder_that_others_can_open_gets_no_endpoint() {
+    let public = std::env::var_os("PUBLIC").unwrap();
+    let dir = PathBuf::from(public).join(format!("rever-open-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let context = ToolContext::new(Arc::default(), Arc::new(NoBrowser), dir.clone());
+    let started = rever_control_server::start(Arc::default(), Arc::new(context));
+    let published = dir.join("control-endpoint.json").exists();
+    let error = started.err();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(!published);
+    assert!(error.unwrap().contains("other users"));
 }

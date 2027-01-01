@@ -1,0 +1,35 @@
+<!doctype html><meta charset="utf-8"><title>Files</title>
+<script>
+// Each way to a file of another computer that a page has. `proof` is a share of this one.
+const say = text => fetch('/said?' + text);
+const share = 'file://127.0.0.1/proof/';
+const pictures = {
+  plain: share + 'picture.png',
+  moved: '/moved?' + encodeURIComponent(share + 'picture.png'),
+  slashes: 'file:////127.0.0.1/proof/picture.png',
+  backslashes: 'file:\\\\127.0.0.1\\proof\\picture.png',
+  encoded: 'file:///%5C%5C127.0.0.1%5Cproof%5Cpicture.png',
+  verbatim: 'file:////%3F/UNC/127.0.0.1/proof/picture.png',
+  device: 'file:////./UNC/127.0.0.1/proof/picture.png',
+  drive: 'file:///C:/../..//127.0.0.1/proof/picture.png',
+};
+addEventListener('load', () => {
+  for (const [name, address] of Object.entries(pictures)) {
+    const picture = new Image();
+    picture.onload = () => say('loaded_' + name);
+    picture.onerror = () => say('refused_' + name);
+    picture.src = address;
+  }
+  fetch(share + 'note.txt', { mode: 'no-cors' }).then(() => say('loaded_fetch'), () => say('refused_fetch'));
+});
+</script>
+<link rel="stylesheet" href="file://127.0.0.1/proof/style.css">
+<style>
+@font-face { font-family: shared; src: url(file://127.0.0.1/proof/font.ttf); }
+p { font-family: shared; }
+div { width: 9px; height: 9px; background: url(file://127.0.0.1/proof/back.png); }
+</style>
+<p>Text in the font of another computer.</p>
+<div></div>
+<iframe src="file://127.0.0.1/proof/page.html"></iframe>
+<script src="file://127.0.0.1/proof/script.js"></script>

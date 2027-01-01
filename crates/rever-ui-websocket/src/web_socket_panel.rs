@@ -2162,24 +2162,24 @@ mod tests {
         cx.simulate_keystrokes("backspace backspace backspace backspace enter");
         assert_eq!(sent(&page), ("AQID".to_owned(), true));
         // Typed over the selection: `ping` is base64 too, and would be three other bytes.
-        cx.simulate_keystrokes("cmd-a p i n g enter");
+        cx.simulate_keystrokes("secondary-a p i n g enter");
         assert_eq!(sent(&page), ("ping".to_owned(), false));
         assert!(cx.debug_bounds("ws-binary").is_none(), "still says base64");
         for pasted in ["pong", "{\"op\":1}", "A text"] {
             click(cx, "ws-edit-1");
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(pasted.to_owned()));
-            cx.simulate_keystrokes("cmd-a cmd-v enter");
+            cx.simulate_keystrokes("secondary-a secondary-v enter");
             assert_eq!(sent(&page), (pasted.to_owned(), false));
         }
         click(cx, "ws-edit-1");
-        cx.simulate_keystrokes("cmd-a backspace");
+        cx.simulate_keystrokes("secondary-a backspace");
         cx.simulate_input("Ab");
         cx.simulate_keystrokes("enter");
         assert_eq!(sent(&page), ("Ab".to_owned(), false));
         // A text that begins like the frame cannot be told from an edit: the mark says so,
         // and a click takes it off.
         click(cx, "ws-edit-1");
-        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_keystrokes("secondary-a");
         cx.simulate_input("Also");
         click(cx, "ws-binary");
         assert!(cx.debug_bounds("ws-binary").is_none());
@@ -2245,7 +2245,7 @@ mod tests {
         let (panel, cx) = open_panel(cx, &store, &page);
         focus_composer(&panel, cx);
         cx.simulate_input("ping");
-        cx.simulate_keystrokes("cmd-enter");
+        cx.simulate_keystrokes("secondary-enter");
         cx.simulate_keystrokes("ctrl-enter");
         assert_eq!(page.sent().len(), 2);
         assert_eq!(composer_text(&panel, cx), "ping");

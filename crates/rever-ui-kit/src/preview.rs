@@ -3,7 +3,6 @@
 //! A panel crate adds `examples/preview.rs` that calls [`run`] with fixture data;
 //! `scripts/capture-window.sh <example-name> out.png` then captures that window.
 
-use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
@@ -11,6 +10,7 @@ use gpui::{
 };
 
 use crate::icons::Assets;
+use crate::platform::platform;
 use crate::text_input;
 
 /// Open a `width` × `height` window showing the view `build` returns. The window does
@@ -21,7 +21,7 @@ pub fn run<V: Render + 'static>(
     height: f32,
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
 ) {
-    Application::with_platform(Rc::new(gpui_platform_macos::MacPlatform::new(false)))
+    Application::with_platform(platform())
         .with_assets(Assets)
         .run(move |cx: &mut App| {
             text_input::bind_keys(cx);

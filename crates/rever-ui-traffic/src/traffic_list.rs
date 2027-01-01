@@ -1403,7 +1403,7 @@ mod tests {
         assert_eq!(t.visible(), ["doc", "js"]);
         t.cx.simulate_input(".test/widget");
         assert_eq!(t.visible(), ["js"]);
-        t.cx.simulate_keystrokes("cmd-a backspace");
+        t.cx.simulate_keystrokes("secondary-a backspace");
         assert_eq!(t.visible(), ["doc", "api", "js"]);
     }
 

@@ -347,9 +347,18 @@ fn write_new(path: &Path, text: &str, mode: u32) -> io::Result<()> {
     })
 }
 
-#[cfg(not(unix))]
-fn write_new(path: &Path, text: &str, _mode: u32) -> io::Result<()> {
-    fs::write(path, text)
+/// What others may not read gets an access list for the user alone.
+#[cfg(windows)]
+fn write_new(path: &Path, text: &str, mode: u32) -> io::Result<()> {
+    use std::io::Write;
+    replace(path, |fresh| {
+        let file = if mode == 0o600 {
+            rever_core::windows_rights::new_private_file(fresh)
+        } else {
+            fs::File::create_new(fresh)
+        };
+        file.and_then(|mut file| file.write_all(text.as_bytes()))
+    })
 }
 
 /// The bundle in `api_json` without what one more call changes: how often each endpoint was
@@ -838,6 +847,7 @@ mod tests {
         use super::*;
 
         #[test]
+        #[cfg_attr(windows, ignore = "the folder of the test is on no drive")]
         fn folder_is_named_after_the_site_and_the_utc_day() {
             // Six in the evening in UTC is already the next day in Seoul. The folder
             // takes the UTC day, as the saved reports do.
@@ -854,6 +864,7 @@ mod tests {
         #[rstest]
         #[case::a_port("http://localhost:8099", "rever-api-localhost-8099-2026-12-10")]
         #[case::ipv6("http://[::1]:3000", "rever-api-1-3000-2026-12-10")]
+        #[cfg_attr(windows, ignore = "the folder of the test is on no drive")]
         fn a_host_with_other_characters_gives_a_plain_folder_name(
             #[case] base: &str,
             #[case] folder: &str,
@@ -877,6 +888,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(windows, ignore = "the folder of the test is on no drive")]
         fn the_bundle_is_the_folder_api_json() {
             assert_eq!(
                 export(&shelf_site(), Path::new(ROOT)).api_json(),
@@ -1019,12 +1031,14 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(windows, ignore = "the folder of the test is on no drive")]
         fn list_command_quotes_paths_for_the_shell() {
             let files = export(&shelf_site(), Path::new(ROOT)).files;
             assert_eq!(files.list_command, format!("'{REVER}' api list '{BUNDLE}'"));
         }
 
         #[test]
+        #[cfg_attr(windows, ignore = "the folder of the test is on no drive")]
         fn call_command_runs_the_first_endpoint_from_a_terminal() {
             let files = export(&shelf_site(), Path::new(ROOT)).files;
             assert_eq!(
@@ -1052,6 +1066,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(windows, ignore = "the folder of the test is on no drive")]
         fn readme_says_where_an_answer_goes_and_how_to_check_it_later() {
             let files = export(&shelf_site(), Path::new(ROOT)).files;
             for text in [
@@ -1176,8 +1191,9 @@ mod tests {
                 (second.files.api_json.clone(), first.files.api_json.clone())
             );
             let compare = format!(
-                "'{REVER}' api diff '{0}/api.previous.json' '{0}/api.json'",
-                dir.display()
+                "'{REVER}' api diff '{}' '{}'",
+                dir.join("api.previous.json").display(),
+                dir.join("api.json").display()
             );
             assert!(read(README_MD).contains(&compare), "{}", read(README_MD));
 
@@ -1354,6 +1370,7 @@ mod tests {
         use super::*;
 
         #[test]
+        #[cfg_attr(windows, ignore = "the folder of the test is on no drive")]
         fn readme_says_how_to_sign_in_when_the_site_has_a_sign_in_call() {
             let files = signed(Path::new(ROOT)).files;
             for text in [
@@ -1491,7 +1508,14 @@ mod tests {
             );
         }
 
-        #[cfg(unix)]
+        /// On Windows only an administrator makes one, or whoever turned on its developer mode.
+        fn link(to: &Path, at: &Path) {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(to, at).expect("links");
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_file(to, at).expect("links");
+        }
+
         #[test]
         fn no_file_of_the_folder_is_written_through_a_link() {
             let scratch = Scratch::new("folder-links");
@@ -1508,7 +1532,7 @@ mod tests {
                 GITIGNORE,
             ];
             for name in names {
-                std::os::unix::fs::symlink(&elsewhere, dir.join(name)).expect("links");
+                link(&elsewhere, &dir.join(name));
             }
             // A sign-in file is there, so the export writes the `.gitignore` too.
             fs::write(dir.join(SIGN_IN_JSON), "{}").expect("writes");
@@ -1527,25 +1551,24 @@ mod tests {
             }
         }
 
-        #[cfg(unix)]
         #[test]
         fn a_private_file_is_not_written_through_a_link() {
             let scratch = Scratch::new("folder-link");
             let elsewhere = scratch.path().join("elsewhere.txt");
             fs::write(&elsewhere, "kept").expect("writes");
-            let link = scratch.path().join(SECRETS_JSON);
-            std::os::unix::fs::symlink(&elsewhere, &link).expect("links");
+            let secrets = scratch.path().join(SECRETS_JSON);
+            link(&elsewhere, &secrets);
 
-            write_private(&link, "secret").expect("writes");
+            write_private(&secrets, "secret").expect("writes");
 
             assert_eq!(
                 (
                     fs::read_to_string(&elsewhere).expect("reads"),
-                    fs::symlink_metadata(&link)
+                    fs::symlink_metadata(&secrets)
                         .expect("is there")
                         .file_type()
                         .is_symlink(),
-                    fs::read_to_string(&link).expect("reads"),
+                    fs::read_to_string(&secrets).expect("reads"),
                 ),
                 ("kept".to_owned(), false, "secret".to_owned())
             );
@@ -1630,6 +1653,34 @@ mod tests {
                 .permissions()
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn the_sign_in_file_is_for_the_user_alone_and_is_refused_when_it_is_not() {
+            use rever_core::windows_rights::is_for_user_alone;
+            // What is made in here can be read by every user of the computer.
+            let public = std::env::var_os("PUBLIC").expect("every Windows has it");
+            let public = Path::new(&public).join(format!("rever-export-{}", std::process::id()));
+            let export = signed(&public);
+            export.write().expect("writes");
+            let alone = |name| is_for_user_alone(&export.dir.join(name)).expect("has rights");
+            let made = (alone(SECRETS_JSON), alone(API_JSON));
+            let bundle = ApiBundle::load(&export.api_json()).expect("loads");
+            let read = || {
+                let nothing = |_: &str| None;
+                crate::call::Credentials::load(&bundle.auth, &export.dir, &bundle.base_url, nothing)
+            };
+            let before = read().is_ok();
+            let text = fs::read(export.dir.join(SECRETS_JSON)).expect("reads");
+            fs::remove_file(export.dir.join(SECRETS_JSON)).expect("removes");
+            fs::write(export.dir.join(SECRETS_JSON), text).expect("writes");
+            let after = read();
+            fs::remove_dir_all(public).expect("removes");
+            assert_eq!(made, (true, false));
+            assert!(before);
+            let error = after.expect_err("refused").to_string();
+            assert!(error.contains("other users can read it"), "{error}");
         }
 
         #[test]

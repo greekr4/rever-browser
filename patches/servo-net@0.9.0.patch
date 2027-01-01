@@ -556,6 +556,23 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  #[cfg(feature = "test-util")]
  pub mod test_util;
  mod websocket_loader;
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/protocols/file.rs b/protocols/file.rs
+--- a/protocols/file.rs	2006-07-24 10:21:28
++++ b/protocols/file.rs	2027-01-01 21:00:00
+@@ -36,7 +36,12 @@
+         if request.method != Method::GET {
+             return Box::pin(ready(Response::network_error(NetworkError::InvalidMethod)));
+         }
+-        let response = if let Ok(file_path) = url.to_file_path() {
++        // rever: a host names another computer, and Windows would sign the user in there.
++        let response = if url.host_str().is_some_and(|host| host != "localhost") {
++            Response::network_error(NetworkError::ResourceLoadError(
++                "Not a file of this computer".into(),
++            ))
++        } else if let Ok(file_path) = url.to_file_path() {
+             if file_path.is_dir() {
+                 return Box::pin(async move {
+                     local_directory_listing::fetch(request, url, file_path).await
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/request_interceptor.rs b/request_interceptor.rs
 --- a/request_interceptor.rs	2006-07-24 10:21:28
 +++ b/request_interceptor.rs	2026-12-24 21:00:00

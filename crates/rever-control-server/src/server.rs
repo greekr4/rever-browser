@@ -36,6 +36,9 @@ use rever_control::tool_profile_state::ToolProfileState;
 use rever_control::write_private_file;
 
 const ENDPOINT_FILE: &str = "control-endpoint.json";
+/// What the error of [`start`] begins with where others can open the data folder, before the
+/// name of the folder. Only on Windows, where that is asked.
+pub const OPEN_TO_OTHERS: &str = "other users of this computer can open";
 
 /// `Date.now()`.
 fn now_ms() -> i64 {
@@ -977,6 +980,11 @@ pub fn start_with(
     context: Arc<ToolContext>,
     options: ServerOptions,
 ) -> Result<ToolServer, String> {
+    // Whoever can write there decides what the app and its agents read.
+    #[cfg(windows)]
+    if !rever_core::windows_rights::is_for_user_alone(&context.data_dir).is_ok_and(|alone| alone) {
+        return Err(format!("{OPEN_TO_OTHERS} {}", context.data_dir.display()));
+    }
     let token = random_token()?;
     let profile = ToolProfileState::of(&context);
     let endpoint_file = endpoint_file_path(&context.data_dir);

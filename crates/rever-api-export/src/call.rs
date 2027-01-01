@@ -956,9 +956,12 @@ fn read_sign_in_file(path: &Path) -> Result<SignInFile, LoadError> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| failed(format!("cannot read it: {error}")))?;
     if !owner_only(path) {
-        return Err(failed(
-            "other users can read it. Run chmod 600 on it".to_owned(),
-        ));
+        let remedy = if cfg!(windows) {
+            "Export the site again"
+        } else {
+            "Run chmod 600 on it"
+        };
+        return Err(failed(format!("other users can read it. {remedy}")));
     }
     let file: SignInFile = serde_json::from_str(&text).map_err(|error| {
         // The text of the error can quote a value.
@@ -970,16 +973,16 @@ fn read_sign_in_file(path: &Path) -> Result<SignInFile, LoadError> {
     Ok(file)
 }
 
-/// Whether only the owner can read the file. Other systems have no such mode bits.
+/// Whether only the owner can read the file.
 #[cfg(unix)]
 fn owner_only(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o077 == 0)
 }
 
-#[cfg(not(unix))]
-fn owner_only(_path: &Path) -> bool {
-    true
+#[cfg(windows)]
+fn owner_only(path: &Path) -> bool {
+    rever_core::windows_rights::is_for_user_alone(path).is_ok_and(|alone| alone)
 }
 
 /// Whether both addresses have one origin.

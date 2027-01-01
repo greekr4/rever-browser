@@ -1256,6 +1256,7 @@ pub(crate) mod tests {
         clippy::await_holding_lock,
         reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
     )]
+    #[cfg_attr(windows, ignore = "Windows reaches no IPv4 address through IPv6")]
     async fn a_redirect_of_a_check_is_judged_before_it_is_followed() {
         use rever_scope::fence::{OwnSiteScan, judge_tools, set_own_site_scan, tool_writes};
         let _serial = serial();
@@ -1661,7 +1662,13 @@ pub(crate) mod tests {
         let mut cases = Vec::new();
         for port in [port(&silent), nobody] {
             let request = spec(&format!("http://127.0.0.1:{port}/"), "GET");
-            let out = send_verified(&request, Duration::from_millis(200)).await;
+            // Windows tries a port of nobody for two seconds.
+            let limit = if cfg!(windows) && port == nobody {
+                20_000
+            } else {
+                200
+            };
+            let out = send_verified(&request, Duration::from_millis(limit)).await;
             // The one that was taken can have been read.
             assert_eq!(out.unsent, port == nobody);
             cases.push(out.no_answer);

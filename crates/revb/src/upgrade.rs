@@ -149,7 +149,8 @@ fn no_launch() -> bool {
 
 /// Off with `REVER_NO_UPDATE_CHECK` and for `REVER_NO_LAUNCH` callers.
 pub fn check_enabled() -> bool {
-    !env_on("REVER_NO_UPDATE_CHECK") && !no_launch()
+    // No release has a file for Windows yet.
+    !cfg!(windows) && !env_on("REVER_NO_UPDATE_CHECK") && !no_launch()
 }
 
 /// `~/Library/Caches/revb` on macOS, the XDG cache folder elsewhere.
@@ -332,6 +333,9 @@ fn quarantine(_file: &Path, _now: u64) -> Result<(), String> {
 /// `revb upgrade`: download, check and open the new dmg. The user replaces
 /// the app; revb never quits or replaces the running one.
 pub fn upgrade() -> Result<String, String> {
+    if cfg!(windows) {
+        return Err("there is no release of Rever for Windows yet".to_owned());
+    }
     if no_launch() {
         return Err(
             "revb upgrade is for the user, not for agents (REVER_NO_LAUNCH is set). Tell the user a new Rever is available."

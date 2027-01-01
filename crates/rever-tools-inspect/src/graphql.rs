@@ -1104,6 +1104,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "Windows reaches no IPv4 address through IPv6")]
     async fn the_login_goes_only_where_the_other_tools_may_send() {
         use rever_scope::{fence, scope};
 

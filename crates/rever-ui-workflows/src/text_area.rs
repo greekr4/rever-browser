@@ -15,6 +15,7 @@ use gpui::{
     TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill,
     point, prelude::*, px, relative, rgba, size,
 };
+use rever_ui_kit::platform::binding;
 use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
@@ -887,7 +888,7 @@ fn marked_selection(
 /// not take keys away from the page.
 pub fn bind_keys(cx: &mut App) {
     let context = Some("TextArea");
-    cx.bind_keys([
+    let keys = [
         KeyBinding::new("backspace", Backspace, context),
         KeyBinding::new("delete", Delete, context),
         KeyBinding::new("left", Left, context),
@@ -898,21 +899,100 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-right", SelectRight, context),
         KeyBinding::new("shift-up", SelectUp, context),
         KeyBinding::new("shift-down", SelectDown, context),
-        KeyBinding::new("cmd-a", SelectAll, context),
-        KeyBinding::new("cmd-v", Paste, context),
-        KeyBinding::new("cmd-c", Copy, context),
-        KeyBinding::new("cmd-x", Cut, context),
+        binding("secondary-a", SelectAll, context, cx),
+        binding("secondary-v", Paste, context, cx),
+        binding("secondary-c", Copy, context, cx),
+        binding("secondary-x", Cut, context, cx),
         KeyBinding::new("home", Home, context),
         KeyBinding::new("end", End, context),
         KeyBinding::new("enter", Newline, context),
-        KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, context),
-    ]);
+    ];
+    cx.bind_keys(keys);
+    // Windows opens its own with Win and the full stop.
+    if cx.platform_info().is_mac() {
+        cx.bind_keys([KeyBinding::new(
+            "ctrl-cmd-space",
+            ShowCharacterPalette,
+            context,
+        )]);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{OperatingSystem, PlatformInfo, PlatformTarget, TestAppContext, VisualTestContext};
+
+    /// The keys of the field on the system `os`, each with what it does.
+    fn bound(os: OperatingSystem, cx: &mut gpui::TestAppContext) -> Vec<String> {
+        cx.set_platform_info(PlatformInfo {
+            os,
+            target: PlatformTarget::Native,
+        });
+        let mut bound: Vec<_> = cx.update(|cx| {
+            bind_keys(cx);
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            let said = keymap.bindings().map(|binding| {
+                assert_eq!(binding.predicate().unwrap().to_string(), "TextArea");
+                let action = binding.action().name().rsplit("::").next().unwrap();
+                let key = binding.keystrokes()[0].inner();
+                format!("{} {action}", key.unparse(OperatingSystem::Mac))
+            });
+            said.collect()
+        });
+        bound.sort();
+        bound
+    }
+
+    #[gpui::test]
+    fn macos_has_the_keys_it_had_before_windows_got_its_own(cx: &mut gpui::TestAppContext) {
+        let macos = [
+            "backspace Backspace",
+            "cmd-a SelectAll",
+            "cmd-c Copy",
+            "cmd-v Paste",
+            "cmd-x Cut",
+            "ctrl-cmd-space ShowCharacterPalette",
+            "delete Delete",
+            "down Down",
+            "end End",
+            "enter Newline",
+            "home Home",
+            "left Left",
+            "right Right",
+            "shift-down SelectDown",
+            "shift-left SelectLeft",
+            "shift-right SelectRight",
+            "shift-up SelectUp",
+            "up Up",
+        ];
+        assert_eq!(bound(OperatingSystem::Mac, cx), macos);
+    }
+
+    #[gpui::test]
+    fn windows_has_ctrl_for_cmd_and_its_own_character_palette(cx: &mut gpui::TestAppContext) {
+        let windows = [
+            "backspace Backspace",
+            "ctrl-a SelectAll",
+            "ctrl-c Copy",
+            "ctrl-v Paste",
+            "ctrl-x Cut",
+            "delete Delete",
+            "down Down",
+            "end End",
+            "enter Newline",
+            "home Home",
+            "left Left",
+            "right Right",
+            "shift-down SelectDown",
+            "shift-left SelectLeft",
+            "shift-right SelectRight",
+            "shift-up SelectUp",
+            "up Up",
+        ];
+        assert_eq!(bound(OperatingSystem::Windows, cx), windows);
+    }
 
     #[test]
     fn deleting_composing_hangul_keeps_selection_inside_text() {
@@ -1012,10 +1092,10 @@ mod tests {
         let (area, cx) = open("가\n나", cx);
         cx.simulate_keystrokes("backspace backspace");
         assert_eq!(text(&area, cx), "가");
-        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_keystrokes("secondary-a");
         cx.simulate_input("x\ny");
         assert_eq!(text(&area, cx), "x\ny");
-        cx.simulate_keystrokes("cmd-a backspace");
+        cx.simulate_keystrokes("secondary-a backspace");
         assert_eq!(text(&area, cx), "");
         // 빈 필드에서 지워도 아무 일이 없다.
         cx.simulate_keystrokes("backspace delete up down");
@@ -1026,9 +1106,9 @@ mod tests {
     fn paste_keeps_newlines(cx: &mut TestAppContext) {
         let (area, cx) = open("", cx);
         cx.write_to_clipboard(ClipboardItem::new_string("a\r\nb\rc".into()));
-        cx.simulate_keystrokes("cmd-v");
+        cx.simulate_keystrokes("secondary-v");
         assert_eq!(text(&area, cx), "a\nb\nc");
-        cx.simulate_keystrokes("cmd-a cmd-x");
+        cx.simulate_keystrokes("secondary-a secondary-x");
         assert_eq!(text(&area, cx), "");
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),

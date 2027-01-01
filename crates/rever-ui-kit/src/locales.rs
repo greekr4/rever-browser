@@ -1860,8 +1860,8 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "scope.lost",
-        "The saved scope could not be read. Until you save it again under Scope (Cmd+K), agents and scans send nothing",
-        "저장된 스코프를 읽지 못했습니다. Scope(Cmd+K)에서 다시 저장할 때까지 에이전트와 스캔은 아무것도 보내지 않습니다",
+        "The saved scope could not be read. Until you save it again under Scope ({key}+K), agents and scans send nothing",
+        "저장된 스코프를 읽지 못했습니다. Scope({key}+K)에서 다시 저장할 때까지 에이전트와 스캔은 아무것도 보내지 않습니다",
     ),
     (
         "scope.refused",
@@ -1914,6 +1914,11 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "toast.downloaded",
         "Downloaded {name}",
         "{name} 다운로드 완료",
+    ),
+    (
+        "toast.folderOpen",
+        "Other users of this computer can open {folder} and your logins in it. The agent gets its tools in a folder that only you can open",
+        "이 컴퓨터의 다른 사용자가 {folder} 폴더와 그 안의 로그인 정보를 열 수 있습니다. 나만 열 수 있는 폴더에서 시작해야 에이전트가 도구를 쓸 수 있습니다",
     ),
     ("toast.listAnd", " and ", " 및 "),
     (

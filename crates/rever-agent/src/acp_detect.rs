@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::start::start;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentProbe {
@@ -105,6 +107,8 @@ pub fn extra_dirs_in(
             under_home(&["AppData", "Roaming", "npm"]),
             under_home(&["scoop", "shims"]),
             under_home(&[".bun", "bin"]),
+            // Where the installer of Claude Code puts claude.exe.
+            under_home(&[".local", "bin"]),
             // npm's Windows CLI shims (claude-code-acp.cmd) run `node <adapter>` and
             // fall back to `node` on PATH when there's no node.exe beside the shim.
             // A GUI/packaged launch can hand the app a PATH without Node's install
@@ -153,10 +157,17 @@ pub fn is_executable(path: &str) -> bool {
     unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
 }
 
-/// Windows has no execute bit; the TypeScript only checks that the file exists.
+/// Windows has no execute bit and goes by the name. Beside each `.cmd` npm writes a file
+/// without an ending, which only other shells can run.
 #[cfg(not(unix))]
 pub fn is_executable(path: &str) -> bool {
-    std::path::Path::new(path).exists()
+    let path = std::path::Path::new(path);
+    let ending = path.extension().and_then(|ending| ending.to_str());
+    let runs = |ending: &str| {
+        let programs = ["exe", "cmd", "bat", "com"];
+        programs.contains(&ending.to_ascii_lowercase().as_str())
+    };
+    ending.is_some_and(runs) && path.is_file()
 }
 
 /// Resolve a single bin name to an absolute path, or None if not found.
@@ -225,12 +236,21 @@ pub fn detect_agents(probes: &[AgentProbe]) -> Vec<AgentProbeResult> {
     } else {
         vec![String::new()]
     };
+    if windows {
+        // The others would be places in the folder this program runs in.
+        dirs.retain(|dir| std::path::Path::new(dir).is_absolute());
+    }
 
     // Also try `npm prefix -g` once and prepend its bin/ — picks up custom
     // npm prefixes (nvm, volta) that aren't on PATH inside a GUI app.
     // npm not on PATH — skip silently.
-    let npm = if windows { "npm.cmd" } else { "npm" };
-    let prefix = exec_file_stdout(npm, &["prefix", "-g"], Duration::from_millis(2_000));
+    let npm = if windows {
+        which("npm", &dirs, &exts, windows, &is_executable)
+    } else {
+        Some("npm".to_owned())
+    };
+    let prefix =
+        npm.and_then(|npm| exec_file_stdout(&npm, &["prefix", "-g"], Duration::from_secs(2)));
     if let Some(dir) = prefix.and_then(|out| npm_global_bin_dir(&out, windows)) {
         dirs.insert(0, dir);
     }
@@ -244,13 +264,13 @@ const EXEC_MAX_BUFFER: u64 = 1024 * 1024;
 /// `execFile` with a timeout, keeping only stdout. None when the program is
 /// missing, exits non-zero, outlives `timeout` or writes more than 1 MiB.
 pub(crate) fn exec_file_stdout(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    let mut child = start(&mut command).ok()?;
     let deadline = Instant::now() + timeout;
 
     // Read on a thread: std has no read timeout, and a grandchild that keeps the
@@ -755,6 +775,7 @@ mod tests {
                 "C:\\Users\\u\\AppData\\Roaming\\npm",
                 "C:\\Users\\u\\scoop\\shims",
                 "C:\\Users\\u\\.bun\\bin",
+                "C:\\Users\\u\\.local\\bin",
                 "C:\\Program Files\\nodejs",
                 "C:\\Program Files (x86)\\nodejs",
                 "C:\\Users\\u\\AppData\\Local\\Volta\\bin",
@@ -767,6 +788,7 @@ mod tests {
                 "C:\\Users\\u\\AppData\\Roaming\\npm",
                 "C:\\Users\\u\\scoop\\shims",
                 "C:\\Users\\u\\.bun\\bin",
+                "C:\\Users\\u\\.local\\bin",
             ])
         );
     }
@@ -928,6 +950,24 @@ mod tests {
                 matched_bin: None,
             })
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn of_what_npm_installs_only_the_cmd_counts_as_executable() {
+        let dir = crate::test_support::TempDir::new("is-executable");
+        let folder = dir.path().to_string_lossy().into_owned();
+        for name in ["codex-acp", "codex-acp.cmd", "codex-acp.ps1"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let found = which(
+            "codex-acp",
+            &[folder],
+            &windows_exts(None),
+            true,
+            &is_executable,
+        );
+        assert!(found.is_some_and(|found| found.ends_with("codex-acp.cmd")));
     }
 
     #[cfg(unix)]

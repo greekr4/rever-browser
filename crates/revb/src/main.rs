@@ -1,9 +1,12 @@
 mod flags;
+#[cfg(unix)]
 mod install;
 mod launch;
 mod md;
 mod result;
 mod upgrade;
+#[cfg(windows)]
+mod windows_start;
 
 use launch::Endpoint;
 use rever_control::{
@@ -53,6 +56,25 @@ first tab (30 s). Only one of several parallel calls starts it.
 
   revb --version                  print the version";
 
+/// [`USAGE`] as this system has it.
+fn usage(windows: bool) -> String {
+    if !windows {
+        return USAGE.to_owned();
+    }
+    // There it comes as a zip: no bundle, nothing to link and no dmg.
+    let cut = |text: &str, from: &str, to: &str, instead: &str| {
+        let parts = text.split_once(from).and_then(|(before, rest)| {
+            let (_, after) = rest.split_once(to)?;
+            Some(format!("{before}{instead}{after}"))
+        });
+        parts.unwrap_or_else(|| text.to_owned())
+    };
+    let text = cut(USAGE, "  revb install", "open it\n", "");
+    let text = cut(&text, "  REVER_NO_UPDATE_CHECK", "release\n", "");
+    let app = "REVER_APP=<rever.exe>           app to start (default: the one beside revb)";
+    cut(&text, "REVER_APP=", "Browser.app)", app)
+}
+
 fn data_dir() -> std::path::PathBuf {
     user_data_dir(
         |key| env::var(key).ok(),
@@ -96,11 +118,21 @@ fn endpoint(auto: bool) -> Result<Endpoint, String> {
     if !auto {
         return launch::live(&dir);
     }
-    let exe = env::current_exe().and_then(|exe| exe.canonicalize()).ok();
+    // Windows writes a canonical path in a way that few programs read.
+    let whole = |exe: std::path::PathBuf| match cfg!(windows) {
+        true => Ok(exe),
+        false => exe.canonicalize(),
+    };
+    let exe = env::current_exe().and_then(whole).ok();
     let app = launch::app_bundle(exe.as_deref(), env::var("REVER_APP").ok().as_deref());
     let wait = launch::timeout(env::var("REVER_LAUNCH_TIMEOUT").ok().as_deref());
-    let new_instance = env::var_os("REVER_USER_DATA_DIR").is_some_and(|dir| !dir.is_empty());
-    launch::ensure(&dir, &app, &launch::Open { new_instance }, wait)
+    #[cfg(not(windows))]
+    let open = launch::Open {
+        new_instance: env::var_os("REVER_USER_DATA_DIR").is_some_and(|dir| !dir.is_empty()),
+    };
+    #[cfg(windows)]
+    let open = windows_start::Open;
+    launch::ensure(&dir, &app, &open, wait)
 }
 
 fn input(file: &str) -> Result<String, String> {
@@ -339,7 +371,7 @@ fn run() -> Result<(), String> {
     let cmd = args.first().map_or("--help", String::as_str);
     match cmd {
         "--help" | "-h" => {
-            println!("{USAGE}");
+            println!("{}", usage(cfg!(windows)));
             return Ok(());
         }
         "skill" => {
@@ -359,12 +391,20 @@ fn run() -> Result<(), String> {
         }
         "list" | "--list" | "endpoint" | "run" => (),
         "call" | "describe" | "md" | "eval" if args.len() > 1 => (),
-        _ => return Err(USAGE.into()),
+        _ => return Err(usage(cfg!(windows))),
     }
     run_live(cmd, &args[1..], auto)
 }
 
+#[cfg(windows)]
+fn setup(cmd: &str, _: &[String]) -> Result<(), String> {
+    Err(format!(
+        "revb {cmd} does not work on Windows yet. Add the folder of revb.exe to your PATH."
+    ))
+}
+
 /// `revb install` and `revb uninstall`. Neither touches the app.
+#[cfg(unix)]
 fn setup(cmd: &str, args: &[String]) -> Result<(), String> {
     let dry_run = match args {
         [] => false,
@@ -451,6 +491,17 @@ mod tests {
     use rever_tool_profile::risky_tools::is_own_cli;
 
     use super::*;
+
+    #[test]
+    fn the_help_on_windows_names_nothing_of_macos() {
+        assert_eq!(usage(false), USAGE);
+        let text = usage(true);
+        for gone in ["install", ".app", "dmg", "UPDATE", "link"] {
+            assert!(!text.contains(gone), "{gone}: {text}");
+        }
+        assert!(text.contains("\n  REVER_APP=<rever.exe>  "), "{text}");
+        assert!(text.contains("revb endpoint ") && text.contains("\n  revb --version "));
+    }
 
     #[test]
     fn guide_keeps_one_audience() {

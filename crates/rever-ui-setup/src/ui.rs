@@ -944,13 +944,13 @@ mod view_tests {
 
         // The same keys copy out of a plain field: the block is the masked field's own.
         focus(plain, cx);
-        cx.simulate_keystrokes("cmd-a cmd-c");
+        cx.simulate_keystrokes("secondary-a secondary-c");
         assert_eq!(clipboard(cx), Some("visible".to_owned()));
 
         focus(secret.clone(), cx);
-        cx.simulate_keystrokes("cmd-a cmd-c");
+        cx.simulate_keystrokes("secondary-a secondary-c");
         assert_eq!(clipboard(cx), Some("visible".to_owned()));
-        cx.simulate_keystrokes("cmd-a cmd-x");
+        cx.simulate_keystrokes("secondary-a secondary-x");
         assert_eq!(clipboard(cx), Some("visible".to_owned()));
         assert_eq!(
             secret.read_with(cx, |input, _| input.text().to_owned()),
@@ -958,7 +958,7 @@ mod view_tests {
         );
 
         // Editing still works: select all, type over it.
-        cx.simulate_keystrokes("cmd-a backspace");
+        cx.simulate_keystrokes("secondary-a backspace");
         assert_eq!(secret.read_with(cx, |input, _| input.text().to_owned()), "");
     }
 }

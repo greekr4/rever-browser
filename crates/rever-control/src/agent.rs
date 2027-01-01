@@ -12,6 +12,9 @@
 
 use rever_tools_api::caller::AgentId;
 
+#[cfg(windows)]
+use crate::windows_process::{Held, line_of};
+
 /// Set it to give revb an agent id of its own choosing, for a harness whose
 /// process chain is not stable between calls.
 pub const ENV: &str = "REVB_AGENT";
@@ -33,7 +36,9 @@ fn is_shell(name: &str) -> bool {
     const SHELLS: &[&str] = &[
         "sh", "bash", "zsh", "dash", "fish", "ksh", "mksh", "tcsh", "csh", "nu", "elvish",
     ];
+    const WINDOWS_SHELLS: &[&str] = &["cmd", "powershell", "pwsh"];
     SHELLS.contains(&name.trim_start_matches('-'))
+        || cfg!(windows) && WINDOWS_SHELLS.contains(&name.to_ascii_lowercase().as_str())
 }
 
 /// Programs that only start another program: never the agent.
@@ -161,6 +166,7 @@ pub fn label_from(name: Option<&str>) -> String {
 }
 
 /// This process's agent id: what revb sends with every call.
+#[cfg(unix)]
 pub fn current_id() -> String {
     let parent = std::os::unix::process::parent_id();
     let mut chain = Vec::new();
@@ -178,6 +184,27 @@ pub fn current_id() -> String {
     // SAFETY: getsid only reads the calling process's session id.
     let session = u32::try_from(unsafe { libc::getsid(0) }).ok();
     id_from(std::env::var(ENV).ok().as_deref(), &chain, session, parent)
+}
+
+/// This process's agent id: what revb sends with every call.
+#[cfg(windows)]
+pub fn current_id() -> String {
+    // Where a shell of the user's own starts. Windows tells no terminal session, so a revb
+    // typed by hand gets its id from the shell.
+    const DESKTOP: &[&str] = &["explorer", "windowsterminal"];
+    let line = line_of(std::process::id(), Held::open);
+    let parent = line.first().map_or(0, |this| this.parent);
+    let above = line.iter().skip(1).map(|process| Process::clone(process));
+    let chain: Vec<_> = above
+        .take_while(|process| !DESKTOP.contains(&process.name.to_ascii_lowercase().as_str()))
+        .collect();
+    id_from(std::env::var(ENV).ok().as_deref(), &chain, None, parent)
+}
+
+/// One process that runs, as Windows tells of it.
+#[cfg(windows)]
+pub fn process(pid: u32) -> Option<Process> {
+    Held::open(pid).map(|process| Process::clone(&process))
 }
 
 /// One process, read with `proc_pidinfo`: plain process info any user may read of
@@ -218,9 +245,9 @@ pub fn process(pid: u32) -> Option<Process> {
     })
 }
 
-/// shortcut: no process info off macOS, so revb falls back to the terminal session
-/// there and no agent ever shows as gone; read /proc when the app ships for Linux.
-#[cfg(not(target_os = "macos"))]
+/// shortcut: no process info on Linux, so revb falls back to the terminal session
+/// there and no agent ever shows as gone; read /proc when the app ships for it.
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn process(_: u32) -> Option<Process> {
     None
 }
@@ -332,7 +359,7 @@ mod tests {
         assert_eq!(label_base("own/pid:101:7"), "scan worker");
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn this_process_reads_as_running_and_one_session_gives_one_id() {
         let me = process(std::process::id()).expect("own process info");

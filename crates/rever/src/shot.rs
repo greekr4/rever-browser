@@ -11,11 +11,14 @@ use std::sync::atomic::AtomicBool;
 /// offscreen and does not take the focus, so nothing shows on the screen.
 pub static OFFSCREEN: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_os = "macos")]
 use core_graphics::geometry::{CGPoint, CGRect, CGSize};
+#[cfg(target_os = "macos")]
 use core_graphics::window::{
     create_image, kCGWindowImageBoundsIgnoreFraming, kCGWindowImageShouldBeOpaque,
     kCGWindowListOptionIncludingWindow,
 };
+#[cfg(target_os = "macos")]
 use image::{Rgba, RgbaImage};
 
 /// Our main (frontmost own) window, via AppKit.
@@ -133,6 +136,7 @@ fn window_titled(title: &str) -> Option<i64> {
 
 /// `CGRectNull`: the sentinel that tells `CGWindowListCreateImage` to use the
 /// window's own bounds. Its origin is infinity, its size zero.
+#[cfg(target_os = "macos")]
 fn rect_null() -> CGRect {
     CGRect::new(
         &CGPoint::new(f64::INFINITY, f64::INFINITY),
@@ -191,6 +195,10 @@ fn capture(path: &Path, window: i64) -> Result<(), String> {
     }
     rgba.save(path).map_err(|error| error.to_string())
 }
+
+/// Only the checks with an offscreen window send one.
+#[cfg(not(target_os = "macos"))]
+pub fn send_mouse(_step: MouseStep, _x: f64, _y: f64) {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn capture_main_window(_path: &Path) -> Result<(), String> {

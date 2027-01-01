@@ -25,6 +25,7 @@ use rever_agent::claude_cli::ClaudeCliFinder;
 use rever_agent::model_catalog::ModelCatalog;
 use rever_chat_core::acp_permission::PermissionStore;
 use rever_control_server::ToolServer;
+use rever_control_server::server::OPEN_TO_OTHERS;
 use rever_core::address::normalize_address;
 use rever_core::paths::user_data_dir;
 use rever_core::traffic::{
@@ -263,8 +264,14 @@ fn start_control(
         .inspect_err(|error| {
             eprintln!("[control] {error}");
             let taken = error.contains(rever_control::socket::TAKEN);
-            let error = (!taken).then(|| error.clone());
-            browser.toast(PageEvent::NoTools { error });
+            browser.toast(match error.strip_prefix(OPEN_TO_OTHERS) {
+                Some(folder) => PageEvent::FolderOpen {
+                    folder: folder.trim_start().to_owned(),
+                },
+                None => PageEvent::NoTools {
+                    error: (!taken).then(|| error.clone()),
+                },
+            });
         })
         .ok();
     // A workflow's AI step runs one of the chat's agents, with the app's tools.
@@ -2112,6 +2119,8 @@ pub(crate) struct Browser {
     pub find: Entity<FindBar>,
     /// Esc closed the find bar: the page got no key down for it and gets no key up.
     pub find_escaped: bool,
+    /// A dead key was typed and its accent waits for the next key (Windows).
+    pub accent_waits: bool,
     /// Whose address the address bar shows, and what the user did in it.
     pub(crate) address_bar: AddressBar,
     pub lang: Lang,
@@ -3790,6 +3799,7 @@ impl Browser {
             root_focus: cx.focus_handle(),
             find,
             find_escaped: false,
+            accent_waits: false,
             address_bar: AddressBar::new(front),
             lang,
             theme_mode,
@@ -8922,7 +8932,7 @@ pub(crate) mod tests {
         cx.update(crate::shell::shortcuts::bind_keys);
         let (replies, cx) = cx.add_window_view(|_, _| Replies(vec!["Done. Three findings."]));
         let copy = |cx: &mut gpui::VisualTestContext| {
-            cx.simulate_keystrokes("cmd-c");
+            cx.simulate_keystrokes("secondary-c");
             cx.read_from_clipboard().and_then(|item| item.text())
         };
         let drag = |cx: &mut gpui::VisualTestContext| {

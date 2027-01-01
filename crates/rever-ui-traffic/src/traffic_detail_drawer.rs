@@ -1334,7 +1334,7 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_mouse_up(at(9.9), button, none);
         cx.run_until_parked();
-        cx.simulate_keystrokes("cmd-c");
+        cx.simulate_keystrokes("secondary-c");
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some("true".to_owned())
@@ -1357,7 +1357,7 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_mouse_up(at(253.5), button, none);
         cx.run_until_parked();
-        cx.simulate_keystrokes("cmd-c");
+        cx.simulate_keystrokes("secondary-c");
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some("application/json".to_owned())
@@ -1377,7 +1377,7 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_mouse_up(at(85.1), button, none);
         cx.run_until_parked();
-        cx.simulate_keystrokes("cmd-c");
+        cx.simulate_keystrokes("secondary-c");
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some("Content-Type".to_owned())

@@ -14,3 +14,9 @@ pub mod secret_scan;
 pub mod sweep;
 pub mod time;
 pub mod traffic;
+#[cfg(windows)]
+pub mod windows_jobs;
+#[cfg(windows)]
+pub mod windows_keys;
+#[cfg(windows)]
+pub mod windows_rights;

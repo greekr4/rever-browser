@@ -1834,7 +1834,7 @@ mod tests {
         let (_, cx) = open("id: abc-123\nname: Kim", cx);
         // The first line reads `id: abc-123`: the value is its columns 4 to 11.
         drag_in_raw(cx, 0.0, 4.0, 11.0);
-        cx.simulate_keystrokes("cmd-c");
+        cx.simulate_keystrokes("secondary-c");
         assert_eq!(clipboard(cx), Some("abc-123".to_owned()));
     }
 
@@ -1845,7 +1845,7 @@ mod tests {
         click("json-raw-toggle", cx);
         // `{"a":"xyz"}`: the value is its columns 6 to 9.
         drag_in_raw(cx, 0.0, 6.0, 9.0);
-        cx.simulate_keystrokes("cmd-c");
+        cx.simulate_keystrokes("secondary-c");
         assert_eq!(clipboard(cx), Some("xyz".to_owned()));
     }
 

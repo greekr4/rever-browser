@@ -34,6 +34,12 @@ pub fn parse(schema: &Value, argv: &[String]) -> Result<Value, String> {
                 .next()
                 .ok_or_else(|| format!("--{key} needs a value"))?,
         };
+        if cfg!(windows) && std::env::var_os("MSYSTEM").is_some() && is_drive_path(raw) {
+            eprintln!(
+                "[revb] warning: --{key} is {raw}. Git Bash makes a path of Windows out of a value \
+                 that starts with /. To keep it as it is, write the arguments as JSON."
+            );
+        }
         // Only an argument that can hold a list or an object is read as JSON: `[data-a="b"]`
         // is a selector for one that takes a text, and `{{7*7}}` one of a list of texts.
         let open = |bracket: char| raw.trim_start().starts_with(bracket);
@@ -58,6 +64,12 @@ pub fn parse(schema: &Value, argv: &[String]) -> Result<Value, String> {
         }
     }
     Ok(out)
+}
+
+/// `C:/a`, which is how Git Bash hands on what was written as `/c/a` or, in front of its own
+/// folder, as `/a`. What was meant as part of an address looks the same.
+fn is_drive_path(raw: &str) -> bool {
+    matches!(raw.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic())
 }
 
 fn typed(raw: &str, prop: &Value, key: &str) -> Result<Value, String> {
@@ -88,6 +100,21 @@ fn typed(raw: &str, prop: &Value, key: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_that_git_bash_made_is_told_from_an_address() {
+        for (value, made) in [
+            ("C:/Program Files/Git/api", true),
+            ("a:/path", true),
+            ("/api", false),
+            ("https://a.test/x", false),
+            ("ab:/x", false),
+            ("c:", false),
+            ("", false),
+        ] {
+            assert_eq!(is_drive_path(value), made, "{value}");
+        }
+    }
 
     #[test]
     fn follows_the_schema_and_explains_bad_arguments() {

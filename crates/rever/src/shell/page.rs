@@ -81,6 +81,9 @@ impl Browser {
             .on_scroll(cx.listener(Self::on_scroll))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.find_escaped = false;
+                if cfg!(windows) && left_to_windows(event, &mut this.accent_waits) {
+                    return;
+                }
                 // An input method (Korean, Japanese, Chinese) builds its text from the
                 // keys: a key that types is left unhandled, so it reaches the input
                 // method, and what that composes comes back through the input handler.
@@ -470,10 +473,10 @@ impl Browser {
         self.user_touched_page(cx);
         let point = self.page_point(event.position);
         let tab = self.active_id();
-        // Cmd and a click on a link opens it in a new tab behind this one, as in Chrome;
-        // the page does not get the click.
+        // Cmd (Ctrl on Windows) and a click on a link opens it in a new tab behind this one,
+        // as in Chrome; the page does not get the click.
         if event.button == MouseButton::Left
-            && event.modifiers.platform
+            && event.modifiers.secondary(cx)
             && let Some(link) = link_to_open(self.engine.hovered_link(tab))
         {
             return self.open_background_tab(link, cx);
@@ -859,6 +862,21 @@ fn types_text(keystroke: &Keystroke) -> bool {
     prints && !shortcut
 }
 
+/// Whether Windows must have this key instead of the page. It turns AltGr (which arrives as
+/// Ctrl+Alt) and a dead key into text, and that comes back through the input handler. The
+/// accent of a dead key waits for the key after it: taken by the page, that one would leave
+/// the accent for every further key. Alt+F4 closes the window and Alt+Space opens its menu.
+fn left_to_windows(pressed: &KeyDownEvent, accent_waits: &mut bool) -> bool {
+    let keystroke = &pressed.keystroke;
+    let types = types_text(keystroke);
+    let accented = *accent_waits && types;
+    *accent_waits = pressed.prefer_character_input || (*accent_waits && !types);
+    let of_the_window = keystroke.modifiers.alt
+        && !keystroke.modifiers.control
+        && matches!(keystroke.key.as_str(), "f4" | "space");
+    pressed.prefer_character_input || accented || of_the_window
+}
+
 /// The system cursor for the one a page asks for. The ones macOS has no shape for
 /// (help, wait, zoom, ...) stay the arrow.
 fn cursor_style(cursor: Cursor) -> CursorStyle {
@@ -1112,6 +1130,55 @@ pub(crate) mod tests {
     #[test]
     fn shortcuts_are_not_left_to_input_method() {
         assert!(!types_text(&typed("cmd-r", "r")));
+    }
+
+    /// Whether Windows gets each key of `keys`, one after the other. `^` and `@` stand for a
+    /// key that types with a dead key or with AltGr.
+    fn windows_gets(keys: &[(&'static str, Option<&str>, bool)]) -> Vec<bool> {
+        let mut accent_waits = false;
+        keys.iter()
+            .map(|(key, character, prefer_character_input)| {
+                let pressed = KeyDownEvent {
+                    keystroke: Keystroke {
+                        key_char: character.map(str::to_owned),
+                        ..keystroke(key)
+                    },
+                    is_held: false,
+                    prefer_character_input: *prefer_character_input,
+                };
+                left_to_windows(&pressed, &mut accent_waits)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn windows_types_what_altgr_and_a_dead_key_make() {
+        assert_eq!(windows_gets(&[("ctrl-alt-q", Some("@"), true)]), [true]);
+        let after_an_accent = [
+            ("^", Some("^"), true),
+            ("left", None, false),
+            ("e", Some("\u{ea}"), false),
+            ("e", Some("e"), false),
+        ];
+        assert_eq!(windows_gets(&after_an_accent), [true, false, true, false]);
+    }
+
+    #[test]
+    fn windows_keeps_the_keys_of_its_window_and_the_page_gets_every_other() {
+        for key in ["alt-f4", "alt-space"] {
+            assert_eq!(windows_gets(&[(key, None, false)]), [true], "{key}");
+        }
+        for key in [
+            "a",
+            "ctrl-c",
+            "ctrl-v",
+            "ctrl-alt-f4",
+            "f4",
+            "space",
+            "alt-d",
+        ] {
+            assert_eq!(windows_gets(&[(key, None, false)]), [false], "{key}");
+        }
     }
 
     #[test]

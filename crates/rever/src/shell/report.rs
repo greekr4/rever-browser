@@ -7,6 +7,7 @@ use crate::scan::{ScanPurpose, ScanRun};
 use gpui::{
     ClipboardItem, Context, FontWeight, Render, WeakEntity, Window, div, prelude::*, px, rgb,
 };
+use rever_core::paths::file_name;
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::{Theme, ThemeMode};
 
@@ -96,7 +97,7 @@ fn save_report(
     let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads");
     write_new(
         &dir,
-        &format!("{prefix}-{host}-{stamp}"),
+        &file_name(&format!("{prefix}-{host}-{stamp}")),
         extension,
         content,
     )
