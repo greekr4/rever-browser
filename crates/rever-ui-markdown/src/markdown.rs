@@ -2857,11 +2857,13 @@ mod selection_tests {
     ) -> (gpui::Entity<Host>, &'a mut VisualTestContext) {
         // The app binds this at startup before any window opens.
         cx.update(|cx: &mut gpui::App| {
-            cx.bind_keys([gpui::KeyBinding::new(
-                "cmd-c",
+            let copy = rever_ui_kit::platform::binding(
+                "secondary-c",
                 CopySelection,
                 Some("MarkdownSelection"),
-            )]);
+                cx,
+            );
+            cx.bind_keys([copy]);
         });
         let (view, cx) = cx.add_window_view(|_window: &mut Window, _cx: &mut Context<Host>| Host {
             id,
@@ -2911,14 +2913,14 @@ mod selection_tests {
         assert_eq!(rects.len(), 1, "a single-line selection is one rect");
         // Cmd-C copies it: the drag moved focus to the markdown so the
         // contextual binding reaches the element's action.
-        cx.simulate_keystrokes("cmd-c");
+        cx.simulate_keystrokes("secondary-c");
         let clipboard = cx
             .read_from_clipboard()
             .and_then(|item| item.text().to_owned());
         assert_eq!(
             clipboard,
             Some(selected.clone()),
-            "cmd-c copied the selection"
+            "the shortcut copied the selection"
         );
         assert!(
             crate::selection::selected_text(owner).is_none(),
@@ -3045,7 +3047,7 @@ mod selection_tests {
             .find(|at| crate::selection::hit_test(owner, *at).is_some())
             .unwrap();
         drag(cx, on(&carets, 0), last);
-        cx.simulate_keystrokes("cmd-c");
+        cx.simulate_keystrokes("secondary-c");
         let copied = cx.read_from_clipboard().and_then(|item| item.text());
         copied.unwrap_or_default()
     }
@@ -3115,7 +3117,10 @@ mod selection_tests {
 
     impl Log {
         fn open(in_sight: bool, cx: &mut TestAppContext) -> (Entity<Self>, &mut VisualTestContext) {
-            cx.update(|cx| cx.bind_keys([gpui::KeyBinding::new("cmd-c", CopySelection, None)]));
+            cx.update(|cx| {
+                let copy = rever_ui_kit::platform::binding("secondary-c", CopySelection, None, cx);
+                cx.bind_keys([copy]);
+            });
             let replies = (0..100).map(|index| format!("# Reply {index}\n\n- a\n- **b**"));
             let log = Self {
                 replies: replies.collect(),
@@ -3159,7 +3164,7 @@ mod selection_tests {
             cx.notify();
         });
         cx.run_until_parked();
-        cx.simulate_keystrokes("cmd-c");
+        cx.simulate_keystrokes("secondary-c");
         let copied = cx.read_from_clipboard().and_then(|item| item.text());
         assert_eq!(copied.as_deref(), Some("Reply"));
     }
@@ -3235,7 +3240,7 @@ mod selection_tests {
                 kept.is_none(),
                 "{id}"
             );
-            cx.simulate_keystrokes("cmd-c");
+            cx.simulate_keystrokes("secondary-c");
             let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
             assert_eq!(clipboard.as_deref(), kept, "{id}");
         }

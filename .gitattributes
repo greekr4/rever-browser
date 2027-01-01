@@ -1,3 +1,5 @@
 # Shebang scripts must keep LF: a CRLF checkout breaks `#!`.
 *.mjs text eol=lf
 *.sh text eol=lf
+# The patches and what they are checked against go in as they are: a CRLF checkout does not apply.
+patches/* -text

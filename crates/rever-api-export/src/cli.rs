@@ -1214,7 +1214,6 @@ mod tests {
         path
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_sign_in_kept_beside_the_bundle_is_read_at_start() {
         let scratch = Scratch::new("open-kept");

@@ -25,6 +25,7 @@ use base64::engine::general_purpose::STANDARD;
 use encoding_rs::Encoding;
 use regex::Regex;
 use rever_analysis::script_analysis::{GrepOptions, ScriptFilter, grep_body, list_scripts};
+use rever_core::paths::program;
 use rever_core::traffic::{ListFilter, MAX_ENTRIES, StoredRequest, TrafficStore};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde::Serialize;
@@ -249,14 +250,17 @@ fn run_bin(
     max_output: usize,
 ) -> Result<String, String> {
     let deadline = Instant::now() + timeout;
-    let mut child = Command::new(tool)
-        .args(extra_args)
-        .arg(input)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        // The TypeScript reads stderr and throws it away.
-        .stderr(Stdio::null())
-        .spawn()
+    let mut child = program(tool)
+        .and_then(|tool| {
+            Command::new(tool)
+                .args(extra_args)
+                .arg(input)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                // The TypeScript reads stderr and throws it away.
+                .stderr(Stdio::null())
+                .spawn()
+        })
         .map_err(|e| match e.kind() {
             ErrorKind::NotFound => WABT_INSTALL_HINT.to_owned(),
             _ => e.to_string(),

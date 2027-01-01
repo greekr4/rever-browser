@@ -16,6 +16,8 @@ use gpui::{
 };
 use unicode_segmentation::*;
 
+use crate::platform::binding;
+
 actions!(
     text_input,
     [
@@ -750,27 +752,99 @@ fn marked_selection(
 /// not take keys away from the page.
 pub fn bind_keys(cx: &mut App) {
     let context = Some("TextInput");
-    cx.bind_keys([
+    let keys = [
         KeyBinding::new("backspace", Backspace, context),
         KeyBinding::new("delete", Delete, context),
         KeyBinding::new("left", Left, context),
         KeyBinding::new("right", Right, context),
         KeyBinding::new("shift-left", SelectLeft, context),
         KeyBinding::new("shift-right", SelectRight, context),
-        KeyBinding::new("cmd-a", SelectAll, context),
-        KeyBinding::new("cmd-v", Paste, context),
-        KeyBinding::new("cmd-c", Copy, context),
-        KeyBinding::new("cmd-x", Cut, context),
+        binding("secondary-a", SelectAll, context, cx),
+        binding("secondary-v", Paste, context, cx),
+        binding("secondary-c", Copy, context, cx),
+        binding("secondary-x", Cut, context, cx),
         KeyBinding::new("home", Home, context),
         KeyBinding::new("end", End, context),
-        KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, context),
         KeyBinding::new("enter", Submit, context),
-    ]);
+    ];
+    cx.bind_keys(keys);
+    // Windows opens its own with Win and the full stop.
+    if cx.platform_info().is_mac() {
+        cx.bind_keys([KeyBinding::new(
+            "ctrl-cmd-space",
+            ShowCharacterPalette,
+            context,
+        )]);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{OperatingSystem, PlatformInfo, PlatformTarget};
+
+    /// The keys of the field on the system `os`, each with what it does.
+    fn bound(os: OperatingSystem, cx: &mut gpui::TestAppContext) -> Vec<String> {
+        cx.set_platform_info(PlatformInfo {
+            os,
+            target: PlatformTarget::Native,
+        });
+        let mut bound: Vec<_> = cx.update(|cx| {
+            bind_keys(cx);
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            let said = keymap.bindings().map(|binding| {
+                assert_eq!(binding.predicate().unwrap().to_string(), "TextInput");
+                let action = binding.action().name().rsplit("::").next().unwrap();
+                let key = binding.keystrokes()[0].inner();
+                format!("{} {action}", key.unparse(OperatingSystem::Mac))
+            });
+            said.collect()
+        });
+        bound.sort();
+        bound
+    }
+
+    #[gpui::test]
+    fn macos_has_the_keys_it_had_before_windows_got_its_own(cx: &mut gpui::TestAppContext) {
+        let macos = [
+            "backspace Backspace",
+            "cmd-a SelectAll",
+            "cmd-c Copy",
+            "cmd-v Paste",
+            "cmd-x Cut",
+            "ctrl-cmd-space ShowCharacterPalette",
+            "delete Delete",
+            "end End",
+            "enter Submit",
+            "home Home",
+            "left Left",
+            "right Right",
+            "shift-left SelectLeft",
+            "shift-right SelectRight",
+        ];
+        assert_eq!(bound(OperatingSystem::Mac, cx), macos);
+    }
+
+    #[gpui::test]
+    fn windows_has_ctrl_for_cmd_and_its_own_character_palette(cx: &mut gpui::TestAppContext) {
+        let windows = [
+            "backspace Backspace",
+            "ctrl-a SelectAll",
+            "ctrl-c Copy",
+            "ctrl-v Paste",
+            "ctrl-x Cut",
+            "delete Delete",
+            "end End",
+            "enter Submit",
+            "home Home",
+            "left Left",
+            "right Right",
+            "shift-left SelectLeft",
+            "shift-right SelectRight",
+        ];
+        assert_eq!(bound(OperatingSystem::Windows, cx), windows);
+    }
 
     #[gpui::test]
     fn scan_target_keeps_the_full_line_for_editing_and_copying(cx: &mut gpui::TestAppContext) {
@@ -788,7 +862,7 @@ mod tests {
         });
         cx.simulate_keystrokes("end");
         assert!(field.read_with(cx, |input, _| input.scroll_x > px(0.)));
-        cx.simulate_keystrokes("cmd-a cmd-c");
+        cx.simulate_keystrokes("secondary-a secondary-c");
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some(url)
@@ -818,17 +892,17 @@ mod tests {
             input.set_text("https://a.test/", cx);
             input.select_text(cx);
         });
-        cx.simulate_keystrokes("cmd-c enter");
+        cx.simulate_keystrokes("secondary-c enter");
         // What the app does and what moves nothing is no touch by the user.
         assert_eq!(moves.get(), 0);
-        cx.simulate_keystrokes("cmd-a cmd-c left enter");
+        cx.simulate_keystrokes("secondary-a secondary-c left enter");
         assert!(moves.get() > 0);
         assert_eq!(edits.get(), 0);
         cx.simulate_input("x");
         assert_eq!(edits.get(), 1);
         cx.simulate_keystrokes("backspace");
         assert_eq!(edits.get(), 2);
-        cx.simulate_keystrokes("cmd-v");
+        cx.simulate_keystrokes("secondary-v");
         assert_eq!(edits.get(), 3);
     }
 

@@ -15,10 +15,8 @@ pub type AgentEnv = BTreeMap<String, String>;
 /// the app itself is launched from inside a Claude Code session). An agent child
 /// must be an independent session, so those variables are removed.
 ///
-/// Names are matched exactly, as in the TypeScript, where the copy of
-/// `process.env` is a plain case-sensitive object. On Windows that means a
-/// variable spelled `Path` is not seen as `PATH`: the result then carries both
-/// `Path` (inherited) and `PATH` (only the prepended directories).
+/// Windows spells it `Path` and takes both spellings for one variable, so the
+/// result has the inherited one as `PATH`, and no second one that would hide it.
 pub fn agent_env_from(
     command: &str,
     base: impl IntoIterator<Item = (String, String)>,
@@ -75,7 +73,11 @@ pub fn agent_env_from(
     }
     prepend.extend_from_slice(extra_dirs);
     let delimiter = path_delimiter(windows);
-    let existing = env.get("PATH").cloned().unwrap_or_default();
+    let path_name = |key: &&String| *key == "PATH" || windows && key.eq_ignore_ascii_case("PATH");
+    let inherited = env.keys().find(path_name).cloned();
+    let existing = inherited
+        .and_then(|key| env.remove(&key))
+        .unwrap_or_default();
     let mut seen = HashSet::new();
     let path: Vec<&str> = prepend
         .iter()
@@ -241,13 +243,15 @@ mod tests {
     }
 
     #[test]
-    fn windows_path_joins_with_semicolons_and_leaves_other_named_path_alone() {
+    fn windows_path_joins_with_semicolons_however_it_is_spelled() {
         let extra = ["C:\\Program Files\\nodejs".to_owned()];
         let inherited = vec![("Path".to_owned(), "C:\\Windows".to_owned())];
         let env = agent_env_from("C:\\npm\\codex-acp.cmd", inherited, true, &extra, || None);
-        // Same as the TypeScript: `env.PATH` does not see the `Path` spelling.
-        assert_eq!(get(&env, "PATH"), Some("C:\\npm;C:\\Program Files\\nodejs"));
-        assert_eq!(get(&env, "Path"), Some("C:\\Windows"));
+        assert_eq!(
+            get(&env, "PATH"),
+            Some("C:\\npm;C:\\Program Files\\nodejs;C:\\Windows")
+        );
+        assert_eq!(get(&env, "Path"), None);
 
         let inherited = vec![("PATH".to_owned(), "C:\\Windows;C:\\npm".to_owned())];
         let env = agent_env_from("C:\\npm\\codex-acp.cmd", inherited, true, &extra, || None);

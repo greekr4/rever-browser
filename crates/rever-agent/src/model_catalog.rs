@@ -28,27 +28,11 @@ use crate::model_catalog_parse::{
     AgentCatalog, CatalogEntry, CatalogFile, claude_models_from_init, codex_models_from_session,
     parse_catalog_file,
 };
-use crate::win_shell::{SpawnPlan, shell_safe_spawn};
+use crate::start::start;
 
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The agents whose models can be listed.
 pub const PROBED_AGENTS: [&str; 2] = ["claude-code", "codex"];
-
-fn command_for(plan: &SpawnPlan) -> Command {
-    #[cfg(windows)]
-    if plan.shell {
-        use std::os::windows::process::CommandExt as _;
-        // What Node runs for `shell: true`: the line is already quoted for cmd.exe.
-        let mut command = Command::new("cmd.exe");
-        command
-            .args(["/d", "/s", "/c"])
-            .raw_arg(format!("\"{}\"", plan.command));
-        return command;
-    }
-    let mut command = Command::new(&plan.command);
-    command.args(&plan.args);
-    command
-}
 
 /// One JSON-lines conversation with a short-lived CLI process; resolves with
 /// whatever `on_line` returns first. `on_line` gets each message and a way to
@@ -64,14 +48,15 @@ fn converse<T>(
     let name = Path::new(command)
         .file_name()
         .map_or_else(|| command.to_owned(), |n| n.to_string_lossy().into_owned());
-    let mut child = command_for(&shell_safe_spawn(command, args, cfg!(windows)))
+    let mut program = Command::new(command);
+    program
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .env_clear()
-        .envs(env)
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .envs(env);
+    let mut child = start(&mut program).map_err(|e| e.to_string())?;
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         let _ = child.kill();
         return Err(format!("{name} has no pipes"));

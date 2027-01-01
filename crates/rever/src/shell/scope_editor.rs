@@ -8,6 +8,7 @@
 use gpui::{App, Context, Entity, MouseButton, MouseDownEvent, div, prelude::*, px};
 use rever_scope::scope_rules::{ScopeRules, get_rules, parse_list};
 use rever_ui_kit::i18n::Lang;
+use rever_ui_kit::platform::SECONDARY;
 use rever_ui_kit::text_input::TextInput;
 use rever_ui_kit::theme::Theme;
 
@@ -40,7 +41,7 @@ pub(crate) fn refusals(rules: &ScopeRules, lang: Lang) -> [Option<String>; 2] {
 /// of the saved scope.
 pub(crate) fn unread_text(rule: &str, lang: Lang) -> String {
     if rule.is_empty() {
-        lang.t("scope.lost").to_owned()
+        lang.t("scope.lost").replace("{key}", SECONDARY)
     } else {
         lang.t("scope.unread").replace("{rule}", rule)
     }

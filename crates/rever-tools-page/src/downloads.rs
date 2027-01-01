@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use percent_encoding::percent_decode_str;
+use rever_core::paths::file_name;
 use rever_tools_api::caller::{AgentId, is_external, sender};
 use rever_tools_api::tool::{ToolDef, ToolRegistry};
 use serde::Serialize;
@@ -110,7 +111,7 @@ pub struct DownloadState {
     /// The downloads `wait_for_download` has not returned yet, each with who started it.
     unseen: Mutex<Vec<(u64, Option<AgentId>)>>,
     next_id: AtomicU64,
-    /// `~/Downloads/Rever`.
+    /// `~/Downloads/Rever`, see [`folder_in`].
     dir: PathBuf,
     /// When on, a download is recorded but not written (no save dialog here yet).
     ask_where_to_save: Mutex<bool>,
@@ -119,8 +120,27 @@ pub struct DownloadState {
 impl Default for DownloadState {
     fn default() -> Self {
         let home = std::env::var("HOME").unwrap_or_default();
-        Self::in_dir(PathBuf::from(home).join("Downloads").join("Rever"))
+        // macOS starts nothing that lies beside the program.
+        let program = std::env::current_exe().ok().filter(|_| cfg!(windows));
+        Self::in_dir(folder_in(
+            &Path::new(&home).join("Downloads"),
+            program.as_deref().and_then(Path::parent),
+        ))
     }
+}
+
+/// `Rever` in `downloads`, unless the program itself was unpacked there: what a page saves
+/// beside it would be taken for a part of it, such as a library of Windows or an agent.
+fn folder_in(downloads: &Path, program: Option<&Path>) -> PathBuf {
+    let dir = downloads.join("Rever");
+    let taken = |program: &Path| match (program.canonicalize(), dir.canonicalize()) {
+        (Ok(program), Ok(dir)) => program.starts_with(dir),
+        _ => false,
+    };
+    if program.is_some_and(taken) {
+        return downloads.join("Rever downloads");
+    }
+    dir
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -219,7 +239,7 @@ fn safe_name(name: &str) -> Option<String> {
     let base: String = base.chars().filter(|char| !is_invisible(*char)).collect();
     let base = base.trim_start_matches(|char: char| char == '.' || char.is_whitespace());
     let base = base.trim_end();
-    (!base.is_empty()).then(|| cut(base))
+    (!base.is_empty()).then(|| file_name(&cut(base)).into_owned())
 }
 
 /// `name` cut to [`NAME_BYTES`] with its ending kept.
@@ -367,8 +387,15 @@ impl DownloadState {
                     .iter()
                     .any(|taken| taken.save_path == path.to_string_lossy())
         });
-        let path = self.dir.join(name);
-        std::fs::rename(part, &path)
+        let path = self.dir.join(&name);
+        // Whatever the name is, the file is one of the folder.
+        let inside = path.parent() == Some(&*self.dir) && path.file_name() == Some(name.as_ref());
+        let named = if inside {
+            std::fs::rename(part, &path)
+        } else {
+            Err(io::ErrorKind::InvalidFilename.into())
+        };
+        named
             .inspect_err(|_| drop(std::fs::remove_file(part)))
             .map(|()| path)
     }
@@ -582,7 +609,47 @@ mod tests {
     #[case("filename*=UTF-8''..%2f.%00.", "d")]
     fn reads_the_name_a_site_gives_a_download(#[case] parameters: &str, #[case] name: &str) {
         let header = format!("attachment; {parameters}");
+        // Windows has no name with a quote in it.
+        let name = name.replace('"', if cfg!(windows) { "_" } else { "\"" });
         assert_eq!(download_filename(&header, "http://x/d"), name);
+    }
+
+    #[cfg(windows)]
+    #[rstest]
+    // To Windows this is a place on the drive C, and not in the folder it is joined to.
+    #[case("C:tool.cmd", "C_tool.cmd")]
+    #[case("a.txt:b", "a.txt_b")]
+    #[case("a<b>c|d?e*f.txt", "a_b_c_d_e_f.txt")]
+    // Devices, with and without an ending.
+    #[case("con", "_con")]
+    #[case("NUL.txt", "_NUL.txt")]
+    #[case("com1.tar.gz", "_com1.tar.gz")]
+    #[case("aux .txt", "_aux .txt")]
+    #[case("console.log", "console.log")]
+    // Windows leaves these out at the end, and the file would have another name.
+    #[case("setup.exe. .", "setup.exe")]
+    fn a_name_that_windows_reads_otherwise_becomes_a_plain_one(
+        #[case] sent: &str,
+        #[case] name: &str,
+    ) {
+        let sent: String = sent.bytes().map(|byte| format!("%{byte:02x}")).collect();
+        let header = format!("attachment; filename*=UTF-8''{sent}");
+        assert_eq!(download_filename(&header, "http://x/d"), name);
+    }
+
+    #[test]
+    fn a_name_that_leads_out_of_the_folder_is_not_saved() {
+        let state = temp();
+        let beside = state.dir.with_extension("beside");
+        let name = format!("../{}", beside.file_name().unwrap().to_str().unwrap());
+        for name in [name.as_str(), "C:rever-tool.cmd"] {
+            let record = state.record(&file("http://x/a", name), b"A", NOW);
+            // On other systems the last one is a name like any other.
+            let inside = name.starts_with('C') && !cfg!(windows);
+            assert_eq!(record.state == "completed", inside, "{name}");
+        }
+        assert!(!beside.exists());
+        std::fs::remove_dir_all(&state.dir).unwrap();
     }
 
     #[test]
@@ -610,6 +677,23 @@ mod tests {
         assert_eq!(dots.len(), NAME_BYTES);
     }
 
+    #[test]
+    fn nothing_is_saved_beside_the_program() {
+        let downloads = temp().dir;
+        let usual = downloads.join("Rever");
+        let inside = usual.join("bin");
+        std::fs::create_dir_all(&inside).unwrap();
+        for program in [&usual, &inside] {
+            let dir = folder_in(&downloads, Some(program));
+            assert_eq!(dir, downloads.join("Rever downloads"));
+        }
+        for program in [None, Some(downloads.as_path())] {
+            assert_eq!(folder_in(&downloads, program), usual);
+        }
+        std::fs::remove_dir_all(&downloads).unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_failed_write_is_interrupted_and_leaves_no_file() {
         use std::os::unix::fs::PermissionsExt;

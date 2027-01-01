@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rever_analysis::har_build::to_headers;
 use rever_core::har_import::{CUT_BODY, MAX_HAR_BYTES, har_text, har_to_entries};
+use rever_core::paths::is_on_a_drive;
 use rever_core::secret_scan::{masked_request_body, masked_response_body};
 use rever_core::traffic::{ListFilter, MAX_IMPORTED_BODY_BYTES, StoredRequest};
 use rever_tools_api::tool::{ToolContext, ToolDef};
@@ -487,6 +488,9 @@ fn import_har(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     };
     if !Path::new(file).is_absolute() {
         return Err("path must be absolute".to_owned());
+    }
+    if !is_on_a_drive(Path::new(file)) {
+        return Err("path must be on a drive of this computer".to_owned());
     }
     let size = std::fs::metadata(file)
         .map_err(|e| node_fs_error(&e, "stat", file))?
@@ -1165,7 +1169,23 @@ mod tests {
         }
     }
 
+    /// Windows signs this user in at the computer such a path names.
+    #[cfg(windows)]
     #[tokio::test]
+    async fn a_path_to_a_computer_is_refused_and_not_opened() {
+        let ctx = ToolContext::for_tests();
+        let file = TempFile::new("shared.har", br#"{"log":{"entries":[]}}"#);
+        let shared = file.path().replacen(':', "$", 1);
+        // The drives of this computer, as an administrator reaches them over the network.
+        let shared = format!(r"\\localhost\{shared}");
+        assert_eq!(
+            call(&ImportHar, &ctx, json!({ "path": shared })).await,
+            Err("path must be on a drive of this computer".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(windows, ignore = "Windows does not say that a folder is a file")]
     async fn missing_relative_or_nonexistent_path_is_an_error() {
         let ctx = ToolContext::for_tests();
         let no_path = Err("pass path (absolute .har file) or clear=true".to_owned());

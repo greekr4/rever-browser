@@ -1,10 +1,11 @@
-//! Chrome's macOS keyboard shortcuts. Bindings match before the page sees the key, so a
-//! page never receives Cmd+W and the like.
+//! Chrome's keyboard shortcuts, with Cmd on macOS and Ctrl on Windows. Bindings match before
+//! the page sees the key, so a page never receives Cmd+W and the like.
 
 use gpui::{
     App, Context, Div, FocusHandle, Focusable, KeyBinding, MouseButton, NavigationDirection,
     Window, actions, prelude::*,
 };
+use rever_ui_kit::platform::binding;
 use rever_ui_kit::text_input::SelectAll;
 use rever_ui_markdown::CopySelection;
 
@@ -57,58 +58,70 @@ actions!(
 // untouched.
 
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("cmd-t", NewTab, None),
-        KeyBinding::new("cmd-c", CopySelection, Some("MarkdownSelection")),
-        KeyBinding::new("cmd-w", CloseTab, None),
-        KeyBinding::new("cmd-shift-t", ReopenClosedTab, None),
+    let keys = [
+        binding("secondary-t", NewTab, None, cx),
+        binding("secondary-c", CopySelection, Some("MarkdownSelection"), cx),
+        binding("secondary-w", CloseTab, None, cx),
+        binding("secondary-shift-t", ReopenClosedTab, None, cx),
         KeyBinding::new("ctrl-tab", NextTab, None),
-        KeyBinding::new("cmd-alt-right", NextTab, None),
-        KeyBinding::new("cmd-}", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
-        KeyBinding::new("cmd-alt-left", PrevTab, None),
-        KeyBinding::new("cmd-{", PrevTab, None),
-        KeyBinding::new("cmd-1", Tab1, None),
-        KeyBinding::new("cmd-2", Tab2, None),
-        KeyBinding::new("cmd-3", Tab3, None),
-        KeyBinding::new("cmd-4", Tab4, None),
-        KeyBinding::new("cmd-5", Tab5, None),
-        KeyBinding::new("cmd-6", Tab6, None),
-        KeyBinding::new("cmd-7", Tab7, None),
-        KeyBinding::new("cmd-8", Tab8, None),
-        KeyBinding::new("cmd-9", LastTab, None),
+        binding("secondary-1", Tab1, None, cx),
+        binding("secondary-2", Tab2, None, cx),
+        binding("secondary-3", Tab3, None, cx),
+        binding("secondary-4", Tab4, None, cx),
+        binding("secondary-5", Tab5, None, cx),
+        binding("secondary-6", Tab6, None, cx),
+        binding("secondary-7", Tab7, None, cx),
+        binding("secondary-8", Tab8, None, cx),
+        binding("secondary-9", LastTab, None, cx),
         // Option+S, as in ego lite; in the grid view Escape goes back.
         KeyBinding::new("alt-s", ToggleSpaces, None),
         KeyBinding::new("escape", ToggleSpaces, Some("Spaces")),
-        KeyBinding::new("cmd-l", FocusAddress, None),
-        KeyBinding::new("cmd-f", FindInPage, None),
-        KeyBinding::new("cmd-g", FindNext, None),
-        KeyBinding::new("cmd-shift-g", FindPrevious, None),
-        KeyBinding::new("cmd-r", Reload, None),
-        KeyBinding::new("cmd-shift-r", Reload, None),
+        binding("secondary-l", FocusAddress, None, cx),
+        binding("secondary-f", FindInPage, None, cx),
+        binding("secondary-g", FindNext, None, cx),
+        binding("secondary-shift-g", FindPrevious, None, cx),
+        binding("secondary-r", Reload, None, cx),
+        binding("secondary-shift-r", Reload, None, cx),
         KeyBinding::new("f5", Reload, None),
-        KeyBinding::new("cmd-[", Back, None),
-        KeyBinding::new("cmd-]", Forward, None),
-        KeyBinding::new("cmd-d", Bookmark, None),
-        KeyBinding::new("cmd-=", ZoomIn, None),
-        KeyBinding::new("cmd-+", ZoomIn, None),
-        KeyBinding::new("cmd--", ZoomOut, None),
-        KeyBinding::new("cmd-0", ZoomReset, None),
-        KeyBinding::new("cmd-m", Minimize, None),
-        KeyBinding::new("cmd-shift-m", ToggleMemory, None),
-        KeyBinding::new("cmd-shift-b", ToggleBookmarks, None),
+        binding("secondary-d", Bookmark, None, cx),
+        binding("secondary-=", ZoomIn, None, cx),
+        binding("secondary-+", ZoomIn, None, cx),
+        binding("secondary--", ZoomOut, None, cx),
+        binding("secondary-0", ZoomReset, None, cx),
+        binding("secondary-shift-m", ToggleMemory, None, cx),
+        binding("secondary-shift-b", ToggleBookmarks, None, cx),
         // Cmd+K from any focus (the root-focus fallback keeps it alive when nothing
         // else holds focus, as Cmd+Shift+B does).
-        KeyBinding::new("cmd-k", OpenPalette, None),
+        binding("secondary-k", OpenPalette, None, cx),
         // Only while the palette is open and focus is inside it (its key context).
         KeyBinding::new("down", PaletteDown, Some("CommandPalette")),
         KeyBinding::new("ctrl-n", PaletteDown, Some("CommandPalette")),
         KeyBinding::new("up", PaletteUp, Some("CommandPalette")),
         KeyBinding::new("ctrl-p", PaletteUp, Some("CommandPalette")),
         KeyBinding::new("escape", PaletteClose, Some("CommandPalette")),
-        KeyBinding::new("cmd-h", Hide, None),
-        KeyBinding::new("cmd-q", Quit, None),
-    ]);
+    ];
+    cx.bind_keys(keys);
+    // Keys that differ from system to system. On Windows a page needs Ctrl+M, H and Q, and
+    // Ctrl with Alt is AltGr, which types.
+    if cx.platform_info().is_mac() {
+        cx.bind_keys([
+            KeyBinding::new("cmd-alt-right", NextTab, None),
+            KeyBinding::new("cmd-}", NextTab, None),
+            KeyBinding::new("cmd-alt-left", PrevTab, None),
+            KeyBinding::new("cmd-{", PrevTab, None),
+            KeyBinding::new("cmd-[", Back, None),
+            KeyBinding::new("cmd-]", Forward, None),
+            KeyBinding::new("cmd-m", Minimize, None),
+            KeyBinding::new("cmd-h", Hide, None),
+            KeyBinding::new("cmd-q", Quit, None),
+        ]);
+    } else {
+        cx.bind_keys([
+            KeyBinding::new("alt-left", Back, None),
+            KeyBinding::new("alt-right", Forward, None),
+        ]);
+    }
 }
 
 /// Cmd+1..8 pick that tab; Cmd+9 always picks the last one, as in Chrome.
@@ -245,7 +258,112 @@ impl Browser {
 #[cfg(test)]
 mod binding_tests {
     use super::*;
-    use gpui::{TestAppContext, div};
+    use gpui::{OperatingSystem, PlatformInfo, PlatformTarget, TestAppContext, div};
+
+    /// What a binding is, for a comparison of two lists.
+    fn said(bindings: &[KeyBinding]) -> Vec<String> {
+        let mut said: Vec<_> = (bindings.iter())
+            .map(|binding| {
+                let keys: Vec<_> = (binding.keystrokes().iter())
+                    .map(|key| key.inner().unparse(OperatingSystem::Mac))
+                    .collect();
+                let context = binding.predicate().map(|context| context.to_string());
+                format!("{keys:?} {} {context:?}", binding.action().name())
+            })
+            .collect();
+        said.sort();
+        said
+    }
+
+    /// Every binding of `bind`, as the system `os` has it.
+    fn bound(os: OperatingSystem, cx: &mut TestAppContext) -> Vec<KeyBinding> {
+        cx.set_platform_info(PlatformInfo {
+            os,
+            target: PlatformTarget::Native,
+        });
+        cx.update(|cx| {
+            bind_keys(cx);
+            cx.key_bindings().borrow().bindings().cloned().collect()
+        })
+    }
+
+    #[gpui::test]
+    fn macos_has_the_shortcuts_it_had_before_windows_got_its_own(cx: &mut TestAppContext) {
+        let before = [
+            KeyBinding::new("cmd-t", NewTab, None),
+            KeyBinding::new("cmd-c", CopySelection, Some("MarkdownSelection")),
+            KeyBinding::new("cmd-w", CloseTab, None),
+            KeyBinding::new("cmd-shift-t", ReopenClosedTab, None),
+            KeyBinding::new("ctrl-tab", NextTab, None),
+            KeyBinding::new("cmd-alt-right", NextTab, None),
+            KeyBinding::new("cmd-}", NextTab, None),
+            KeyBinding::new("ctrl-shift-tab", PrevTab, None),
+            KeyBinding::new("cmd-alt-left", PrevTab, None),
+            KeyBinding::new("cmd-{", PrevTab, None),
+            KeyBinding::new("cmd-1", Tab1, None),
+            KeyBinding::new("cmd-2", Tab2, None),
+            KeyBinding::new("cmd-3", Tab3, None),
+            KeyBinding::new("cmd-4", Tab4, None),
+            KeyBinding::new("cmd-5", Tab5, None),
+            KeyBinding::new("cmd-6", Tab6, None),
+            KeyBinding::new("cmd-7", Tab7, None),
+            KeyBinding::new("cmd-8", Tab8, None),
+            KeyBinding::new("cmd-9", LastTab, None),
+            KeyBinding::new("alt-s", ToggleSpaces, None),
+            KeyBinding::new("escape", ToggleSpaces, Some("Spaces")),
+            KeyBinding::new("cmd-l", FocusAddress, None),
+            KeyBinding::new("cmd-f", FindInPage, None),
+            KeyBinding::new("cmd-g", FindNext, None),
+            KeyBinding::new("cmd-shift-g", FindPrevious, None),
+            KeyBinding::new("cmd-r", Reload, None),
+            KeyBinding::new("cmd-shift-r", Reload, None),
+            KeyBinding::new("f5", Reload, None),
+            KeyBinding::new("cmd-[", Back, None),
+            KeyBinding::new("cmd-]", Forward, None),
+            KeyBinding::new("cmd-d", Bookmark, None),
+            KeyBinding::new("cmd-=", ZoomIn, None),
+            KeyBinding::new("cmd-+", ZoomIn, None),
+            KeyBinding::new("cmd--", ZoomOut, None),
+            KeyBinding::new("cmd-0", ZoomReset, None),
+            KeyBinding::new("cmd-m", Minimize, None),
+            KeyBinding::new("cmd-shift-m", ToggleMemory, None),
+            KeyBinding::new("cmd-shift-b", ToggleBookmarks, None),
+            KeyBinding::new("cmd-k", OpenPalette, None),
+            KeyBinding::new("down", PaletteDown, Some("CommandPalette")),
+            KeyBinding::new("ctrl-n", PaletteDown, Some("CommandPalette")),
+            KeyBinding::new("up", PaletteUp, Some("CommandPalette")),
+            KeyBinding::new("ctrl-p", PaletteUp, Some("CommandPalette")),
+            KeyBinding::new("escape", PaletteClose, Some("CommandPalette")),
+            KeyBinding::new("cmd-h", Hide, None),
+            KeyBinding::new("cmd-q", Quit, None),
+        ];
+        assert_eq!(said(&bound(OperatingSystem::Mac, cx)), said(&before));
+    }
+
+    #[gpui::test]
+    fn windows_shortcuts_leave_the_keys_of_text_and_of_altgr_alone(cx: &mut TestAppContext) {
+        for binding in bound(OperatingSystem::Windows, cx) {
+            let [key] = binding.keystrokes() else {
+                panic!("{binding:?} has more than one key");
+            };
+            let (key, held) = (key.inner(), key.inner().modifiers);
+            assert!(!held.platform, "{key:?} is a key of Windows itself");
+            assert!(!(held.control && held.alt), "{key:?} types with AltGr");
+            let of_text =
+                held.control && matches!(key.key.as_str(), "a" | "c" | "v" | "x" | "z" | "y");
+            assert!(
+                !of_text || binding.predicate().is_some(),
+                "{key:?} is taken from the page"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn ctrl_opens_a_tab_on_windows_and_the_windows_key_does_not(cx: &mut TestAppContext) {
+        let keys = said(&bound(OperatingSystem::Windows, cx));
+        let opens = |key: &str| keys.contains(&format!("[\"{key}\"] browser::NewTab None"));
+        assert!(opens("ctrl-t") && !opens("cmd-t"), "{keys:#?}");
+    }
 
     /// A root that records the view-toggle actions it receives, so a test can
     /// check a keystroke reaches the handler the way the shell wires it up.
@@ -280,8 +398,8 @@ mod binding_tests {
         });
         cx.run_until_parked();
 
-        cx.simulate_keystrokes("cmd-shift-m");
-        cx.simulate_keystrokes("cmd-shift-b");
+        cx.simulate_keystrokes("secondary-shift-m");
+        cx.simulate_keystrokes("secondary-shift-b");
         cx.run_until_parked();
 
         probe.read_with(cx, |probe, _| {
@@ -357,7 +475,7 @@ mod binding_tests {
             cx.notify();
         });
         cx.run_until_parked();
-        cx.simulate_keystrokes("cmd-shift-b");
+        cx.simulate_keystrokes("secondary-shift-b");
         cx.run_until_parked();
         shell.read_with(cx, |shell, _| shell.bookmarks)
     }

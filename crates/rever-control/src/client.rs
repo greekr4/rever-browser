@@ -1,10 +1,14 @@
 //! Blocking control socket client shared by the app and revb.
 
 use std::io::{self, BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+
+#[cfg(windows)]
+use crate::pipe::PipeStream as UnixStream;
 
 /// A tool may wait on the page (a navigation, a promise) for minutes.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(600);

@@ -1996,7 +1996,7 @@ mod tests {
         click(cx, "wsr-add-step");
         click(cx, "wsr-format");
         click(cx, "wsr-draft");
-        cx.simulate_keystrokes("cmd-enter");
+        cx.simulate_keystrokes("secondary-enter");
         assert!(page.sent().is_empty());
         panel.read_with(cx, |panel, _| {
             assert!(panel.state.steps().is_empty());
@@ -2015,7 +2015,7 @@ mod tests {
         cx.simulate_input("b");
         assert!(page.sent().is_empty());
         assert_eq!(draft(&panel, cx), "a\nb");
-        cx.simulate_keystrokes("cmd-enter");
+        cx.simulate_keystrokes("secondary-enter");
         cx.simulate_keystrokes("ctrl-enter");
         let sent = page.sent();
         assert_eq!(sent.len(), 2);
@@ -2264,7 +2264,7 @@ mod tests {
         set_draft(&panel, cx, "now");
         click(cx, "wsr-add-step");
         click(cx, "wsr-step-delay-0");
-        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_keystrokes("secondary-a");
         cx.simulate_input("0");
         panel.read_with(cx, |panel, _| {
             assert_eq!(panel.state.steps()[0].delay_ms, 0.0)
@@ -2274,7 +2274,7 @@ mod tests {
         assert_eq!(page.sent().len(), 1);
 
         click(cx, "wsr-step-delay-0");
-        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_keystrokes("secondary-a");
         cx.simulate_input("2.5e2");
         panel.read_with(cx, |panel, _| {
             assert_eq!(panel.state.steps()[0].delay_ms, 250.0)
@@ -2294,7 +2294,7 @@ mod tests {
             click(cx, "wsr-add-step");
         }
         click(cx, "wsr-step-delay-1");
-        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_keystrokes("secondary-a");
         cx.simulate_input("7");
         click(cx, "wsr-step-remove-0");
         panel.read_with(cx, |panel, cx| {

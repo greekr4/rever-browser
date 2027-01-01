@@ -14,6 +14,8 @@ gpui = "0.3.0"
 # does not need the Metal toolchain that Xcode downloads on its own.
 # font-kit: without it the macOS backend draws no text.
 gpui_platform_macos = { version = "0.3.0", features = ["runtime_shaders", "font-kit"] }
+# The Windows backend, for the preview build of .github/workflows/windows-preview.yml.
+gpui_platform_windows = "0.3.0"
 
 # Patched crates; scripts/apply-rust-patches.sh recreates vendor/ from patches/.
 [patch.crates-io]

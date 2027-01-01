@@ -1,6 +1,6 @@
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/rendering_context.rs b/rendering_context.rs
 --- a/rendering_context.rs	2006-07-24 10:21:28
-+++ b/rendering_context.rs	2026-12-12 13:47:58
++++ b/rendering_context.rs	2027-01-01 18:07:17
 @@ -19,7 +19,7 @@
  use log::{debug, trace, warn};
  use raw_window_handle::{DisplayHandle, WindowHandle};
@@ -19,7 +19,40 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      surfman_rendering_info: SurfmanRenderingContext,
      swap_chain: SwapChain<Device>,
  }
-@@ -336,10 +338,75 @@
+@@ -324,8 +326,31 @@
+ 
+         let connection = Connection::new()?;
+         let adapter = connection.create_software_adapter()?;
++        Self::with_adapter(&connection, &adapter, size, refresh_driver)
++    }
++
++    /// rever patch: [`Self::new_with_refresh_driver`] on the graphics card that needs the
++    /// least power, which is the one in the processor where a computer has two. Some failures
++    /// of a driver are a failed assertion in surfman and not an error.
++    #[cfg(target_os = "windows")]
++    pub fn new_on_the_graphics_card(
++        size: PhysicalSize<u32>,
++        refresh_driver: Rc<dyn RefreshDriver>,
++    ) -> Result<Self, Error> {
++        let connection = Connection::new()?;
++        let adapter = connection.create_low_power_adapter()?;
++        Self::with_adapter(&connection, &adapter, size, Some(refresh_driver))
++    }
++
++    /// rever patch: the rest of [`Self::new_with_optional_refresh_driver`], for any adapter.
++    fn with_adapter(
++        connection: &Connection,
++        adapter: &Adapter,
++        size: PhysicalSize<u32>,
++        refresh_driver: Option<Rc<dyn RefreshDriver>>,
++    ) -> Result<Self, Error> {
+         let surfman_rendering_info =
+-            SurfmanRenderingContext::new(&connection, &adapter, refresh_driver)?;
++            SurfmanRenderingContext::new(connection, adapter, refresh_driver)?;
+ 
+         let surfman_size = Size2D::new(size.width as i32, size.height as i32);
+         let surface =
+@@ -336,10 +361,75 @@
          let swap_chain = surfman_rendering_info.create_attached_swap_chain()?;
          Ok(SoftwareRenderingContext {
              size: Cell::new(size),
@@ -95,7 +128,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  }
  
  impl Drop for SoftwareRenderingContext {
-@@ -374,6 +441,10 @@
+@@ -374,6 +464,10 @@
          }
  
          self.size.set(size);

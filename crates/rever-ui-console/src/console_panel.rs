@@ -893,7 +893,7 @@ mod tests {
         assert_eq!(t.input(), "b");
         t.cx.simulate_keystrokes("alt-up");
         assert_eq!(t.input(), "a");
-        t.cx.simulate_keystrokes("cmd-down");
+        t.cx.simulate_keystrokes("secondary-down");
         assert_eq!(t.input(), "b");
         t.cx.simulate_keystrokes("ctrl-down");
         assert_eq!(t.input(), "");
@@ -944,7 +944,7 @@ mod tests {
     fn enter_with_any_modifier_but_shift_also_runs(cx: &mut TestAppContext) {
         let mut t = open(cx);
         t.cx.simulate_input("a");
-        t.cx.simulate_keystrokes("cmd-enter");
+        t.cx.simulate_keystrokes("secondary-enter");
         t.cx.simulate_input("b");
         t.cx.simulate_keystrokes("ctrl-enter");
         t.cx.simulate_input("c");

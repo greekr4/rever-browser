@@ -1141,8 +1141,51 @@ fn page_context(
         static PACER: FramePacer = FramePacer::start(FRAME_INTERVAL, SLOW_FRAME_INTERVAL);
     }
     let frames = Rc::new(PACER.with(FramePacer::page));
-    SoftwareRenderingContext::new_with_refresh_driver(size, frames.clone())
+    #[cfg(windows)]
+    let on_the_card = {
+        let frames = frames.clone();
+        on_the_graphics_card(|| {
+            SoftwareRenderingContext::new_on_the_graphics_card(size, frames).inspect(say_what_draws)
+        })
+    };
+    #[cfg(not(windows))]
+    let on_the_card = None;
+    on_the_card
+        .map_or_else(
+            || SoftwareRenderingContext::new_with_refresh_driver(size, frames.clone()),
+            Ok,
+        )
         .map(|context| (context, frames))
+}
+
+/// What `draw` made on the graphics card, or `None` where that failed: then the processor
+/// draws, and every later page too, for the card is not asked again. What draws the pages
+/// answers some failures of a driver with a failed assertion instead of an error.
+#[cfg(any(windows, test))]
+fn on_the_graphics_card<T, E: std::fmt::Debug>(draw: impl FnOnce() -> Result<T, E>) -> Option<T> {
+    thread_local!(static CANNOT: Cell<bool> = const { Cell::new(false) });
+    if CANNOT.get() {
+        return None;
+    }
+    let why = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(draw)) {
+        Ok(Ok(made)) => return Some(made),
+        Ok(Err(error)) => format!("{error:?}"),
+        Err(_) => "a failed assertion".to_owned(),
+    };
+    eprintln!("[rever] the graphics card cannot draw pages ({why}), so the processor does");
+    CANNOT.set(true);
+    None
+}
+
+/// Writes the graphics card into the log. A computer without one still names one, which is the
+/// processor: "Microsoft Basic Render Driver".
+#[cfg(windows)]
+fn say_what_draws(context: &SoftwareRenderingContext) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        let name = context.gleam_gl_api().get_string(gleam::gl::RENDERER);
+        eprintln!("[rever] pages are drawn by {name}");
+    });
 }
 
 #[derive(Clone)]
@@ -1353,7 +1396,10 @@ impl LoginCopies {
 impl Drop for LoginCopies {
     fn drop(&mut self) {
         for (file, copy) in login_files(&self.profile_dir) {
-            let on_disk = || std::fs::File::open(&file).and_then(|file| file.sync_all());
+            // Windows flushes only what is open for writing.
+            let mut open = std::fs::OpenOptions::new();
+            open.read(true).write(cfg!(windows));
+            let on_disk = || open.open(&file).and_then(|file| file.sync_all());
             if is_whole(&file) && on_disk().is_ok() {
                 let _ = std::fs::remove_file(copy);
                 if file.ends_with(COOKIE_JAR) {
@@ -1993,13 +2039,18 @@ impl Engine {
         let gl = page.context.gleam_gl_api();
         // Servo's own readback does this for an OSMesa bug; kept to read the same way.
         gl.bind_vertex_array(0);
+        // OpenGL ES, which ANGLE speaks on Windows, has no packed type for the same four bytes.
+        let four_bytes = match gl.get_type() {
+            gleam::gl::GlType::Gl => gleam::gl::UNSIGNED_INT_8_8_8_8_REV,
+            gleam::gl::GlType::Gles => gleam::gl::UNSIGNED_BYTE,
+        };
         let mut pixels = gl.read_pixels(
             0,
             0,
             size.width as i32,
             size.height as i32,
             gleam::gl::BGRA,
-            gleam::gl::UNSIGNED_INT_8_8_8_8_REV,
+            four_bytes,
         );
         page.context.present();
         flip_rows(&mut pixels, size.width as usize * 4);
@@ -2524,6 +2575,17 @@ pub(crate) mod tests {
     use rever_core::traffic::StoredRequest;
 
     use super::*;
+
+    #[test]
+    fn pages_are_drawn_by_the_processor_once_the_graphics_card_failed() {
+        let draws: fn() -> Result<u8, String> = || Ok(1);
+        let fails: [fn() -> Result<u8, String>; 2] = [|| Err("no".to_owned()), || panic!("no")];
+        for fails in fails {
+            // A thread remembers what failed, so each has its own.
+            let drawn = std::thread::spawn(move || [draws, fails, draws].map(on_the_graphics_card));
+            assert_eq!(drawn.join().ok(), Some([Some(1), None, None]));
+        }
+    }
 
     #[test]
     fn flips_upside_down_frame_row_by_row() {

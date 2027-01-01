@@ -13,7 +13,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rever_agent::agent_env::agent_env;
@@ -23,6 +23,7 @@ use rever_agent::claude_cli_protocol::{
     claude_cli_scan_args, claude_cli_text_args, control_request, error_response, permission_denied,
     permission_response, to_permission_request, translate, turn_outcome, usage_of, user_message,
 };
+use rever_agent::start::{Started, start};
 use rever_chat_core::acp_permission::RequestPermissionResponse;
 use rever_chat_core::format_error::unfinished;
 use rever_chat_core::provider_notice::{Refusal, refusal_of};
@@ -282,7 +283,7 @@ impl ChatAgent for AgentSession {
 }
 
 pub struct AgentSession {
-    child: Child,
+    child: Started,
     stdin: ChildStdin,
     inbox: Arc<Mutex<Vec<Value>>>,
     state: TranslateState,
@@ -387,7 +388,8 @@ pub(crate) fn prepend_revb_path(cmd: &mut Command) {
     let dir = std::env::var_os("REVER_REVB_DIR")
         .map(PathBuf::from)
         .or_else(|| std::env::current_exe().ok()?.parent().map(Path::to_owned));
-    if let Some(dir) = dir.filter(|dir| dir.join("revb").is_file()) {
+    let revb = format!("revb{}", std::env::consts::EXE_SUFFIX);
+    if let Some(dir) = dir.filter(|dir| dir.join(&revb).is_file()) {
         prepend_to_path(cmd, &dir);
     } else {
         eprintln!("[agent] revb not found beside rever. Build revb or set REVER_REVB_DIR.");
@@ -433,7 +435,7 @@ fn cli_command(program: &str, cwd: &Path, args: &[String], env: &[(&str, String)
 
 /// `REVER_CLAUDE_CLI` wins; otherwise the `claude` that the guide and the picker show as
 /// ready. An `env` with a PATH of its own names the place to look first.
-fn spawn_cli(cwd: &Path, args: &[String], env: &[(&str, String)]) -> Result<Child, String> {
+fn spawn_cli(cwd: &Path, args: &[String], env: &[(&str, String)]) -> Result<Started, String> {
     let program = match std::env::var("REVER_CLAUDE_CLI") {
         Ok(path) if !path.is_empty() => Some(path),
         _ => match env.iter().find(|(key, _)| *key == "PATH") {
@@ -443,8 +445,7 @@ fn spawn_cli(cwd: &Path, args: &[String], env: &[(&str, String)]) -> Result<Chil
     };
     let failed = |why: String| format!("Claude Code CLI could not be started ({why})");
     let program = program.ok_or_else(|| failed("claude was not found".to_owned()))?;
-    cli_command(&program, cwd, args, env)
-        .spawn()
+    start(&mut cli_command(&program, cwd, args, env))
         .map_err(|error| failed(format!("{program}: {error}")))
 }
 
@@ -836,11 +837,9 @@ mod tests {
 
     /// A session whose CLI is `cat`: what the session writes comes back as a line.
     fn echo_session(no_tools: bool) -> (AgentSession, BufReader<std::process::ChildStdout>) {
-        let mut child = Command::new("cat")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("cat");
+        let mut cat = Command::new("cat");
+        cat.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = start(&mut cat).expect("cat");
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let session = AgentSession {

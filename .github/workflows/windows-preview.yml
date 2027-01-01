@@ -1,0 +1,606 @@
+name: Windows preview
+
+# An experiment: the first build of Rever for Windows, a picture of its window with a page
+# in it, and a zip to try. Not a release. Runs on the branch `windows-preview` only.
+on:
+  push:
+    branches: [windows-preview]
+
+permissions:
+  contents: read
+
+# A new push cancels the run it replaces.
+concurrency:
+  group: windows-preview
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_TERM_COLOR: never
+  # As Servo builds itself on Windows: clang for C and C++, LLVM's linker.
+  CC_x86_64_pc_windows_msvc: clang-cl.exe
+  CXX_x86_64_pc_windows_msvc: clang-cl.exe
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: lld-link.exe
+  # A main thread has 1 MB of stack on Windows and 8 MB on macOS.
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C link-arg=/STACK:8388608
+  # The AVIF decoder goes into the program: see the step that builds it.
+  SYSTEM_DEPS_DAV1D_LINK: static
+  PYTHONUTF8: 1
+
+jobs:
+  build:
+    name: ${{ matrix.what }}
+    runs-on: windows-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [tests, check, app]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep line endings as they are
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+      - uses: actions/checkout@v7
+
+      - name: Free space at the start, and the folder for the build
+        run: |
+          df -h
+          room() { df -P -k "$1" 2>/dev/null | awk 'END { print $4 + 0 }'; }
+          drive=C; [ "$(room /d)" -gt "$(room /c)" ] && drive=D
+          echo "CARGO_TARGET_DIR=$drive:\\t" >> "$GITHUB_ENV"
+          echo "building on $drive:"
+
+      - name: Visual Studio's compilers and its LLVM
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $before = $env:PATH -split ';'
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+            $name, $value = $_ -split '=', 2
+            if ($name -eq 'PATH') {
+              $new = $value -split ';' | Where-Object { $_ -and $before -notcontains $_ }
+              [array]::Reverse($new)
+              $new | Out-File $env:GITHUB_PATH -Append
+            } elseif ($value -and $value -ne [Environment]::GetEnvironmentVariable($name)) {
+              "$name=$value" | Out-File $env:GITHUB_ENV -Append
+            }
+          }
+          $llvm = "$vs\VC\Tools\Llvm\x64\bin"
+          if (-not (Test-Path "$llvm\libclang.dll")) { $llvm = 'C:\Program Files\LLVM\bin' }
+          $llvm | Out-File $env:GITHUB_PATH -Append
+          "LIBCLANG_PATH=$llvm" | Out-File $env:GITHUB_ENV -Append
+
+      - name: Tools
+        run: |
+          choco install nasm pkgconfiglite -y --no-progress | tail -n 5
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          pip install --quiet meson
+          # Git brings a `link` of its own, which meson would take for the linker.
+          rm -f /usr/bin/link.exe
+
+      - name: Versions
+        run: |
+          rustup toolchain install
+          rustc -vV; clang-cl --version; lld-link --version; cl 2>&1 | head -n 1 || true
+          nasm -v; meson --version; ninja --version; pkg-config --version; python --version
+          echo "$LIBCLANG_PATH"
+
+      # Windows has no copy of it, and dav1d-sys goes on without a word when its own build fails.
+      - name: dav1d, the AVIF decoder
+        if: matrix.what != 'tests'
+        run: |
+          git clone --quiet --depth 1 -b 1.5.0 https://code.videolan.org/videolan/dav1d.git /d/dav1d-source
+          cd /d/dav1d-source
+          # A tag can be moved. This is the commit it stood for.
+          [ "$(git rev-parse HEAD)" = 32cf02af50f32af108a3b281c452788dccdac648 ] || { echo 'not the dav1d we know'; exit 1; }
+          CC=clang-cl meson setup build -Ddefault_library=static -Denable_tools=false -Denable_tests=false --prefix 'D:/dav1d'
+          meson install -C build
+          ls /d/dav1d/lib
+          echo 'PKG_CONFIG_PATH=D:/dav1d/lib/pkgconfig' >> "$GITHUB_ENV"
+          PKG_CONFIG_PATH=D:/dav1d/lib/pkgconfig pkg-config --static --libs dav1d
+
+      - name: Cache of earlier runs
+        id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ env.CARGO_TARGET_DIR }}
+            vendor
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: ${{ matrix.what }}-${{ hashFiles('patches/**') }}-${{ github.run_id }}
+          restore-keys: ${{ matrix.what }}-${{ hashFiles('patches/**') }}-
+
+      # Not again over a cached copy: cargo goes by the age of the files.
+      - name: Patched crates
+        if: steps.cache.outputs.cache-matched-key == ''
+        run: |
+          PATH="/usr/bin/core_perl:$PATH" sh scripts/apply-rust-patches.sh
+
+      - name: Build
+        id: build
+        run: |
+          set -o pipefail
+          start=$SECONDS
+          case '${{ matrix.what }}' in
+            # Everything without Servo, which builds in minutes. The import of cookies is off
+            # on Windows, and its tests need the program `sqlite3`.
+            tests) args=(test --workspace --exclude rever --exclude scan-bench --exclude scan-sites --exclude port-harness --exclude rever-cookie-import --no-fail-fast) ;;
+            check) args=(check -p rever -p revb --release --keep-going) ;;
+            app) args=(build -p rever -p revb --release --keep-going) ;;
+          esac
+          code=0
+          cargo "${args[@]}" --locked 2>&1 | grep -v '\.\.\. ok$' | tee build.log || code=$?
+          echo "took $(((SECONDS - start) / 60)) minutes, exit code $code"
+          grep -A 12 -E '^error' build.log > errors.log || true
+          exit $code
+
+      - name: The folder of the program
+        if: matrix.what == 'app'
+        shell: pwsh
+        run: |
+          $release = "$env:CARGO_TARGET_DIR\release"
+          # Not `Rever`: pages save their downloads into a folder of that name.
+          $app = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\pack\Rever Browser"
+          Copy-Item "$release\rever.exe", "$release\revb.exe", LICENSE, NOTICE, THIRD_PARTY_LICENSES.html $app
+          # ANGLE, which draws the pages.
+          $angle = Get-ChildItem "$release\build" -Recurse -Filter libEGL.dll | Sort-Object LastWriteTime | Select-Object -Last 1
+          Copy-Item $angle.FullName, "$($angle.DirectoryName)\libGLESv2.dll" $app
+          # The C++ runtime is not on every PC. What the files ask for and Windows has not goes along.
+          $runtime = Get-ChildItem "$env:VCToolsRedistDir\x64\Microsoft.VC*.CRT\*.dll"
+          $seen = @{}
+          $todo = [Collections.Queue]@(Get-ChildItem $app -Include *.exe, *.dll -Recurse)
+          while ($todo.Count) {
+            $file = $todo.Dequeue()
+            foreach ($line in dumpbin /nologo /dependents $file.FullName) {
+              if ($line -notmatch '^\s+(\S+\.dll)$' -or $seen[$Matches[1]]) { continue }
+              $name = $Matches[1]; $seen[$name] = $true
+              if (Test-Path "$app\$name") { continue }
+              $own = $runtime | Where-Object Name -eq $name
+              if ($own) { $todo.Enqueue((Copy-Item $own.FullName $app -PassThru)) }
+              elseif ($name -notlike 'api-ms-win-*' -and -not (Test-Path "$env:SystemRoot\System32\$name")) { throw "$name is nowhere" }
+            }
+          }
+          Get-ChildItem $app | Format-Table Name, Length
+          Compress-Archive $app "$env:RUNNER_TEMP\rever-windows-preview.zip" -Force
+          '{0:N0} bytes in the zip' -f (Get-Item "$env:RUNNER_TEMP\rever-windows-preview.zip").Length
+
+      - name: A page of our own
+        if: matrix.what == 'app'
+        run: |
+          mkdir -p "$RUNNER_TEMP/page" && cd "$RUNNER_TEMP/page"
+          # Left half red, right half blue: swapped colors show at once.
+          python - <<'PY'
+          import struct, zlib
+          row = b'\0' + b'\xff\0\0' * 80 + b'\0\0\xff' * 80
+          part = lambda kind, data: struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+          png = b'\x89PNG\r\n\x1a\n' + part(b'IHDR', struct.pack('>IIBBBBB', 160, 90, 8, 2, 0, 0, 0))
+          open('picture.png', 'wb').write(png + part(b'IDAT', zlib.compress(row * 90)) + part(b'IEND', b''))
+          PY
+          cat > index.html <<'PAGE'
+          <!doctype html><meta charset="utf-8"><title>Rever on Windows</title>
+          <style>body{font:18px sans-serif;margin:32px;color:#222;background:#fff}button{font-size:18px;padding:8px 16px}</style>
+          <h1>Rever on Windows</h1>
+          <p>The quick brown fox jumps over the lazy dog. 0123456789</p>
+          <p lang="ko">&#50952;&#46020;&#50864;&#50640;&#49436; &#50676;&#47536; &#54168;&#51060;&#51648;&#51077;&#45768;&#45796;. &#45796;&#46988;&#51536; &#54732; &#52423;&#48148;&#53300;&#50640; &#53440;&#44256;&#54028;.</p>
+          <p>The picture, left red and right blue: <img src="picture.png" width="160" height="90" alt=""></p>
+          <p>The canvas, red, green and blue: <canvas id="c" width="240" height="90"></canvas></p>
+          <p><button onclick="this.textContent='Pressed'">A button</button> <span id="js">no script</span></p>
+          <script>
+          const g = document.getElementById('c').getContext('2d');
+          ['#f00', '#0a0', '#00f'].forEach((color, i) => { g.fillStyle = color; g.fillRect(i * 80, 0, 80, 90); });
+          g.fillStyle = '#fff'; g.font = '20px sans-serif'; g.fillText('canvas text', 60, 52);
+          document.cookie = 'kept=yes; max-age=86400';
+          document.getElementById('js').textContent = 'script ran, ' + innerWidth + ' x ' + innerHeight + ' at ' + devicePixelRatio;
+          </script>
+          PAGE
+          # It tells the server what its field holds and which keys reach it with Ctrl.
+          cat > keys.html <<'PAGE'
+          <!doctype html><meta charset="utf-8"><title>Keys</title>
+          <style>textarea{position:fixed;inset:0;width:100%;height:100%;font-size:40px}</style>
+          <textarea id="field"></textarea>
+          <script>
+          const say = text => fetch('/said?' + text.replaceAll(' ', '_'));
+          field.oninput = () => say('field ' + field.value);
+          addEventListener('keydown', e => {
+            if (e.ctrlKey && e.key.length === 1) say('ctrl ' + e.key + (e.metaKey ? ' meta' : '') + (e.altKey ? ' alt' : ''));
+          });
+          </script>
+          PAGE
+
+      - name: Start it from the unpacked zip and take a picture of its window
+        id: window
+        if: matrix.what == 'app'
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $out = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\proof"
+          Start-Transcript "$out\run.log"
+          . .github/windows/window.ps1
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          Get-CimInstance Win32_VideoController | Format-List Name, DriverVersion, CurrentHorizontalResolution, CurrentVerticalResolution
+          Expand-Archive "$env:RUNNER_TEMP\rever-windows-preview.zip" "$env:RUNNER_TEMP\empty"
+          $folder = "$env:RUNNER_TEMP\empty\Rever Browser"
+          $server = Start-Process python -ArgumentList '-m', 'http.server', '8123', '--bind', '127.0.0.1', '--directory', "$env:RUNNER_TEMP\page" -RedirectStandardError "$out\server.log" -PassThru
+          # Nothing of the build machine: only what Windows has and what lies beside the program.
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $env:REVER_USER_DATA_DIR = "$env:RUNNER_TEMP\rever-data"
+          $env:RUST_BACKTRACE = '1'
+          $rever = Start-Process "$folder\rever.exe" -ArgumentList 'http://127.0.0.1:8123/' -WorkingDirectory $folder -PassThru
+          $null = $rever.Handle
+          foreach ($at in 15, 60) {
+            $left = $at - ((Get-Date) - $rever.StartTime).TotalSeconds
+            if ($left -gt 0) { Start-Sleep $left }
+            if ($rever.HasExited) { break }
+            Shoot "window-$($at)s"
+          }
+          $alive = -not $rever.HasExited
+          if ($alive) {
+            "alive after $([int]((Get-Date) - $rever.StartTime).TotalSeconds) seconds"
+            $rever.Modules | Where-Object { $_.FileName -notlike "$env:SystemRoot\*" -or $_.ModuleName -match 'd3d|warp|opengl|vcruntime|msvcp' } | Format-Table ModuleName, FileName
+            $null = $rever.CloseMainWindow()
+            if ($rever.WaitForExit(20000)) { "closed by its window, exit code $($rever.ExitCode)" } else { 'did not close in 20 seconds, ended'; $rever.Kill() }
+          } else {
+            "ended by itself, exit code $('0x{0:X8}' -f $rever.ExitCode)"
+          }
+          Stop-Process $server.Id
+          # Who can read what Rever writes. On D: everybody may read, unless Rever closes its folder.
+          icacls $env:RUNNER_TEMP | Out-Host
+          icacls $env:REVER_USER_DATA_DIR | Out-Host
+          Get-ChildItem $env:REVER_USER_DATA_DIR -Recurse -File | Select-Object -First 30 | ForEach-Object { $_.FullName }
+          Get-ChildItem $env:REVER_USER_DATA_DIR -Recurse -Filter cookie_jar.json | ForEach-Object {
+            icacls $_.FullName | Out-Host
+            "the page's cookie is in the file: $(Select-String -Quiet kept $_.FullName)"
+          }
+          foreach ($log in "$out\server.log", "$env:REVER_USER_DATA_DIR\rever.log") { "--- $log"; Get-Content $log -Tail 200 }
+          Stop-Transcript
+          if (-not $alive) { exit 1 }
+
+      - name: Press its keys
+        if: ${{ !cancelled() && steps.window.outcome == 'success' }}
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $out = "$env:RUNNER_TEMP\proof"
+          Start-Transcript "$out\keys.log"
+          . .github/windows/window.ps1
+          $folder = "$env:RUNNER_TEMP\empty\Rever Browser"
+          $server = Start-Process python -ArgumentList '-m', 'http.server', '8123', '--bind', '127.0.0.1', '--directory', "$env:RUNNER_TEMP\page" -RedirectStandardError "$out\keys-server.log" -PassThru
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          # Without a folder of its own: the usual one.
+          $env:REVER_USER_DATA_DIR = ''
+          $data = "$env:LOCALAPPDATA\rever-browser"
+          # The first start makes that folder. Its guide would lie over the page of the second.
+          $rever = Start-Process "$folder\rever.exe" -WorkingDirectory $folder -PassThru
+          $null = $rever.Handle
+          Wait-Window 60
+          $null = $rever.CloseMainWindow()
+          if (-not $rever.WaitForExit(20000)) { throw 'the first start did not close' }
+          '{"rev:agent-onboarded":"skipped","rev:browser-import-offered":"1"}' | Set-Content "$data\rust-ui-storage.json"
+          $rever = Start-Process "$folder\rever.exe" -ArgumentList 'http://127.0.0.1:8123/keys.html' -WorkingDirectory $folder -PassThru
+          $null = $rever.Handle
+          Wait-Window 60
+          $ctrl = 0x11; $alt = 0x12; $altgr = 0xA5
+          function Count-Tabs { @(& "$folder\revb.exe" --no-launch call browser_tabs '{"action":"list"}' | Where-Object { $_ -match '^\d+ [* ] t\d+ ' }).Count }
+          $tabs = Count-Tabs
+          Click-Middle
+          Type-Text 'abc'
+          Press $ctrl, 0x41; Press $ctrl, 0x43
+          $copied = Get-Clipboard
+          "copied from the page: '$copied'"
+          Set-Clipboard 'pasted'
+          Press $ctrl, 0x56
+          Press $ctrl, 0x5A
+          # The German keyboard: AltGr with Q and E, and the dead key ^ before an E.
+          $german = [Win.Api]::LoadKeyboardLayout('00000407', 1)
+          $null = [Win.Api]::PostMessage((Get-Window), 0x50, 0, $german)
+          Start-Sleep 1
+          Press $ctrl, $altgr, 0x51
+          Press $ctrl, $altgr, 0x45
+          Press @(0xDC); Type-Text 'e'; Type-Text 'e'
+          Shoot 'keys-page'
+          # From the field of the page, which says so when it gets a letter of these.
+          Press $ctrl, 0x4B
+          Type-Text 'jwt'
+          Press $ctrl, 0x41; Press $ctrl, 0x43
+          $palette = Get-Clipboard
+          "copied from the palette: '$palette'"
+          Shoot 'keys-palette'
+          Press @(0x1B)
+          Click-Middle
+          Press $ctrl, 0x4C
+          Type-Text 'address'
+          Press $ctrl, $altgr, 0x51
+          Press $ctrl, 0x41; Press $ctrl, 0x43
+          $address = Get-Clipboard
+          "copied from the address field: '$address'"
+          Press $ctrl, 0x54
+          Start-Sleep 2
+          $more = Count-Tabs
+          Press $ctrl, 0x57
+          Start-Sleep 2
+          $less = Count-Tabs
+          "tabs: $tabs, $more after Ctrl+T, $less after Ctrl+W"
+          Press $alt, 0x73
+          if ($rever.WaitForExit(20000)) { "Alt+F4 closed it, exit code $($rever.ExitCode)" } else { 'Alt+F4 did not close it'; $rever.Kill() }
+          Stop-Process $server.Id
+          icacls $data | Out-Host
+          foreach ($log in "$out\keys-server.log", "$data\rever.log") { "--- $log"; Get-Content $log -Tail 200 }
+          Stop-Transcript
+          $said = Get-Content "$out\keys-server.log" -Raw
+          $wrong = @(
+            if ($copied -cne 'abc') { 'Ctrl+A or Ctrl+C in the page' }
+            if ($said -notmatch 'field_pasted ') { 'Ctrl+V' }
+            if ($said -notmatch 'field_pasted@%E2%82%AC ') { 'AltGr' }
+            if ($said -notmatch 'field_pasted@%E2%82%AC%C3%AAe ') { 'the dead key' }
+            if ($palette -cne 'jwt') { 'Ctrl+K' }
+            if ($address -cne 'address@') { 'Ctrl+L, or AltGr in the address field' }
+            if ($said -match 'field_\S*(j|ad)') { 'a key for Rever that the page got' }
+            if ($tabs -lt 1 -or $more -ne $tabs + 1) { 'Ctrl+T' }
+            if ($less -ne $tabs) { 'Ctrl+W' }
+          )
+          if ($wrong) { throw "these do not work: $($wrong -join ' | ')" }
+
+      - name: Addresses of files, and a data folder that others can open
+        if: ${{ !cancelled() && steps.window.outcome == 'success' }}
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $out = "$env:RUNNER_TEMP\proof"
+          Start-Transcript "$out\files.log"
+          . .github/windows/window.ps1
+          $folder = "$env:RUNNER_TEMP\empty\Rever Browser"
+          $page = "$env:RUNNER_TEMP\page"
+          Copy-Item .github/windows/files.html $page
+          $server = Start-Process python -ArgumentList '.github/windows/serve.py', "`"$page`"" -RedirectStandardError "$out\files-server.log" -PassThru
+          # A share of this computer. To open a file in it is to sign in there, as at a stranger's.
+          $shared = New-Item -ItemType Directory "$env:RUNNER_TEMP\shared"
+          foreach ($name in 'picture.png', 'back.png') { Copy-Item "$page\picture.png" "$shared\$name" }
+          Copy-Item "$env:SystemRoot\Fonts\arial.ttf" "$shared\font.ttf"
+          Set-Content "$shared\page.html" '<!doctype html><title>A page of a share</title><p>shared'
+          Set-Content "$shared\style.css" 'p { color: red }'
+          Set-Content "$shared\script.js" 'say("loaded_script")'
+          Set-Content "$shared\note.txt" 'shared'
+          Start-Service LanmanServer
+          $null = New-SmbShare -Name proof -Path $shared -ReadAccess "$env:USERDOMAIN\$env:USERNAME"
+          # Windows then notes each time that somebody comes to a share.
+          auditpol /set /subcategory:'File Share' /success:enable | Out-Host
+          $start = Get-Date
+          function Count-Visits {
+            Start-Sleep 3
+            $visits = Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 5140; StartTime = $start } -ErrorAction SilentlyContinue
+            @($visits | Where-Object { $_.Message -like '*\proof*' }).Count
+          }
+          "visits at the start: $(Count-Visits)"
+          $skipped = '{"rev:agent-onboarded":"skipped","rev:browser-import-offered":"1"}'
+          function Start-Rever($data, $address) {
+            $env:REVER_USER_DATA_DIR = $data
+            $script:rever = Start-Process "$folder\rever.exe" -ArgumentList $address -WorkingDirectory $folder -PassThru
+            $null = $rever.Handle
+            Wait-Window 60
+          }
+          function Revb { "> revb $args"; & "$folder\revb.exe" --no-launch @args 2>&1 | Out-String }
+
+          # Its lock says that it is a folder of Rever, so Rever closes it to others.
+          $null = New-Item -ItemType Directory "$env:RUNNER_TEMP\files-data"
+          $null = New-Item "$env:RUNNER_TEMP\files-data\rever-instance.lock"
+          $skipped | Set-Content "$env:RUNNER_TEMP\files-data\rust-ui-storage.json"
+          Start-Rever "$env:RUNNER_TEMP\files-data" 'http://127.0.0.1:8123/files.html'
+          Start-Sleep 5
+          Shoot 'files-page'
+          "visits after the page: $(Count-Visits)"
+          foreach ($address in 'file://127.0.0.1/proof/page.html', '\\127.0.0.1\proof\page.html') {
+            Revb call browser_navigate (@{ url = $address } | ConvertTo-Json -Compress)
+            Revb md $address
+          }
+          "visits after revb: $(Count-Visits)"
+          $null = $rever.CloseMainWindow()
+          $null = $rever.WaitForExit(20000)
+          Start-Rever "$env:RUNNER_TEMP\files-data" 'file://127.0.0.1/proof/page.html'
+          Shoot 'files-address'
+          "visits after an address: $(Count-Visits)"
+          $null = $rever.CloseMainWindow()
+          $null = $rever.WaitForExit(20000)
+          # A file of this computer still opens.
+          $own = ([uri]"$page\index.html").AbsoluteUri
+          Start-Rever "$env:RUNNER_TEMP\files-data" $own
+          Start-Sleep 3
+          Revb call browser_tabs '{"action":"list"}'
+          Shoot 'files-own'
+          $null = $rever.CloseMainWindow()
+          $null = $rever.WaitForExit(20000)
+          $null = Get-Content '\\127.0.0.1\proof\note.txt'
+          "visits after this shell looked: $(Count-Visits)"
+
+          '--- a data folder with files of somebody else, which every user can read'
+          $open = New-Item -ItemType Directory "$env:RUNNER_TEMP\open-data"
+          Set-Content "$open\holiday.txt" 'somebody else put it here'
+          $skipped | Set-Content "$open\rust-ui-storage.json"
+          Start-Rever $open.FullName 'http://127.0.0.1:8123/'
+          Shoot 'files-open-folder'
+          "an endpoint in it: $(Test-Path "$open\control-endpoint.json")"
+          $null = $rever.CloseMainWindow()
+          $null = $rever.WaitForExit(20000)
+          '--- rever.log'; Get-Content "$open\rever.log" -Tail 20
+          Stop-Process $server.Id
+          '--- what the page said'; Get-Content "$out\files-server.log"
+          Stop-Transcript
+          $log = Get-Content "$out\files.log" -Raw
+          $missing = @(
+            'visits at the start: 0'
+            'visits after the page: 0'
+            'visits after revb: 0'
+            'visits after an address: 0'
+            'said\?refused_plain'
+            'said\?refused_moved'
+            'said\?refused_fetch'
+            'file:///\S+index\.html Rever on Windows'
+            'visits after this shell looked: [1-9]'
+            'an endpoint in it: False'
+            'other users'
+          ) | Where-Object { $log -notmatch $_ }
+          if ($log -match 'said\?loaded_\w+') { $missing += "no $($Matches[0])" }
+          if ($missing) { throw "not in the log: $($missing -join ' | ')" }
+          exit 0
+
+      - name: Agents, inside and outside, without a model
+        if: ${{ !cancelled() && steps.window.outcome == 'success' }}
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $out = "$env:RUNNER_TEMP\proof"
+          Start-Transcript "$out\agents.log"
+          . .github/windows/window.ps1
+          $folder = "$env:RUNNER_TEMP\empty\Rever Browser"
+          $server = Start-Process python -ArgumentList '-m', 'http.server', '8123', '--bind', '127.0.0.1', '--directory', "$env:RUNNER_TEMP\page" -RedirectStandardError "$out\agents-server.log" -PassThru
+          $data = "$env:RUNNER_TEMP\agents-data"
+          $env:REVER_USER_DATA_DIR = $data
+          # Installed like npm does it, in a folder with a space in its name.
+          $npm = New-Item -ItemType Directory "$env:RUNNER_TEMP\npm global"
+          Copy-Item .github/windows/agent.js $npm
+          Set-Content "$npm\claude.cmd" "@ECHO off`r`nnode `"%~dp0agent.js`" %*"
+          Set-Content "$npm\claude" 'the file npm writes for other shells'
+          # For the programs of this user, as npm enters itself: Rever gets nothing from this shell.
+          [Environment]::SetEnvironmentVariable('Path', "$npm;" + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')
+          $env:ONLY_OF_THE_CALLER = 'yes'
+          function Revb { "> revb $args"; & "$folder\revb.exe" @args 2>&1 | Out-String; "exit code $LASTEXITCODE" }
+          function Find-Rever {
+            $script:rever = Get-Process -Id (Get-Content "$data\control-endpoint.json" | ConvertFrom-Json).pid
+            $null = $rever.Handle
+            "Rever runs from $($rever.Path)"
+          }
+          function Close-Rever {
+            $null = $rever.CloseMainWindow()
+            if ($rever.WaitForExit(20000)) { "closed, exit code $($rever.ExitCode)" } else { 'did not close'; $rever.Kill() }
+          }
+
+          '--- nothing runs, and revb starts it'
+          Revb md http://127.0.0.1:8123/
+          Find-Rever
+          Wait-Window 5
+          Shoot 'agents-first-start'
+          '--- another user of this computer'
+          $pipe = (Get-Content "$data\control-endpoint.json" | ConvertFrom-Json).socket -replace '^\\\\\.\\pipe\\'
+          $everybody = New-Object IO.Pipes.PipeSecurity
+          $everybody.AddAccessRule((New-Object IO.Pipes.PipeAccessRule 'Everyone', 'FullControl', 'Allow'))
+          $open = [IO.Pipes.NamedPipeServerStreamAcl]::Create('open-to-all', 'InOut', 1, 'Byte', 'Asynchronous', 0, 0, $everybody)
+          $password = ConvertTo-SecureString "aA1!$(New-Guid)" -AsPlainText -Force
+          $null = New-LocalUser someone -Password $password
+          Copy-Item .github/windows/other-user.ps1 C:\Users\Public
+          $other = @{
+            FilePath = 'powershell.exe'
+            Credential = New-Object PSCredential 'someone', $password
+            WorkingDirectory = 'C:\Users\Public'
+            ArgumentList = '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\Users\Public\other-user.ps1', 'open-to-all', $pipe, $data
+            RedirectStandardOutput = "$out\other-user.txt"
+          }
+          Start-Process @other -Wait
+          Get-Content "$out\other-user.txt"
+          Revb endpoint
+          Close-Rever
+          Revb --no-launch list
+
+          '--- an agent of the chat'
+          $settings = Get-Content "$data\rust-ui-storage.json" -ErrorAction SilentlyContinue | ConvertFrom-Json -AsHashtable
+          if (-not $settings) { $settings = @{} }
+          $settings['rever.chat.agent'] = 'claude-code'
+          $settings | ConvertTo-Json | Set-Content "$data\rust-ui-storage.json"
+          Revb call browser_navigate '{"url":"http://127.0.0.1:8123/"}'
+          Find-Rever
+          Wait-Window 5
+          Click-Chat
+          Type-Text 'hello'
+          Press @(0x0D)
+          $said = Join-Path $data 'agent-scratch\said.txt'
+          for ($i = 0; $i -lt 60 -and -not (Test-Path $said); $i++) { Start-Sleep 1 }
+          Start-Sleep 3
+          Shoot 'agents-chat'
+          Get-ChildItem $data -Recurse -Filter said.txt | Get-Content
+
+          '--- an agent outside of Rever'
+          Revb endpoint
+          Revb call browser_tabs '{"action":"list"}'
+          Revb call browser_evaluate '{"expression":"document.title"}'
+          Revb md http://127.0.0.1:8123/
+
+          '--- a second start shows the window that is there'
+          $second = Start-Process "$folder\rever.exe" -PassThru
+          $null = $second.Handle
+          if ($second.WaitForExit(20000)) { "it ended, exit code $($second.ExitCode)" } else { 'it did not end'; $second.Kill() }
+
+          '--- what is left after Rever'
+          "agents before: $(@(Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object CommandLine -like '*agent.js*').Count)"
+          Close-Rever
+          Start-Sleep 2
+          "agents after: $(@(Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object CommandLine -like '*agent.js*').Count)"
+          Revb --no-launch endpoint
+          Stop-Process $server.Id
+          Get-ChildItem $data | Format-Table Name, Length
+          '--- rever.log'; Get-Content "$data\rever.log" -Tail 100
+          Stop-Transcript
+          # What has to be in the log for this to be a proof.
+          $log = Get-Content "$out\agents.log" -Raw
+          $missing = @(
+            '(?s)nothing runs, and revb starts it.*?title: Rever on Windows.*?exit code 0.*?an agent of the chat'
+            'document\.title"\}''\s+Rever on Windows\s+exit code 0'
+            'bash \./nested\.sh\s+2\s'
+            'echo after timeout\s+3\s+after timeout'
+            'echo after script\s+2\s+after it\s+after script'
+            'cat late\.txt\s+4\s'
+            'cmd\.exe takes the revb of Rever'
+            '(?m)^nothing of the caller'
+            'browser_evaluate is not open to outside agents'
+            'open-to-all lets this user in'
+            'rever-\d+-\w+ does not: Access to the path is denied'
+            '(?s)nothing runs, and revb starts it.*?control-endpoint\.json cannot: Access is denied.*?cannot be listed.*?--- an agent of the chat'
+            'it ended, exit code 0'
+            'agents before: [1-9]'
+            'agents after: 0'
+          ) | Where-Object { $log -notmatch $_ }
+          if ($missing) { throw "not in the log: $($missing -join ' | ')" }
+          # And not the code of the last `revb`, which finds no Rever any more.
+          exit 0
+
+      - name: The picture and the log
+        if: always() && steps.window.outcome != 'skipped'
+        uses: actions/upload-artifact@v7
+        with:
+          name: window
+          path: |
+            ${{ runner.temp }}/proof/*.png
+            ${{ runner.temp }}/proof/run.log
+            ${{ runner.temp }}/proof/keys.log
+            ${{ runner.temp }}/proof/files.log
+            ${{ runner.temp }}/proof/agents.log
+          retention-days: 3
+      - name: The zip
+        if: always() && steps.window.outcome != 'skipped'
+        uses: actions/upload-artifact@v7
+        with:
+          name: rever-windows-preview
+          path: ${{ runner.temp }}/rever-windows-preview.zip
+          retention-days: 3
+          compression-level: 0
+
+      - name: Free space at the end
+        if: always()
+        run: |
+          df -h
+          du -sh "$(cygpath "$CARGO_TARGET_DIR")" vendor ~/.cargo/registry 2>/dev/null || true
+
+      - name: Keep the build for the next run
+        if: always() && steps.build.outcome != 'skipped'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ env.CARGO_TARGET_DIR }}
+            vendor
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: ${{ matrix.what }}-${{ hashFiles('patches/**') }}-${{ github.run_id }}

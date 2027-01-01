@@ -10,7 +10,7 @@ pub mod grok_login;
 pub mod grok_models;
 pub mod model_catalog;
 pub mod model_catalog_parse;
-pub mod win_shell;
+pub mod start;
 
 #[cfg(test)]
 pub(crate) mod test_support {

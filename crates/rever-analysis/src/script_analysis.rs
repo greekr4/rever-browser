@@ -17,6 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
+use rever_core::paths::program;
 use rever_core::traffic::{ListFilter, MAX_ENTRIES, StoredRequest, TrafficStore};
 use serde::{Deserialize, Serialize};
 
@@ -420,14 +421,17 @@ pub fn detect_bundler(body: &str) -> Bundler {
 
 const WEBCRACK_TIMEOUT_MS: u64 = 30_000;
 const WEBCRACK_MAX_OUTPUT: usize = 5 * 1024 * 1024;
+const WEBCRACK_INSTALL_HINT: &str =
+    "webcrack CLI not found on PATH. Install with: nvm use 22 && npm i -g webcrack";
 
 /// Deobfuscates `body` with the `webcrack` CLI. The error is the message the
 /// TypeScript rejected with.
 pub fn run_webcrack(body: &str) -> Result<String, String> {
     // No file argument → webcrack reads from stdin (webcrack >=2 treats "-"
     // as a literal filename and errors out). Deobfuscated code goes to stdout.
+    let webcrack = program("webcrack").map_err(|_| WEBCRACK_INSTALL_HINT)?;
     run_cli(
-        Command::new("webcrack"),
+        Command::new(webcrack),
         body,
         Duration::from_millis(WEBCRACK_TIMEOUT_MS),
         WEBCRACK_MAX_OUTPUT,
@@ -461,10 +465,7 @@ fn run_cli(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| match e.kind() {
-            ErrorKind::NotFound => {
-                "webcrack CLI not found on PATH. Install with: nvm use 22 && npm i -g webcrack"
-                    .to_owned()
-            }
+            ErrorKind::NotFound => WEBCRACK_INSTALL_HINT.to_owned(),
             _ => e.to_string(),
         })?;
 
@@ -1081,6 +1082,19 @@ mod tests {
                     .to_owned()
             )
         );
+    }
+
+    /// Windows itself looks in the folder of this program first.
+    #[cfg(windows)]
+    #[test]
+    fn a_webcrack_beside_this_program_is_not_the_one_of_the_user() {
+        let beside = std::env::current_exe().unwrap();
+        let beside = beside.with_file_name("webcrack.exe");
+        // It gives back what it is told, as webcrack does.
+        std::fs::copy(r"C:\Windows\System32\sort.exe", &beside).unwrap();
+        let said = run_webcrack("a");
+        std::fs::remove_file(beside).unwrap();
+        assert!(said.is_err(), "{said:?}");
     }
 
     #[test]

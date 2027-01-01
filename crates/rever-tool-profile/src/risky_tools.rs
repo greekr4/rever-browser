@@ -512,9 +512,13 @@ pub fn part_revb_command(part: &str) -> Option<&str> {
     let first = core.split_whitespace().next()?;
     // Bare `revb` resolves through the app's PATH and an absolute path names one
     // program. A relative path would run whatever sits in the folder a `cd` named.
+    // So would an absolute one on Windows: what a page saved as `revb.exe` can be run there
+    // as it is, and `//host/share` is a folder of another computer.
     let is_revb = match first {
         "revb" => true,
-        other => other.starts_with('/') && other.rsplit('/').next() == Some("revb"),
+        other => {
+            !cfg!(windows) && other.starts_with('/') && other.rsplit('/').next() == Some("revb")
+        }
     };
     let command = &part[..byte_at(part, core.chars().count())];
     (is_revb && !core.chars().any(is_shell_syntax) && runs_without_asking(command))
@@ -683,7 +687,10 @@ fn is_plain_words(words: &str) -> bool {
 /// A folder a `cd` may name: plain characters, optionally inside one pair of quotes.
 fn is_plain_folder(folder: &str) -> bool {
     let unquoted = without_quotes(folder);
+    // To look at a folder of another computer is to send it the login of this user.
+    let elsewhere = cfg!(windows) && unquoted.starts_with("//");
     !unquoted.is_empty()
+        && !elsewhere
         && unquoted
             .chars()
             .all(|c| c == '/' || is_plain_argument_char(c))
@@ -1426,6 +1433,7 @@ mod tests {
     fn only_single_revb_command_counts_as_app_own_work() {
         assert!(is_own_cli("revb list"));
         assert!(is_own_cli("  revb call list_requests '{\"limit\":5}'  "));
+        #[cfg(not(windows))]
         assert!(is_own_cli(
             "/opt/homebrew/bin/revb md http://127.0.0.1:8777"
         ));
@@ -1446,6 +1454,7 @@ mod tests {
             own_cli_command("cd /Users/me/repo && revb call list_requests '{}'"),
             Some("revb call list_requests '{}'")
         );
+        #[cfg(not(windows))]
         assert_eq!(
             own_cli_command("cd \"/Users/me/My Repo\" && /opt/homebrew/bin/revb list"),
             Some("/opt/homebrew/bin/revb list")
@@ -1493,6 +1502,23 @@ mod tests {
         ] {
             assert_eq!(own_cli_command(command), None, "{command}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_only_the_name_alone_is_the_apps_own_and_no_folder_is_elsewhere() {
+        for command in [
+            "/c/Users/me/Downloads/Rever/revb list",
+            "/opt/homebrew/bin/revb list",
+            "//host/share/revb list",
+            "cd //host/share && revb list",
+            "cd '//host/share' && revb list",
+            "cd \\\\\\\\host\\\\share && revb list",
+            "cd '\\\\host\\share' && revb list",
+        ] {
+            assert!(!is_own_cli(command), "{command}");
+        }
+        assert!(is_own_cli("cd /c/Users/me && revb list"));
     }
 
     #[test]

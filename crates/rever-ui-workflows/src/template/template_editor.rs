@@ -180,7 +180,7 @@ mod view_tests {
 
         let body = cx.debug_bounds("template-body").unwrap();
         cx.simulate_click(body.center(), Modifiers::none());
-        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_keystrokes("secondary-a");
         cx.simulate_input("Line 1");
         cx.simulate_keystrokes("enter");
         cx.simulate_input("Line 2");

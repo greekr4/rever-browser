@@ -8,12 +8,13 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use rever_agent::acp_models::model_state_from_session;
 use rever_agent::agent_env::agent_env;
 use rever_agent::claude_cli::ClaudeCliFinder;
+use rever_agent::start::{Started, start};
 use rever_chat_core::acp_permission::RequestPermissionResponse;
 use rever_chat_core::format_error::unfinished;
 use rever_tool_profile::risky_tools::allow_once_option;
@@ -69,7 +70,7 @@ fn wanted_mode(modes: &Value, auto_approve: bool) -> Result<&str, String> {
 }
 
 pub struct AcpSession {
-    child: Child,
+    child: Started,
     stdin: ChildStdin,
     inbox: Arc<Mutex<Vec<Value>>>,
     state: AcpState,
@@ -101,6 +102,8 @@ struct AcpState {
     notes: Vec<String>,
     /// Where the answer to a permission the user decides is written.
     outbox: Outbox,
+    /// Nobody says which shell runs the lines of the agent: PowerShell, cmd.exe or sh.
+    any_shell: bool,
 }
 
 fn request(id: u64, method: &str, params: Value) -> Value {
@@ -124,6 +127,7 @@ impl AcpState {
             mode: String::new(),
             mode_requests: HashMap::new(),
             notes: Vec::new(),
+            any_shell: cfg!(windows),
         }
     }
 
@@ -206,7 +210,9 @@ impl AcpState {
             (Some("session/request_permission"), Some(id)) => {
                 let params = &message["params"];
                 let reply = |id: &Value, outcome: Value| json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": outcome } });
-                if !line_runs_without_asking(params, self.auto_approve) {
+                let asks = !line_runs_without_asking(params, self.auto_approve)
+                    || self.any_shell && !means_the_same_in_every_shell(params);
+                if asks {
                     let (outbox, id) = (self.outbox.clone(), id.clone());
                     events.push(AgentEvent::Permission(PermissionAsk {
                         request: params.clone(),
@@ -336,6 +342,26 @@ impl AcpState {
     }
 }
 
+/// Whether the line of this request runs the same program with the same words, and no second
+/// one, in sh, PowerShell and cmd.exe. The rules for a line read it as sh does. So each word is
+/// a plain one, or one in single quotes with no sign in it that another shell acts on.
+fn means_the_same_in_every_shell(ask: &Value) -> bool {
+    let line = ask.pointer("/toolCall/rawInput/command");
+    let Some(line) = line.and_then(Value::as_str) else {
+        return false;
+    };
+    let quoted = |word: &str| {
+        let text = word.strip_prefix('\'')?.strip_suffix('\'')?;
+        // PowerShell 5.1 hands on no double quote, and nothing at all for an empty word. To
+        // cmd.exe a single quote is a letter, so a space ends the word there.
+        let same = |c: char| c.is_ascii_graphic() && !"'\"\\&|<>^%".contains(c);
+        Some(!text.is_empty() && text.chars().all(same))
+    };
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:".contains(c);
+    line.split(' ')
+        .all(|word| quoted(word).unwrap_or_else(|| word.chars().all(plain)))
+}
+
 impl AcpSession {
     /// Start `command args…` (the agent's ACP binary) with `env` on top of the app's
     /// environment, and begin the handshake. `wake` is called from a reader thread
@@ -359,9 +385,8 @@ impl AcpSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         crate::agent::prepend_revb_path(&mut cmd);
-        let mut child = cmd
-            .spawn()
-            .map_err(|error| format!("{command} could not be started ({error})"))?;
+        let mut child =
+            start(&mut cmd).map_err(|error| format!("{command} could not be started ({error})"))?;
         let (Some(stdin), Some(stdout), Some(mut stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -678,6 +703,56 @@ mod tests {
                 assert_eq!(out.is_empty(), asked, "{line}");
             }
         }
+    }
+
+    #[test]
+    fn where_any_shell_may_run_a_line_only_one_that_all_read_alike_runs_unasked() {
+        for (line, alike) in [
+            ("revb list", true),
+            (
+                "revb call list_requests --url-contains /api --limit 5",
+                true,
+            ),
+            ("revb call list_requests '{}'", true),
+            ("revb call list_requests --url-contains '(c);$d'", true),
+            // PowerShell 5.1 leaves the double quotes out: another name, and other arguments.
+            ("revb call 'list_\"requests' '{}'", false),
+            ("revb call list_requests '{\"a b\":1}'", false),
+            ("revb call list_requests '{\"a\":\"b\\\\c\"}'", false),
+            // And an empty one altogether, so that the next word comes in its place.
+            ("revb call list_requests --url-contains '' --limit 5", false),
+            // cmd.exe ends the word at the space.
+            (
+                "revb call list_requests --url-contains 'a --limit 5'",
+                false,
+            ),
+            // PowerShell takes the curled sign for a quote.
+            (
+                "revb call list_requests '{\"a\":\"\u{2019}; calc; \u{2019}\"}'",
+                false,
+            ),
+            // cmd.exe takes no single quote for one.
+            (
+                "revb call list_requests '{\"a\":\"b\\\" & calc \\\"\"}'",
+                false,
+            ),
+            ("revb call list_requests '{\"a\":\"%PATH%\"}'", false),
+            ("revb call list_requests '{\n\"a\":1}'", false),
+            ("revb call list_requests \"{}\"", false),
+            ("revb list; revb list", false),
+        ] {
+            let mut state = state();
+            for any_shell in [false, true] {
+                state.any_shell = any_shell;
+                let (out, events) = state.handle(&codex_ask(line));
+                // Without the rule each of these lines is answered at once.
+                assert_eq!(out.len() == 1, alike || !any_shell, "{line}");
+                assert_eq!(events.is_empty(), alike || !any_shell, "{line}");
+            }
+        }
+        assert!(!means_the_same_in_every_shell(&json!({})));
+        let open = codex_ask("revb list 'a");
+        assert!(!means_the_same_in_every_shell(&open["params"]));
     }
 
     #[test]

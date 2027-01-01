@@ -12,6 +12,7 @@ use std::time::SystemTime;
 
 use rever_core::kept_file;
 use rever_core::kept_list::KeptList;
+pub(crate) use rever_core::paths::INSTANCE_LOCK;
 use rever_tools_api::tool::Cookie;
 use rever_ui_setup::host::{BrowserProfile, ProfileKind};
 use rever_ui_setup::profiles::DEFAULT_PROFILE_ID;
@@ -28,8 +29,6 @@ const DATA_DIR_ENV: &str = "REVER_USER_DATA_DIR";
 /// Written by the launcher: its process, which owns a window's data folder, and when that
 /// started.
 const OWNER_FILE: &str = "owner.pid";
-/// Held by the app as long as it runs on a data folder.
-pub(crate) const INSTANCE_LOCK: &str = "rever-instance.lock";
 /// Written by a window that wants to start again with another proxy.
 const NEXT_PROXY_FILE: &str = "next-proxy";
 const EPHEMERAL_PREFIX: &str = "ephemeral-";

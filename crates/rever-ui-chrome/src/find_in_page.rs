@@ -742,7 +742,7 @@ mod view_tests {
         let (_, host, cx) = bar(cx);
         cx.simulate_input("rust");
         calls(&host);
-        cx.simulate_keystrokes("cmd-enter");
+        cx.simulate_keystrokes("secondary-enter");
         assert_eq!(calls(&host), [find("t1", "rust", Some((true, true)))]);
         cx.simulate_keystrokes("alt-shift-enter");
         assert_eq!(calls(&host), [find("t1", "rust", Some((false, true)))]);

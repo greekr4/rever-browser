@@ -15,6 +15,7 @@ use gpui::{
     AnyElement, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, PromptButton,
     PromptLevel, ScrollHandle, StyledImage, Window, div, img, prelude::*, px,
 };
+use rever_core::paths::file_name;
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::text_input::TextInput;
 use rever_ui_kit::theme::{Theme, ThemeMode};
@@ -280,7 +281,7 @@ fn favicon_file_in(dir: &Path, host: &str) -> Option<PathBuf> {
     if host.is_empty() || host.contains(['/', '\\']) || host == ".." {
         return None;
     }
-    Some(dir.join(format!("{host}.png")))
+    Some(dir.join(&*file_name(&format!("{host}.png"))))
 }
 
 /// The `Favicon` component, shared with the bookmark bar: the icon the page itself gave
@@ -1102,6 +1103,15 @@ mod tests {
         assert_eq!(favicon_file_in(dir, "../etc"), None);
         assert_eq!(favicon_file_in(dir, ".."), None);
         assert_eq!(favicon_file_in(dir, ""), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_icon_of_a_host_has_a_name_that_windows_takes() {
+        let dir = Path::new(r"C:\data\favicons");
+        for (host, name) in [("[::1]", "[__1].png"), ("con", "_con.png")] {
+            assert_eq!(favicon_file_in(dir, host), Some(dir.join(name)), "{host}");
+        }
     }
 
     #[test]

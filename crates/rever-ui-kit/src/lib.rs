@@ -6,6 +6,7 @@ pub mod i18n;
 pub mod icons;
 pub mod in_sight;
 pub mod locales;
+pub mod platform;
 pub mod preview;
 pub mod scrollbar;
 pub mod tail_list;

@@ -3528,6 +3528,7 @@ mod tests {
 
     /// The processor time this thread has used. A wall clock also counts the time in which
     /// other threads and programs had the processor.
+    #[cfg(unix)]
     fn thread_time() -> std::time::Duration {
         let mut now = libc::timespec {
             tv_sec: 0,
@@ -3537,6 +3538,14 @@ mod tests {
         let failed = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut now) };
         assert_eq!(failed, 0);
         std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+    }
+
+    /// The clock on the wall has to do where that one is missing.
+    #[cfg(not(unix))]
+    fn thread_time() -> std::time::Duration {
+        static START: std::sync::LazyLock<std::time::Instant> =
+            std::sync::LazyLock::new(std::time::Instant::now);
+        START.elapsed()
     }
 
     fn time_to_mask(body: &str) -> std::time::Duration {

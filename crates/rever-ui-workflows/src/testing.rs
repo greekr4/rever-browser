@@ -68,7 +68,7 @@ pub(crate) fn click(cx: &mut VisualTestContext, selector: &'static str) {
 /// Click a text field and replace what it holds.
 pub(crate) fn retype(cx: &mut VisualTestContext, selector: &'static str, text: &str) {
     click(cx, selector);
-    cx.simulate_keystrokes("cmd-a backspace");
+    cx.simulate_keystrokes("secondary-a backspace");
     if !text.is_empty() {
         cx.simulate_input(text);
     }

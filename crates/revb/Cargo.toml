@@ -14,5 +14,17 @@ serde_json = { version = "1", features = ["preserve_order"] }
 serde = { version = "1", features = ["derive"] }
 regex = "1"
 base64 = "0.22"
-libc = "0.2"
 tempfile = "3"
+
+# Whether the app of an endpoint still runs.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# So that Rever is no part of the program that called revb.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Environment",
+    "Win32_System_Threading",
+] }

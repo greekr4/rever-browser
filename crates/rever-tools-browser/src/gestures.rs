@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rever_core::paths::is_on_a_drive;
 use rever_core::traffic::ListFilter;
 use rever_snapshot::snapshot::{
     RefAction, RefEntry, RefPoint, SecretField, Snapshotter, focus_secret, focus_selector,
@@ -878,7 +879,7 @@ pub(crate) async fn upload_to_ref(
     let missing: Vec<&str> = paths
         .iter()
         .copied()
-        .filter(|path| !Path::new(path).exists())
+        .filter(|path| !is_on_a_drive(Path::new(path)) || !Path::new(path).exists())
         .collect();
     if !missing.is_empty() {
         return Err(format!(
@@ -1988,6 +1989,13 @@ mod tests {
                     .to_owned()
             )
         );
+        // Windows signs this user in at the computer such a path names, so it is not looked at.
+        #[cfg(windows)]
+        {
+            let shared = format!(r"\\localhost\{}", here.replacen(':', "$", 1));
+            let attached = ended(upload_to_ref(&ctx, "r1", &[&shared], None).await);
+            assert!(attached.unwrap_err().starts_with("file(s) not found"));
+        }
         assert_eq!(
             ended(upload_to_ref(&ctx, "r1", &[here], None).await),
             Err(unsupported("attaching files to a file input"))

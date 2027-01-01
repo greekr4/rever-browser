@@ -1,12 +1,17 @@
 //! The API keys of the providers the app calls directly (`src/main/settings.ts`).
 //!
 //! Kept in the macOS login keychain, one item per provider, read and written with the
-//! `security` tool. A provider without a saved key falls back to its environment
-//! variable. The key files the Electron app wrote are not read: they were encrypted
-//! with that app's own keychain secret.
+//! `security` tool, and on Windows in the Credential Manager. A provider without a saved
+//! key falls back to its environment variable. The key files the Electron app wrote are
+//! not read: they were encrypted with that app's own keychain secret.
 
+#[cfg(not(windows))]
 use std::io::Write;
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
+
+#[cfg(windows)]
+use rever_core::windows_keys;
 
 /// The keychain service every provider's key is saved under; the provider is the account.
 const SERVICE: &str = "rever-browser API key";
@@ -46,12 +51,14 @@ impl ApiProvider {
 /// test instance whose home is a bare folder and so has no keychain list. The bench
 /// passes the path of the user's login keychain; the key never passes through it.
 /// Only a build with test hooks reads it, and only an absolute path.
+#[cfg(not(windows))]
 fn test_keychain(hooks: bool, value: Option<&str>) -> Option<&str> {
     value.filter(|path| hooks && std::path::Path::new(path).is_absolute())
 }
 
 /// The `security` arguments that print the provider's saved key, from `keychain`
 /// when one is named and else from the user's keychain list.
+#[cfg(not(windows))]
 fn find_args(provider: ApiProvider, keychain: Option<&str>) -> Vec<&str> {
     let mut args = vec![
         "find-generic-password",
@@ -67,15 +74,7 @@ fn find_args(provider: ApiProvider, keychain: Option<&str>) -> Vec<&str> {
 
 /// The provider's key: the saved one first, then the environment variable.
 pub fn api_key(provider: ApiProvider) -> Option<String> {
-    let hook = std::env::var("REVER_TEST_KEYCHAIN").ok();
-    let keychain = test_keychain(crate::scan::TEST_HOOKS, hook.as_deref());
-    let saved = Command::new("security")
-        .args(find_args(provider, keychain))
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
-    saved
+    saved_key(provider)
         .or_else(|| {
             std::env::var(provider.env_var())
                 .ok()
@@ -84,10 +83,34 @@ pub fn api_key(provider: ApiProvider) -> Option<String> {
         .filter(|key| !key.is_empty())
 }
 
+#[cfg(not(windows))]
+fn saved_key(provider: ApiProvider) -> Option<String> {
+    let hook = std::env::var("REVER_TEST_KEYCHAIN").ok();
+    let keychain = test_keychain(crate::scan::TEST_HOOKS, hook.as_deref());
+    Command::new("security")
+        .args(find_args(provider, keychain))
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+#[cfg(windows)]
+fn saved_key(provider: ApiProvider) -> Option<String> {
+    windows_keys::read(&windows_name(provider))
+}
+
+/// What the Control Panel lists the key as.
+#[cfg(windows)]
+fn windows_name(provider: ApiProvider) -> String {
+    format!("{SERVICE}/{}", provider.account())
+}
+
 /// The line `security -i` runs to save `key`, or `None` for a key it cannot carry. The
 /// line is written to the tool's input, so the key never shows in a process list; that
 /// input is split like a shell's, so a key with a space, a quote or a backslash is
 /// refused instead of being saved as something else.
+#[cfg(not(windows))]
 fn save_command(provider: ApiProvider, key: &str) -> Option<String> {
     let plain = key
         .chars()
@@ -99,6 +122,22 @@ fn save_command(provider: ApiProvider, key: &str) -> Option<String> {
 }
 
 /// Save the provider's key; an empty one removes it.
+#[cfg(windows)]
+pub fn set_api_key(provider: ApiProvider, key: &str) -> Result<(), String> {
+    let (name, key) = (windows_name(provider), key.trim());
+    if key.is_empty() {
+        // As below: one that is not there is the wanted end state.
+        let _ = windows_keys::remove(&name);
+        return Ok(());
+    }
+    if !key.chars().all(|c| c.is_ascii_graphic()) {
+        return Err("this does not look like an API key".to_owned());
+    }
+    windows_keys::save(&name, key).map_err(|error| format!("Windows did not take the key: {error}"))
+}
+
+/// Save the provider's key; an empty one removes it.
+#[cfg(not(windows))]
 pub fn set_api_key(provider: ApiProvider, key: &str) -> Result<(), String> {
     let key = key.trim();
     if key.is_empty() {
@@ -139,7 +178,7 @@ pub fn set_api_key(provider: ApiProvider, key: &str) -> Result<(), String> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
 

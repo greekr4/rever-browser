@@ -1504,7 +1504,7 @@ mod tests {
             area.read_with(cx, |area, _| area.selected_text()),
             Some("abc-123".to_owned())
         );
-        cx.simulate_keystrokes("cmd-c");
+        cx.simulate_keystrokes("secondary-c");
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some("abc-123".to_owned())
@@ -1520,7 +1520,7 @@ mod tests {
         cx.simulate_click(field.center(), gpui::Modifiers::none());
         cx.write_to_clipboard(ClipboardItem::new_string("pasted".to_owned()));
         cx.simulate_input("x");
-        cx.simulate_keystrokes("backspace delete enter cmd-v cmd-a cmd-x");
+        cx.simulate_keystrokes("backspace delete enter secondary-v secondary-a secondary-x");
         assert_eq!(text(&area, cx), "id: abc-123");
         // Cut took nothing out and still copied what was selected.
         assert_eq!(
@@ -1632,7 +1632,7 @@ mod tests {
         let (area, cx) = open(cx);
         let submitted = submissions(&area, cx);
         cx.simulate_input("ab");
-        cx.simulate_keystrokes("cmd-enter ctrl-enter cmd-shift-enter");
+        cx.simulate_keystrokes("secondary-enter ctrl-enter secondary-shift-enter");
         assert_eq!(*submitted.borrow(), ["ab", "ab", "ab"]);
         assert_eq!(text(&area, cx), "ab");
     }
@@ -1666,7 +1666,7 @@ mod tests {
         cx.simulate_input("!");
         assert_eq!(text(&area, cx), "SEND\r\nid:1\rbody!");
         // A new line ends as the one it was put in.
-        cx.simulate_keystrokes("cmd-a left end enter");
+        cx.simulate_keystrokes("secondary-a left end enter");
         cx.simulate_input("한");
         assert_eq!(text(&area, cx), "SEND\r\n한\r\nid:1\rbody!");
         // Backspace takes a line end whole.
@@ -1674,15 +1674,15 @@ mod tests {
         assert_eq!(text(&area, cx), "SEND\r\nid:1\rbody!");
         // What takes the place of all of it ends its lines the same way.
         cx.write_to_clipboard(ClipboardItem::new_string("x\ny\n".into()));
-        cx.simulate_keystrokes("cmd-a cmd-v");
+        cx.simulate_keystrokes("secondary-a secondary-v");
         assert_eq!(text(&area, cx), "x\r\ny\r\n");
         // Also after a line that ends otherwise.
         set(&area, cx, "POST /\n\n--b\r\nhi\r\n--b--");
-        cx.simulate_keystrokes("home shift-up shift-up cmd-v");
+        cx.simulate_keystrokes("home shift-up shift-up secondary-v");
         assert_eq!(text(&area, cx), "POST /\n\nx\r\ny\r\n--b--");
         // A CR and an LF that come together would be one line end.
         set(&area, cx, "a\rX\nb\r\nc");
-        cx.simulate_keystrokes("cmd-a left right right delete");
+        cx.simulate_keystrokes("secondary-a left right right delete");
         assert_eq!(text(&area, cx), "a\n\nb\r\nc");
         // A text with LF alone is as it is shown.
         set(&area, cx, "a\nb");
@@ -1695,7 +1695,7 @@ mod tests {
     fn backspace_at_start_is_not_an_edit(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "a\r\nb");
-        cx.simulate_keystrokes("cmd-a left backspace");
+        cx.simulate_keystrokes("secondary-a left backspace");
         assert_eq!(text(&area, cx), "a\r\nb");
         cx.simulate_keystrokes("delete");
         assert_eq!(text(&area, cx), "\r\nb");
@@ -1763,10 +1763,10 @@ mod tests {
         cx.write_to_clipboard(ClipboardItem::new_string(
             "SEND\r\nid:1\n\nbody\rend".into(),
         ));
-        cx.simulate_keystrokes("cmd-v");
+        cx.simulate_keystrokes("secondary-v");
         // CRLF 와 홀로 있는 CR 은 textarea 처럼 LF 가 된다.
         assert_eq!(text(&area, cx), "SEND\nid:1\n\nbody\nend");
-        cx.simulate_keystrokes("cmd-a cmd-x");
+        cx.simulate_keystrokes("secondary-a secondary-x");
         assert_eq!(text(&area, cx), "");
         let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
         assert_eq!(clipboard.as_deref(), Some("SEND\nid:1\n\nbody\nend"));
@@ -1829,7 +1829,7 @@ mod tests {
     fn wheel_scrolls_text_within_range_and_leaves_cursor_alone(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9");
-        cx.simulate_keystrokes("cmd-a left");
+        cx.simulate_keystrokes("secondary-a left");
         let scroll = |cx: &mut VisualTestContext| area.read_with(cx, |area, _| area.scroll_y);
         assert_eq!(scroll(cx), px(0.0));
         let bounds = area.read_with(cx, |area, _| area.last_bounds).unwrap();
@@ -2020,7 +2020,7 @@ mod tests {
         assert_eq!(bounds.size.height, px(LINE));
         assert_eq!(bounds.size.width, px(120.0));
         cx.simulate_input("ab");
-        cx.simulate_keystrokes("enter shift-enter cmd-enter ctrl-enter");
+        cx.simulate_keystrokes("enter shift-enter secondary-enter ctrl-enter");
         cx.simulate_input("cd");
         assert_eq!(text(&field, cx), "abcd");
         assert!(submitted.borrow().is_empty());
@@ -2045,7 +2045,7 @@ mod tests {
         assert_eq!(text(&field, cx), "abc!");
         // 붙여넣은 줄바꿈은 공백이 된다.
         cx.write_to_clipboard(ClipboardItem::new_string("x\r\ny\nz".into()));
-        cx.simulate_keystrokes("cmd-a cmd-v");
+        cx.simulate_keystrokes("secondary-a secondary-v");
         assert_eq!(text(&field, cx), "x y z");
     }
 
@@ -2082,7 +2082,7 @@ mod tests {
         let cursor = field.read_with(cx, |field, _| field.selected_range.start);
         assert!((30..60).contains(&cursor), "{cursor}");
         // 글이 줄어들면 빈 곳이 남지 않게 되돌아온다.
-        cx.simulate_keystrokes("cmd-a backspace");
+        cx.simulate_keystrokes("secondary-a backspace");
         cx.simulate_input("ab");
         assert_eq!(view(cx).0, px(0.0));
     }

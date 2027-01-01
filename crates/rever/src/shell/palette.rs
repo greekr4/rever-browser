@@ -213,7 +213,13 @@ impl Browser {
                     .gap(px(8.0))
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(div().flex_none().text_color(theme.text_dim).child("⌘K"))
+                    .child(div().flex_none().text_color(theme.text_dim).child(
+                        if cfg!(target_os = "macos") {
+                            "⌘K"
+                        } else {
+                            "Ctrl+K"
+                        },
+                    ))
                     .child(
                         div()
                             .flex_1()

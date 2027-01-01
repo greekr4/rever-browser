@@ -18,17 +18,31 @@
 //! no key to copy out of an environment. The handler decides what each may run.
 //! For the same reason a process the app started has no say in who it is: its
 //! `agent` is replaced by the pid of the app's child it runs under, or by that of the app.
+//!
+//! On Windows a named pipe takes the place of the socket, see `pipe`.
 
+#[cfg(windows)]
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
+#[cfg(unix)]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+
+#[cfg(windows)]
+use crate::pipe::PipeStream as UnixStream;
+#[cfg(windows)]
+pub use crate::pipe::serve;
+#[cfg(windows)]
+use crate::windows_process::branch_of;
 
 /// The answer to a caller with another token than the server's.
 pub const BAD_TOKEN: &str = "bad token";
@@ -134,9 +148,12 @@ impl Client {
     /// Whether it hung up, so nobody reads the answer. One that only stopped sending is
     /// still there: `poll` and `recv` cannot tell the two apart, but the kernel names a
     /// peer just as long as it holds its end.
-    // shortcut: always false off macOS, where there is no peer pid (see `peer_pid`).
+    // shortcut: always false on Linux, where there is no peer pid (see `peer_pid`).
     pub fn gone(&self) -> bool {
-        cfg!(target_os = "macos") && peer_pid(&self.stream).is_none()
+        #[cfg(unix)]
+        return cfg!(target_os = "macos") && peer_pid(&self.stream).is_none();
+        #[cfg(windows)]
+        return self.stream.gone();
     }
 
     /// Run `work` when the connection ends, whoever ends it.
@@ -151,11 +168,14 @@ impl Client {
 /// Runs one call. The adapter crate owns dispatch; this module owns the wire.
 pub type Handler = Arc<dyn Fn(Call, Access, &Client) -> Reply + Send + Sync>;
 
+#[cfg(unix)]
 const SOCKET_FILE: &str = "control.sock";
 
 /// A folder for one socket, which only this user can enter. It goes with this value.
+#[cfg(unix)]
 struct ShortFolder(PathBuf);
 
+#[cfg(unix)]
 impl ShortFolder {
     fn new() -> Result<Self, String> {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -177,6 +197,7 @@ impl ShortFolder {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ShortFolder {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -189,11 +210,30 @@ pub struct ControlServer {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     /// Kept alive, not read: where the socket lies when its own path was too long.
+    #[cfg(unix)]
     #[allow(dead_code)]
     folder: Option<ShortFolder>,
+    /// Kept open, not read: what keeps a second server off this data folder.
+    #[cfg(windows)]
+    _held: File,
 }
 
 impl ControlServer {
+    #[cfg(windows)]
+    pub(crate) fn new(
+        path: PathBuf,
+        stop: Arc<AtomicBool>,
+        thread: JoinHandle<()>,
+        held: File,
+    ) -> Self {
+        Self {
+            path,
+            stop,
+            thread: Some(thread),
+            _held: held,
+        }
+    }
+
     /// Where it listens. Not always the path it was given, see [`serve`].
     pub fn path(&self) -> &Path {
         &self.path
@@ -212,6 +252,8 @@ impl ControlServer {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        // A pipe goes with the thread that served it.
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&self.path);
     }
 }
@@ -233,6 +275,7 @@ pub const TAKEN: &str = "another instance already serves";
 /// the token catches a client that somehow got past the file. A client whose
 /// process descends from `trusted_root` (the app's own pid) gets
 /// [`Access::Full`]; `None` trusts nobody.
+#[cfg(unix)]
 pub fn serve(
     path: &Path,
     token: &str,
@@ -339,7 +382,7 @@ fn peer_pid(stream: &UnixStream) -> Option<u32> {
 
 /// shortcut: no peer pid off macOS, so every client is read-only there; add
 /// SO_PEERCRED when the app ships for Linux.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn peer_pid(_: &UnixStream) -> Option<u32> {
     None
 }
@@ -362,7 +405,7 @@ fn parent_pid(pid: u32) -> Option<u32> {
     (written == size).then_some(info.pbi_ppid)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn parent_pid(_: u32) -> Option<u32> {
     None
 }
@@ -375,6 +418,7 @@ pub fn descends_from(pid: u32, root: u32) -> bool {
 
 /// The child of `root` that `pid` is or descends from, or `root` for `root` itself.
 /// `None` when `pid` does not descend from it.
+#[cfg(unix)]
 fn branch_of(pid: u32, root: u32) -> Option<u32> {
     let (mut child, mut current) = (pid, pid);
     // A process tree is never this deep; the bound only guards a cycle.
@@ -395,13 +439,14 @@ fn branch_of(pid: u32, root: u32) -> Option<u32> {
 /// The id of a process of the app's own, by pid and start time as in [`crate::agent`]. The
 /// app itself has one too: what it asks here comes from the agent of its chat that runs on an
 /// API key. Its macros, its crawl and its checks call the tools without the socket.
+#[cfg(unix)]
 fn own_id(pid: u32) -> Option<String> {
     let process = crate::agent::process(pid)?;
     Some(format!("pid:{}:{}", process.pid, process.started))
 }
 
 /// `own`: the process of the app's own at the other end, which it cannot change.
-fn serve_client(
+pub(crate) fn serve_client(
     stream: UnixStream,
     token: &str,
     access: Access,
@@ -464,6 +509,7 @@ fn answer(
 mod tests {
     use super::*;
     use std::io::BufWriter;
+    use std::time::Duration;
 
     fn echo_handler() -> Handler {
         Arc::new(|call: Call, access: Access, _: &Client| {
@@ -487,8 +533,8 @@ mod tests {
         dir.join("control.sock")
     }
 
-    fn send(path: &Path, line: &str) -> Value {
-        let stream = UnixStream::connect(path).unwrap();
+    fn send(server: &ControlServer, line: &str) -> Value {
+        let stream = UnixStream::connect(server.path().to_str().unwrap()).unwrap();
         let mut writer = BufWriter::new(stream.try_clone().unwrap());
         writeln!(writer, "{line}").unwrap();
         writer.flush().unwrap();
@@ -503,7 +549,7 @@ mod tests {
         let path = temp_socket("call");
         let server = serve(&path, "t0ken", None, echo_handler()).unwrap();
         let reply = send(
-            &path,
+            &server,
             r#"{"token":"t0ken","tool":"list_requests","args":{"limit":2}}"#,
         );
         assert_eq!(reply["ok"], true);
@@ -516,7 +562,7 @@ mod tests {
         // An old revb sends no agent id.
         assert!(reply["result"]["agent"].is_null());
         let reply = send(
-            &path,
+            &server,
             r#"{"token":"t0ken","tool":"list_requests","agent":"pid:42:7"}"#,
         );
         assert_eq!(reply["result"]["agent"], "pid:42:7");
@@ -528,7 +574,7 @@ mod tests {
         let path = temp_socket("tree");
         let server = serve(&path, "t0ken", Some(std::process::id()), echo_handler()).unwrap();
         let line = r#"{"token":"t0ken","tool":"browser_click","agent":"pid:42:7"}"#;
-        let reply = send(&path, line);
+        let reply = send(&server, line);
         assert_eq!(reply["result"]["full"], true);
         // The agent of the chat that runs on an API key lives in the app.
         let started = crate::agent::process(std::process::id()).unwrap().started;
@@ -537,6 +583,7 @@ mod tests {
         server.close();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_process_the_app_started_is_named_by_the_kernel_and_not_by_itself() {
         let path = temp_socket("own");
@@ -572,6 +619,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_client_outside_the_trusted_tree_stays_read_only() {
         // A live process that is not an ancestor of this test.
@@ -581,7 +629,7 @@ mod tests {
             .unwrap();
         let path = temp_socket("outside");
         let server = serve(&path, "t0ken", Some(other.id()), echo_handler()).unwrap();
-        let reply = send(&path, r#"{"token":"t0ken","tool":"browser_click"}"#);
+        let reply = send(&server, r#"{"token":"t0ken","tool":"browser_click"}"#);
         assert_eq!(reply["result"]["full"], false);
         server.close();
         let _ = other.kill();
@@ -592,11 +640,12 @@ mod tests {
     fn the_right_token_is_still_required_inside_the_tree() {
         let path = temp_socket("treetok");
         let server = serve(&path, "t0ken", Some(std::process::id()), echo_handler()).unwrap();
-        let reply = send(&path, r#"{"token":"wrong","tool":"browser_click"}"#);
+        let reply = send(&server, r#"{"token":"wrong","tool":"browser_click"}"#);
         assert_eq!(reply["error"], "bad token");
         server.close();
     }
 
+    #[cfg(unix)]
     #[test]
     fn descent_follows_parents_and_never_children() {
         let me = std::process::id();
@@ -618,7 +667,7 @@ mod tests {
             Reply::refused("approval_required", "needs approval")
         });
         let server = serve(&path, "t0ken", None, handler).unwrap();
-        let reply = send(&path, r#"{"token":"t0ken","tool":"browser_click"}"#);
+        let reply = send(&server, r#"{"token":"t0ken","tool":"browser_click"}"#);
         assert_eq!(
             reply,
             json!({ "ok": false, "error": "needs approval", "code": "approval_required" })
@@ -636,7 +685,7 @@ mod tests {
             Reply::result(json!({ "text": big.clone() }))
         });
         let server = serve(&path, "t0ken", None, handler).unwrap();
-        let reply = send(&path, r#"{"token":"t0ken","tool":"big"}"#);
+        let reply = send(&server, r#"{"token":"t0ken","tool":"big"}"#);
         assert_eq!(reply["result"]["text"].as_str().unwrap().len(), 256 * 1024);
         server.close();
     }
@@ -644,7 +693,7 @@ mod tests {
     /// A client that hung up is told from one that sent its last line and still reads,
     /// also with a line of it left unread. The work for the end runs either way.
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn a_client_that_hung_up_is_told_from_one_that_only_stopped_sending() {
         let path = temp_socket("gone");
         let (told, seen) = std::sync::mpsc::channel();
@@ -664,13 +713,19 @@ mod tests {
         let server = serve(&path, "t0ken", None, handler).unwrap();
         let next = || seen.recv_timeout(Duration::from_secs(10)).unwrap();
 
-        let mut reads = UnixStream::connect(&path).unwrap();
+        let connect = || UnixStream::connect(server.path().to_str().unwrap()).unwrap();
+
+        let mut reads = connect();
         writeln!(reads, r#"{{"token":"t0ken","tool":"ask"}}"#).unwrap();
+        #[cfg(unix)]
         reads.shutdown(std::net::Shutdown::Write).unwrap();
         assert_eq!(next(), "ask gone=false");
+        // A pipe has no half to close.
+        #[cfg(windows)]
+        drop(reads);
         assert_eq!(next(), "end");
 
-        let mut quits = UnixStream::connect(&path).unwrap();
+        let mut quits = connect();
         let calls = concat!(
             r#"{"token":"t0ken","tool":"wait"}"#,
             "\n",
@@ -691,7 +746,7 @@ mod tests {
         let second = serve(&path, "t0ken", None, echo_handler());
         assert!(second.is_err(), "두 번째 서버가 같은 소켓을 잡으면 안 된다");
         // 빼앗기지 않았으니 첫 번째는 그대로 답한다.
-        let reply = send(&path, r#"{"token":"t0ken","tool":"list_requests"}"#);
+        let reply = send(&first, r#"{"token":"t0ken","tool":"list_requests"}"#);
         assert_eq!(reply["ok"], true);
         first.close();
     }
@@ -700,10 +755,13 @@ mod tests {
     fn removes_stale_socket_file_and_listens_again() {
         let path = temp_socket("stale");
         // A crashed run leaves the file behind with nothing listening on it.
+        #[cfg(unix)]
         drop(UnixListener::bind(&path).unwrap());
+        #[cfg(windows)]
+        std::fs::write(&path, "").unwrap();
         assert!(path.exists());
         let server = serve(&path, "t0ken", None, echo_handler()).unwrap();
-        let reply = send(&path, r#"{"token":"t0ken","tool":"list_requests"}"#);
+        let reply = send(&server, r#"{"token":"t0ken","tool":"list_requests"}"#);
         assert_eq!(reply["ok"], true);
         server.close();
     }
@@ -712,12 +770,13 @@ mod tests {
     fn rejects_wrong_token() {
         let path = temp_socket("token");
         let server = serve(&path, "t0ken", None, echo_handler()).unwrap();
-        let reply = send(&path, r#"{"token":"wrong","tool":"list_requests"}"#);
+        let reply = send(&server, r#"{"token":"wrong","tool":"list_requests"}"#);
         assert_eq!(reply["ok"], false);
         assert_eq!(reply["error"], "bad token");
         server.close();
     }
 
+    #[cfg(unix)]
     #[test]
     fn socket_file_opens_for_owner_only() {
         let path = temp_socket("mode");
@@ -728,6 +787,7 @@ mod tests {
     }
 
     // A home folder with a name of 9 bytes puts the socket of an incognito window at 104.
+    #[cfg(unix)]
     #[test]
     fn a_path_over_the_limit_of_the_system_gets_a_short_folder_of_its_own() {
         let folder = PathBuf::from(format!("/tmp/rever-deep-{}", std::process::id()));
@@ -750,7 +810,7 @@ mod tests {
         let own = socket.parent().unwrap().to_owned();
         let mode = std::fs::metadata(&own).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
-        let reply = send(&socket, r#"{"token":"t0ken","tool":"list_requests"}"#);
+        let reply = send(&server, r#"{"token":"t0ken","tool":"list_requests"}"#);
         assert_eq!(reply["ok"], true);
         server.close();
         assert!(!own.exists(), "{}", own.display());

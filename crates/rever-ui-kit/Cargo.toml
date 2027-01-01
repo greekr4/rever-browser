@@ -7,9 +7,14 @@ description = "Shared GPUI building blocks for rever's interface: theme, icons, 
 
 [dependencies]
 gpui = { workspace = true }
-gpui_platform_macos = { workspace = true }
 unicode-segmentation = "1"
 sys-locale = "0.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform_macos = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui_platform_windows = { workspace = true }
 
 [dev-dependencies]
 # TestAppContext: the text area's keys, clipboard and drags are tested in a window tree.

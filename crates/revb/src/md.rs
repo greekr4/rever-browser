@@ -323,13 +323,17 @@ mod tests {
     /// The app as one tab sees it: `browser_snapshot` gives `snapshots` in turn and stays
     /// at the last one.
     struct App {
-        dir: TempDir,
-        _server: ControlServer,
+        _dir: TempDir,
+        server: ControlServer,
         calls: Arc<Mutex<Vec<String>>>,
     }
 
     fn app(ready: bool, snapshots: Vec<String>) -> App {
+        // Short, for the path of a Unix socket.
+        #[cfg(unix)]
         let dir = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(windows)]
+        let dir = tempfile::tempdir().unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let (log, left) = (calls.clone(), Mutex::new(snapshots));
         let answer = move |call: socket::Call, _: socket::Access, _: &socket::Client| {
@@ -381,10 +385,10 @@ mod tests {
             Reply::result(json!({"isError":failed,"content":blocks}))
         };
         let path = dir.path().join("c.sock");
-        let _server = socket::serve(&path, SECRET, None, Arc::new(answer)).unwrap();
+        let server = socket::serve(&path, SECRET, None, Arc::new(answer)).unwrap();
         App {
-            dir,
-            _server,
+            _dir: dir,
+            server,
             calls,
         }
     }
@@ -392,7 +396,7 @@ mod tests {
     impl App {
         /// What `revb md` gives for `url`, and the calls it took.
         fn read(&self, url: &str, limit: Duration) -> (Result<Value, String>, Vec<String>) {
-            let path = self.dir.path().join("c.sock");
+            let path = self.server.path();
             let mut client = ControlClient::connect(path.to_str().unwrap(), SECRET).unwrap();
             let read = read(&mut client, url, SECRET, limit);
             (read, self.calls.lock().unwrap().clone())

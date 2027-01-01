@@ -587,20 +587,20 @@ pub(crate) mod tests {
             [2.0, 2.0, 70.0],
             [1.0, 1.0, 70.0],
         ]);
-        press("cmd-f", cx);
+        press("secondary-f", cx);
         assert_eq!(shown(&shell, cx), (true, String::new()));
         press("a", cx);
         press("n", cx);
         assert_eq!(shown(&shell, cx), (true, "1/2".to_owned()));
-        press("cmd-g", cx);
+        press("secondary-g", cx);
         assert_eq!(shown(&shell, cx), (true, "2/2".to_owned()));
         // Past the end the page answers with the first match again.
         press("enter", cx);
         assert_eq!(shown(&shell, cx), (true, "1/2".to_owned()));
-        press("cmd-shift-g", cx);
+        press("secondary-shift-g", cx);
         assert_eq!(shown(&shell, cx), (true, "2/2".to_owned()));
         // The text is selected when the bar is open already: typing replaces it.
-        press("cmd-f", cx);
+        press("secondary-f", cx);
         press("b", cx);
         assert_eq!(
             pages.searches(),
@@ -618,8 +618,8 @@ pub(crate) mod tests {
     #[gpui::test]
     fn cmd_g_is_a_key_of_the_page_while_the_bar_is_closed(cx: &mut TestAppContext) {
         let (shell, pages, cx) = shell(cx);
-        press("cmd-g", cx);
-        press("cmd-shift-g", cx);
+        press("secondary-g", cx);
+        press("secondary-shift-g", cx);
         assert_eq!(shown(&shell, cx), (false, String::new()));
         assert_eq!(pages.searches(), []);
         let keys = shell.read_with(cx, |shell, _| shell.page_keys.clone());
@@ -630,7 +630,7 @@ pub(crate) mod tests {
     fn escape_ends_the_search_and_gives_the_keyboard_to_the_page(cx: &mut TestAppContext) {
         let (shell, pages, cx) = shell(cx);
         pages.answers.borrow_mut().push_back([1.0, 2.0, 0.0]);
-        press("cmd-f", cx);
+        press("secondary-f", cx);
         assert!(!page_has_keyboard(&shell, cx));
         press("a", cx);
         pages.searches();
@@ -639,7 +639,7 @@ pub(crate) mod tests {
         assert!(page_has_keyboard(&shell, cx));
         assert_eq!(pages.searches(), [search("a", None, None)]);
         // Without a search the selection is the user's own and nothing is run.
-        press("cmd-f", cx);
+        press("secondary-f", cx);
         press("escape", cx);
         assert_eq!(pages.searches(), []);
     }
@@ -647,7 +647,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn a_tab_switch_ends_the_search_of_the_tab_that_is_left(cx: &mut TestAppContext) {
         let (shell, pages, cx) = shell(cx);
-        press("cmd-f", cx);
+        press("secondary-f", cx);
         press("a", cx);
         assert_eq!(pages.searches(), [search("a", Some(0), None)]);
         show_tab(&shell, 2, cx);
@@ -655,7 +655,7 @@ pub(crate) mod tests {
         assert!(page_has_keyboard(&shell, cx));
         assert_eq!(pages.searches(), [search("a", None, None)]);
         // The other tab starts a search of its own, whatever the first one still answers.
-        press("cmd-f", cx);
+        press("secondary-f", cx);
         press("enter", cx);
         pages.answer(answer([3.0, 9.0, 400.0]), cx);
         assert_eq!(shown(&shell, cx), (true, String::new()));
@@ -665,7 +665,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn typing_faster_than_the_page_answers_sends_only_the_newest_text(cx: &mut TestAppContext) {
         let (shell, pages, cx) = shell(cx);
-        press("cmd-f", cx);
+        press("secondary-f", cx);
         press("a", cx);
         press("p", cx);
         press("p", cx);
@@ -681,7 +681,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn the_count_of_an_older_text_is_not_shown_for_a_newer_one(cx: &mut TestAppContext) {
         let (shell, pages, cx) = shell(cx);
-        press("cmd-f", cx);
+        press("secondary-f", cx);
         press("a", cx);
         press("b", cx);
         pages.answer(answer([1.0, 9.0, 0.0]), cx);
@@ -693,10 +693,10 @@ pub(crate) mod tests {
     #[gpui::test]
     fn an_answer_to_a_search_that_ended_is_dropped(cx: &mut TestAppContext) {
         let (shell, pages, cx) = shell(cx);
-        press("cmd-f", cx);
+        press("secondary-f", cx);
         press("a", cx);
         press("escape", cx);
-        press("cmd-f", cx);
+        press("secondary-f", cx);
         press("enter", cx);
         pages.searches();
         pages.answer(answer([3.0, 9.0, 400.0]), cx);
@@ -713,7 +713,7 @@ pub(crate) mod tests {
     fn a_long_search_goes_on_piece_by_piece(cx: &mut TestAppContext) {
         let (shell, pages, cx) = shell(cx);
         pages.answers.borrow_mut().push_back([1.0, 9.0, 0.0]);
-        press("cmd-f", cx);
+        press("secondary-f", cx);
         press("a", cx);
         press("b", cx);
         assert_eq!(shown(&shell, cx), (true, "1/9".to_owned()));
@@ -738,7 +738,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn a_page_that_never_ends_a_search_is_not_asked_for_ever(cx: &mut TestAppContext) {
         let (shell, pages, cx) = shell(cx);
-        press("cmd-f", cx);
+        press("secondary-f", cx);
         for (key, said) in [("a", JSValue::Boolean(true)), ("b", JSValue::Null)] {
             press(key, cx);
             let mut asked = 0;
@@ -760,7 +760,7 @@ pub(crate) mod tests {
     fn what_waits_in_the_page_has_another_name_in_each_search(cx: &mut TestAppContext) {
         let (_, pages, cx) = shell(cx);
         for key in ["a", "enter"] {
-            press("cmd-f", cx);
+            press("secondary-f", cx);
             press(key, cx);
             pages.answer(PAUSED, cx);
             pages.answer(answer([1.0, 2.0, 0.0]), cx);
@@ -777,7 +777,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn a_newer_text_does_not_wait_for_the_rest_of_a_search(cx: &mut TestAppContext) {
         let (_, pages, cx) = shell(cx);
-        press("cmd-f", cx);
+        press("secondary-f", cx);
         press("a", cx);
         press("b", cx);
         pages.answer(PAUSED, cx);
@@ -788,7 +788,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn a_page_loaded_between_two_pieces_is_searched_from_its_start(cx: &mut TestAppContext) {
         let (shell, pages, cx) = shell(cx);
-        press("cmd-f", cx);
+        press("secondary-f", cx);
         press("a", cx);
         pages.answer(PAUSED, cx);
         pages.answer(Ok(JSValue::Null), cx);
@@ -809,7 +809,7 @@ pub(crate) mod tests {
             });
             cx.run_until_parked();
         };
-        press("cmd-f", cx);
+        press("secondary-f", cx);
         press("a", cx);
         // Another tab closed: the shown one stays, and so does the keyboard in the bar.
         comes_to_the_front(1, cx);
@@ -829,7 +829,7 @@ pub(crate) mod tests {
     fn a_page_that_cannot_be_searched_shows_no_old_count(cx: &mut TestAppContext) {
         let (shell, pages, cx) = shell(cx);
         pages.answers.borrow_mut().push_back([3.0, 12.0, 0.0]);
-        press("cmd-f", cx);
+        press("secondary-f", cx);
         press("a", cx);
         press("b", cx);
         pages.answer(Err("the page went away".to_owned()), cx);

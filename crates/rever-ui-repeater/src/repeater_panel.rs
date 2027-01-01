@@ -1827,7 +1827,7 @@ mod tests {
         );
         // The second line reads `  "id": "abc-123"`: the value is its columns 9 to 16.
         drag_in_field(&mut stage, &field, 1.0, 9.0, 16.0);
-        stage.cx.simulate_keystrokes("cmd-c");
+        stage.cx.simulate_keystrokes("secondary-c");
         assert_eq!(clipboard(&mut stage), Some("abc-123".to_owned()));
         // The field only shows the body: a key changes nothing.
         stage.cx.simulate_input("x");
@@ -1850,7 +1850,7 @@ mod tests {
             .read_with(stage.cx, |panel, _| panel.response_headers.clone());
         // The line reads `content-type: application/json`.
         drag_in_field(&mut stage, &field, 0.0, 14.0, 30.0);
-        stage.cx.simulate_keystrokes("cmd-c");
+        stage.cx.simulate_keystrokes("secondary-c");
         assert_eq!(clipboard(&mut stage), Some("application/json".to_owned()));
     }
 
@@ -2049,7 +2049,7 @@ mod tests {
     fn erasing_header_name_removes_row_and_next_row_takes_its_place(cx: &mut TestAppContext) {
         let mut stage = open(cx, Ok(ok_response()), true);
         stage.click("repeater-header-key-0");
-        stage.cx.simulate_keystrokes("cmd-a backspace");
+        stage.cx.simulate_keystrokes("secondary-a backspace");
         assert_eq!(stage.active().headers, headers(&[("x-token", "abc")]));
         assert_eq!(
             stage.header_fields(),
@@ -2113,12 +2113,12 @@ mod tests {
     fn editing_body_updates_store_and_erasing_it_removes_body(cx: &mut TestAppContext) {
         let mut stage = open(cx, Ok(ok_response()), true);
         stage.click("repeater-body");
-        stage.cx.simulate_keystrokes("cmd-a");
+        stage.cx.simulate_keystrokes("secondary-a");
         stage.cx.simulate_input("a=1");
         stage.cx.simulate_keystrokes("enter");
         stage.cx.simulate_input("b=2");
         assert_eq!(stage.active().body.as_deref(), Some("a=1\nb=2"));
-        stage.cx.simulate_keystrokes("cmd-a backspace");
+        stage.cx.simulate_keystrokes("secondary-a backspace");
         assert_eq!(stage.active().body, None);
     }
 
@@ -2131,7 +2131,7 @@ mod tests {
         });
         stage.cx.run_until_parked();
         stage.click("repeater-body");
-        stage.cx.simulate_keystrokes("cmd-a right");
+        stage.cx.simulate_keystrokes("secondary-a right");
         stage.cx.simulate_input("!");
         assert_eq!(stage.active().body, Some(format!("{body}!")));
     }
@@ -2237,7 +2237,7 @@ mod tests {
             (active.body.as_deref(), active.body_base64),
             (Some("iVD/iVD/"), true)
         );
-        stage.cx.simulate_keystrokes("cmd-a backspace");
+        stage.cx.simulate_keystrokes("secondary-a backspace");
         stage.cx.simulate_input("a=1");
         let active = stage.active();
         assert_eq!(
@@ -2369,7 +2369,7 @@ mod tests {
         let mut stage = open(cx, Ok(ok_response()), true);
         stage.click("repeater-send");
         stage.click("repeater-url");
-        stage.cx.simulate_keystrokes("cmd-a");
+        stage.cx.simulate_keystrokes("secondary-a");
         stage.cx.simulate_input("https://other.test/");
         stage.click("repeater-header-remove-0");
         assert_eq!(stage.active().url, "https://other.test/");

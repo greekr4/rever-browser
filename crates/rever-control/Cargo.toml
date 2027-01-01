@@ -10,9 +10,26 @@ rever-tools-api = { path = "../rever-tools-api" }
 # Profile rules and catalog header modes.
 rever-tool-profile = { path = "../rever-tool-profile" }
 serde = { version = "1", features = ["derive"] }
-# The control socket's peer pid and its parents.
-libc = "0.2"
 serde_json = { version = "1", features = ["preserve_order"] }
+
+# The control socket's peer pid and its parents.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# The named pipe that is the control socket of Windows, and whose process calls.
+[target.'cfg(windows)'.dependencies]
+rever-core = { path = "../rever-core" }
+windows-sys = { version = "0.61", features = [
+    "Wdk_Storage_FileSystem",
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Kernel",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 # The paging and profile tests drive tools on a current-thread runtime.

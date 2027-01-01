@@ -1055,12 +1055,12 @@ mod tests {
         let (area, cx) = open(cx);
         let submitted = submissions(&area, cx);
         cx.simulate_input("ab");
-        cx.simulate_keystrokes("cmd-enter ctrl-enter alt-enter");
+        cx.simulate_keystrokes("secondary-enter ctrl-enter alt-enter");
         assert_eq!(*submitted.borrow(), ["ab", "ab", "ab"]);
         // 줄은 바뀌지 않는다(preventDefault).
         assert_eq!(text(&area, cx), "ab");
         // shift 가 끼면 제출이 아니다.
-        cx.simulate_keystrokes("cmd-shift-enter");
+        cx.simulate_keystrokes("secondary-shift-enter");
         assert_eq!(submitted.borrow().len(), 3);
     }
 
@@ -1072,7 +1072,7 @@ mod tests {
             area.replace_and_mark_text_in_range(None, "한", Some(1..1), window, cx)
         });
         cx.run_until_parked();
-        cx.simulate_keystrokes("enter cmd-enter");
+        cx.simulate_keystrokes("enter secondary-enter");
         assert!(submitted.borrow().is_empty());
         assert_eq!(text(&area, cx), "한");
         // 조합이 확정되면 다시 제출된다.
@@ -1112,7 +1112,7 @@ mod tests {
     fn backspace_at_start_is_not_an_edit(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "a\r\nb");
-        cx.simulate_keystrokes("cmd-a left backspace");
+        cx.simulate_keystrokes("secondary-a left backspace");
         assert_eq!(text(&area, cx), "a\r\nb");
         cx.simulate_keystrokes("delete");
         assert_eq!(text(&area, cx), "\nb");
@@ -1180,15 +1180,15 @@ mod tests {
         cx.write_to_clipboard(ClipboardItem::new_string(
             "SEND\r\nid:1\n\nbody\rend".into(),
         ));
-        cx.simulate_keystrokes("cmd-v");
+        cx.simulate_keystrokes("secondary-v");
         // CRLF 와 홀로 있는 CR 은 textarea 처럼 LF 가 된다.
         assert_eq!(text(&area, cx), "SEND\nid:1\n\nbody\nend");
-        cx.simulate_keystrokes("cmd-a cmd-x");
+        cx.simulate_keystrokes("secondary-a secondary-x");
         assert_eq!(text(&area, cx), "");
         cx.write_to_clipboard(ClipboardItem::new_string("SEND\r\nid:1\n\nbody".into()));
-        cx.simulate_keystrokes("cmd-v");
+        cx.simulate_keystrokes("secondary-v");
         assert_eq!(text(&area, cx), "SEND\nid:1\n\nbody");
-        cx.simulate_keystrokes("cmd-a cmd-x");
+        cx.simulate_keystrokes("secondary-a secondary-x");
         assert_eq!(text(&area, cx), "");
         let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
         assert_eq!(clipboard.as_deref(), Some("SEND\nid:1\n\nbody"));

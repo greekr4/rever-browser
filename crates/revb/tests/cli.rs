@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 
 use rever_control::socket::{self, Access, Reply};
@@ -62,6 +62,36 @@ fn run_code(
     (output.status.code().unwrap_or(-1), out, err)
 }
 
+/// A folder with a short path, for the path of a Unix socket.
+fn short_dir() -> TempDir {
+    #[cfg(unix)]
+    return tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
+    return tempfile::tempdir().unwrap();
+}
+
+/// A process that only runs.
+fn other_process() -> Child {
+    #[cfg(unix)]
+    return Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    #[cfg(windows)]
+    return Command::new("ping")
+        .args(["-n", "60", "127.0.0.1"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+}
+
+/// What the app says of itself in its data folder.
+fn write_endpoint(dir: &TempDir, server: &socket::ControlServer, pid: u32) {
+    let endpoint = json!({"socket": server.path(), "token": SECRET, "version": env!("CARGO_PKG_VERSION"), "pid": pid});
+    std::fs::write(
+        dir.path().join("control-endpoint.json"),
+        endpoint.to_string(),
+    )
+    .unwrap();
+}
+
 /// A server that trusts nobody: revb is an outside caller.
 fn fixture() -> (TempDir, socket::ControlServer) {
     fixture_trusting(None)
@@ -69,14 +99,8 @@ fn fixture() -> (TempDir, socket::ControlServer) {
 
 /// `trusted_root` plays the app: this test process, whose child revb is.
 fn fixture_trusting(trusted_root: Option<u32>) -> (TempDir, socket::ControlServer) {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = short_dir();
     let path = dir.path().join("control.sock");
-    let endpoint = json!({"socket": path, "token": SECRET, "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id()});
-    std::fs::write(
-        dir.path().join("control-endpoint.json"),
-        endpoint.to_string(),
-    )
-    .unwrap();
     let server = socket::serve(&path, SECRET, trusted_root, Arc::new(|call, access, _: &socket::Client| {
         let args = call.args;
         let text = match call.tool.as_str() {
@@ -136,6 +160,7 @@ fn fixture_trusting(trusted_root: Option<u32>) -> (TempDir, socket::ControlServe
         };
         Reply::result(json!({"content":[{"type":"text","text":text}]}))
     })).unwrap();
+    write_endpoint(&dir, &server, std::process::id());
     (dir, server)
 }
 
@@ -160,6 +185,29 @@ fn cold_call_names_the_missing_app_and_the_opt_out_fails_fast() {
     assert!(err.contains("Start the app"), "{err}");
     let err = run_env(&dir, &["list"], "", false, &[("REVER_NO_LAUNCH", "1")]).1;
     assert!(err.contains("Start the app"), "{err}");
+}
+
+/// An agent reads the output of its tools to the end, and Rever outlives the revb that started it.
+#[cfg(windows)]
+#[test]
+fn a_started_app_does_not_keep_the_output_of_revb_open() {
+    let dir = short_dir();
+    let source = dir.path().join("app.rs");
+    let code = "fn main() { std::thread::sleep(std::time::Duration::from_secs(40)) }";
+    std::fs::write(&source, code).unwrap();
+    // Not in `dir`, which is deleted while the app still runs.
+    let app = std::env::temp_dir().join(format!("revb-test-app-{}.exe", std::process::id()));
+    let mut rustc = Command::new("rustc");
+    let built = rustc.arg(&source).arg("-o").arg(&app).status();
+    assert!(built.unwrap().success());
+    let began = std::time::Instant::now();
+    let env = [
+        ("REVER_APP", app.to_str().unwrap()),
+        ("REVER_LAUNCH_TIMEOUT", "2"),
+    ];
+    let (_, err) = run_env(&dir, &["list"], "", false, &env);
+    assert!(err.contains("was not ready after 2s"), "{err}");
+    assert!(began.elapsed().as_secs() < 20, "{:?}", began.elapsed());
 }
 
 #[test]
@@ -232,11 +280,11 @@ fn failed_step_prints_completed_results_and_redacts_secrets() {
 
 #[test]
 fn exposes_only_public_endpoint_fields_and_lists_the_catalog() {
-    let (dir, _server) = fixture();
+    let (dir, server) = fixture();
     let ep = run(&dir, &["endpoint"], "", true).0;
     assert_eq!(
         serde_json::from_str::<Value>(&ep).unwrap(),
-        json!({"socket":dir.path().join("control.sock"), "pid":std::process::id(), "version":env!("CARGO_PKG_VERSION")})
+        json!({"socket":server.path(), "pid":std::process::id(), "version":env!("CARGO_PKG_VERSION")})
     );
     for name in ["list", "--list"] {
         assert_eq!(run(&dir, &[name], "", true).0, "echo\tEcho arguments.\n");
@@ -387,15 +435,9 @@ impl Drop for OutsideApp {
 
 impl OutsideApp {
     fn new(page: Value) -> Self {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = short_dir();
         let path = dir.path().join("control.sock");
-        let process = Command::new("/bin/sleep").arg("60").spawn().unwrap();
-        let endpoint = json!({"socket": path, "token": SECRET, "version": env!("CARGO_PKG_VERSION"), "pid": process.id()});
-        std::fs::write(
-            dir.path().join("control-endpoint.json"),
-            endpoint.to_string(),
-        )
-        .unwrap();
+        let process = other_process();
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = calls.clone();
         let answer = move |call: socket::Call, _: Access, _: &socket::Client| {
@@ -427,6 +469,7 @@ impl OutsideApp {
             })
         };
         let _server = socket::serve(&path, SECRET, None, Arc::new(answer)).unwrap();
+        write_endpoint(&dir, &_server, process.id());
         Self {
             dir,
             _server,
@@ -697,6 +740,7 @@ fn a_revb_the_app_started_runs_writes() {
 }
 
 /// A copy of this revb inside a fake app bundle, as `revb install` expects.
+#[cfg(unix)]
 fn bundled_revb(root: &std::path::Path) -> std::path::PathBuf {
     let exe = root.join("Rever Test.app/Contents/MacOS/revb");
     std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
@@ -705,6 +749,7 @@ fn bundled_revb(root: &std::path::Path) -> std::path::PathBuf {
 }
 
 /// Runs `exe` with a temporary HOME and a PATH without ~/.local/bin.
+#[cfg(unix)]
 fn setup_run(
     exe: &std::path::Path,
     home: &std::path::Path,
@@ -729,9 +774,10 @@ fn setup_run(
     )
 }
 
+#[cfg(unix)]
 #[test]
 fn install_links_revb_writes_skills_and_keeps_an_old_skill_as_a_backup() {
-    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let root = short_dir();
     let exe = bundled_revb(root.path());
     let home = root.path().join("home");
     let old = home.join(".claude/skills/rever");
@@ -822,9 +868,10 @@ fn install_links_revb_writes_skills_and_keeps_an_old_skill_as_a_backup() {
     assert!(home.join(".codex").is_dir());
 }
 
+#[cfg(unix)]
 #[test]
 fn install_stops_before_a_revb_it_did_not_write() {
-    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let root = short_dir();
     let exe = bundled_revb(root.path());
     let home = root.path().join("home");
     std::fs::create_dir_all(home.join(".local/bin")).unwrap();
@@ -845,6 +892,7 @@ fn install_stops_before_a_revb_it_did_not_write() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn install_refuses_a_revb_outside_an_app_bundle() {
     let dir = tempfile::tempdir().unwrap();
@@ -863,17 +911,12 @@ fn the_guide_tells_an_outside_agent_its_limits_and_an_app_agent_it_has_none() {
     let guide = run(&dir, &["skill"], "", true).0;
     assert!(guide.contains(read_only) && !guide.contains(inside));
     // The fixture's endpoint names this test process, and revb is its child.
-    let (dir, _server) = fixture();
+    let (dir, server) = fixture();
     let guide = run(&dir, &["skill"], "", true).0;
     assert!(guide.contains(inside) && !guide.contains(read_only));
     // An app that is not revb's ancestor: outside.
-    let mut other = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-    let endpoint = json!({"socket": dir.path().join("control.sock"), "token": SECRET, "version": "0", "pid": other.id()});
-    std::fs::write(
-        dir.path().join("control-endpoint.json"),
-        endpoint.to_string(),
-    )
-    .unwrap();
+    let mut other = other_process();
+    write_endpoint(&dir, &server, other.id());
     let guide = run(&dir, &["skill"], "", true).0;
     let _ = other.kill();
     let _ = other.wait();
@@ -973,6 +1016,7 @@ fn release_fixture(dir: &std::path::Path, tag: &str, dmg: Option<&str>) -> Strin
     format!("file://{}", file.display())
 }
 
+#[cfg(unix)]
 fn update_check_cache(dir: &TempDir) -> std::path::PathBuf {
     let cache = if cfg!(target_os = "macos") {
         "Library/Caches/revb"
@@ -982,6 +1026,7 @@ fn update_check_cache(dir: &TempDir) -> std::path::PathBuf {
     dir.path().join(cache).join("update-check.json")
 }
 
+#[cfg(unix)]
 #[test]
 fn update_notice_shows_once_a_day_and_never_fails_the_command() {
     let dir = tempfile::tempdir().unwrap();

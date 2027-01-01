@@ -8,6 +8,9 @@
 //! `app` holds the window's state, `panels` the panel crates' views and what they need
 //! from the app, `shell` draws the window.
 
+// No console beside the window: closing it would end Rever before the logins are written.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod agent;
 mod agent_acp;
 mod agent_api;
@@ -47,21 +50,28 @@ mod shot;
 mod storage_host;
 mod summary_store;
 mod trusted_hosts;
+#[cfg(windows)]
+mod windows;
 mod workflow_agents;
 
 use std::ffi::OsString;
-use std::rc::Rc;
 
 use app::Browser;
 use gpui::{
     App, Application, Bounds, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions, point,
     prelude::*, px, size,
 };
-use rever_ui_kit::text_input;
+use rever_ui_kit::{platform::platform, text_input};
 
 fn main() {
     #[cfg(target_os = "macos")]
     allocator::drop_inherited_mode();
+    // Windows has no HOME, and what looks for the Downloads folder asks for it.
+    #[cfg(windows)]
+    if let (None, Some(home)) = (std::env::var_os("HOME"), std::env::var_os("USERPROFILE")) {
+        // SAFETY: no other thread runs yet.
+        unsafe { std::env::set_var("HOME", home) };
+    }
     // API commands answer and exit before any window opens.
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let Some(code) = rever_api_export::cli::run(&args, env!("CARGO_PKG_VERSION")) {
@@ -71,6 +81,9 @@ fn main() {
     let launch = command_line::read(&args).unwrap_or_else(|answer| answer.give());
     // Taken after the start above, which would close the lock's descriptor.
     let data_dir = app::data_dir();
+    // Before the lock, which makes the folder too.
+    #[cfg(windows)]
+    let made_private = rever_core::windows_rights::make_private(&data_dir);
     let _instance = match second_start::take(&data_dir, &launch, second_start::PATIENCE) {
         second_start::Turn::Mine(lock) => lock,
         second_start::Turn::Shown => return,
@@ -82,7 +95,9 @@ fn main() {
             std::process::exit(second_start::NOT_SHOWN);
         }
     };
-    Application::with_platform(Rc::new(gpui_platform_macos::MacPlatform::new(false)))
+    #[cfg(windows)]
+    windows::open_log(&data_dir, made_private);
+    Application::with_platform(platform())
         .with_assets(shell::Assets)
         .run(move |cx: &mut App| {
             text_input::bind_keys(cx);
@@ -136,18 +151,27 @@ fn main() {
             } else {
                 Bounds::centered(None, size(px(1440.0), px(900.0)), cx)
             };
+            // Chrome's look: no title bar, the traffic lights sit in the tab strip. Windows
+            // draws no buttons into a strip, so there the window keeps its title bar.
+            let titlebar = if cfg!(windows) {
+                TitlebarOptions {
+                    title: Some("Rever".into()),
+                    ..Default::default()
+                }
+            } else {
+                TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(
+                        px(14.0),
+                        px((shell::STRIP_HEIGHT - 12.0) / 2.0),
+                    )),
+                }
+            };
             let window = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    // Chrome's look: no title bar, the traffic lights sit in the tab strip.
-                    titlebar: Some(TitlebarOptions {
-                        title: None,
-                        appears_transparent: true,
-                        traffic_light_position: Some(point(
-                            px(14.0),
-                            px((shell::STRIP_HEIGHT - 12.0) / 2.0),
-                        )),
-                    }),
+                    titlebar: Some(titlebar),
                     ..Default::default()
                 },
                 |window, cx| {
