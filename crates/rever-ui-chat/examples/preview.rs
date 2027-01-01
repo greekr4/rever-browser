@@ -1,11 +1,8 @@
 //! Opens this crate's views alone with fixture data. See rever_ui_kit::preview.
 //!
-//! Three chat columns, each with one list open. Left: the session tabs (a busy tab with
-//! a long title, a second agent's tab, an untitled one) and the "+" list of agents.
-//! Middle: the model picker with its full list — ready agents with their models, the
-//! others with an install command, a sign-in command or a key field. Right: the history
-//! menu over saved conversations, and at the bottom a composer with the model chip's
-//! menu open upward.
+//! Two chat columns, each with one list open. Left: the model picker with its full list,
+//! ready agents with their models, the others with an install command, a sign-in command
+//! or a key field. Right: the history menu over saved conversations.
 //!
 //! The permission prompt covers the window, so it comes up after three seconds
 //! (`REVER_PREVIEW_PROMPT=1` shows it from the start, `=0` never): two requests wait in
@@ -16,16 +13,14 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gpui::{AnyView, App, Context, Entity, Task, Window, div, prelude::*, px};
+use gpui::{App, Context, Entity, Task, Window, div, prelude::*, px};
 use rever_chat_core::acp_permission::{ApproveOptions, PermissionStore};
 use rever_chat_core::red_team_mode::RedTeamMode;
 use rever_tool_profile::tool_profile_line::ToolProfileId;
 use rever_ui_chat::chat_history_menu::{
     ChatHistoryEvent, ChatHistoryMenu, ChatHistoryMenuProps, HistoryRow,
 };
-use rever_ui_chat::chat_tabs::{ChatTabMeta, ChatTabs, ChatTabsEvent, PanelSpec};
 use rever_ui_chat::model_catalog::{LiveModel, ModelCatalog, ModelCatalogStore, ModelsHost};
-use rever_ui_chat::model_menu::{MenuModel, ModelMenu, ModelMenuEvent, ModelMenuProps};
 use rever_ui_chat::model_picker::{
     AgentHealth, AgentHealthStatus, KeyProvider, ModelPicker, ModelPickerEvent, ModelPickerHost,
     ModelPickerProps,
@@ -44,7 +39,7 @@ use rever_ui_state::constants::{ACP_AGENTS, AcpAgentId};
 use rever_ui_state::{MemoryStorage, Storage};
 use serde_json::{Value, json};
 
-const WIDTH: f32 = 1280.0;
+const WIDTH: f32 = 860.0;
 const HEIGHT: f32 = 860.0;
 const BAR: f32 = 30.0;
 const COLUMN: f32 = 400.0;
@@ -190,50 +185,12 @@ fn claude_catalog() -> Option<ModelCatalog> {
     .ok()
 }
 
-/// Stands in for a chat panel: says what it was made from.
-struct FakePanel {
-    spec: PanelSpec,
-    look: LookFn,
-}
-
-impl Render for FakePanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::resolve((self.look)(cx).theme_mode, window.appearance());
-        div()
-            .p(px(12.0))
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .text_size(px(12.0))
-            .line_height(px(16.0))
-            .text_color(theme.text_dim)
-            .child(format!("chat panel of {}", self.spec.tab_id))
-            .child(format!("restore last conversation: {}", self.spec.restore))
-            .child(format!(
-                "opened with: {}",
-                self.spec
-                    .initial_agent
-                    .map_or("(its own choice)", AcpAgentId::as_str)
-            ))
-    }
-}
-
-/// The composer's model state, changed by the model menu's events.
-#[derive(Clone)]
-struct ModelState {
-    model_id: String,
-    effort: Option<String>,
-    fast_mode: bool,
-}
-
 struct Preview {
     look: LookFn,
     last: Rc<RefCell<String>>,
     profile: ToolProfileId,
-    tabs: Entity<ChatTabs>,
     picker: Entity<ModelPicker>,
     history: Entity<ChatHistoryMenu>,
-    model_menu: Entity<ModelMenu>,
     prompt: Entity<PermissionPrompt>,
 }
 
@@ -301,51 +258,6 @@ impl Preview {
         let mut profile = ToolProfileStore::load(main.as_ref());
         let _ = profile.set_profile(main.as_ref(), ToolProfileId::Probe);
 
-        // ── Session tabs ────────────────────────────────────────────────────
-        let tabs = cx.new(|cx| {
-            let panel_look = look.clone();
-            let mut tabs = ChatTabs::new(
-                move |spec, _, cx| -> AnyView {
-                    let look = panel_look.clone();
-                    cx.new(|_| FakePanel { spec, look }).into()
-                },
-                main.clone(),
-                |_| Some(column(0)),
-                look.clone(),
-                window,
-                cx,
-            );
-            tabs.add(AcpAgentId::Codex, window, cx);
-            tabs.add(AcpAgentId::Glm, window, cx);
-            tabs.activate("chat-1", cx);
-            tabs.set_meta(
-                "chat-1",
-                ChatTabMeta {
-                    title: "Reverse the login flow of shop.example".into(),
-                    agent_id: AcpAgentId::ClaudeCode,
-                    busy: true,
-                },
-                cx,
-            );
-            tabs.set_meta(
-                "chat-2",
-                ChatTabMeta {
-                    title: "Signing key".into(),
-                    agent_id: AcpAgentId::Codex,
-                    busy: false,
-                },
-                cx,
-            );
-            let picker = tabs.picker().clone();
-            picker.update(cx, |picker, cx| picker.set_open(true, window, cx));
-            tabs
-        });
-        cx.subscribe(&tabs, {
-            let say = say.clone();
-            move |_, _, event: &ChatTabsEvent, cx| say(format!("tabs: {event:?}"), cx)
-        })
-        .detach();
-
         // ── Model picker ────────────────────────────────────────────────────
         let chosen = Rc::new(RefCell::new((AcpAgentId::ClaudeCode, "Opus".to_owned())));
         let picker = cx.new(|cx| {
@@ -358,11 +270,10 @@ impl Preview {
                         chip_name: Some(name.clone()),
                         model_name: Some(name),
                         disabled: false,
-                        new_tab: false,
-                        column: Some(column(1)),
+                        column: Some(column(0)),
                     }
                 },
-                main.clone(),
+                main,
                 look.clone(),
                 cx,
             );
@@ -372,9 +283,8 @@ impl Preview {
         cx.subscribe(&picker, {
             let (say, chosen) = (say.clone(), chosen.clone());
             move |_, _, event: &ModelPickerEvent, cx| {
-                if let ModelPickerEvent::Selected { agent_id, name, .. } = event {
-                    *chosen.borrow_mut() = (*agent_id, name.clone());
-                }
+                let ModelPickerEvent::Selected { agent_id, name, .. } = event;
+                *chosen.borrow_mut() = (*agent_id, name.clone());
                 say(format!("picker: {event:?}"), cx);
             }
         })
@@ -408,7 +318,7 @@ impl Preview {
                         .collect(),
                     current_id: current.borrow().clone(),
                     disabled: false,
-                    column: Some(column(2)),
+                    column: Some(column(1)),
                 },
                 look.clone(),
             );
@@ -426,65 +336,6 @@ impl Preview {
                     }
                 }
                 say(format!("history: {event:?}"), cx);
-            }
-        })
-        .detach();
-
-        // ── Model menu ──────────────────────────────────────────────────────
-        let model = Rc::new(RefCell::new(ModelState {
-            model_id: "opus".into(),
-            effort: Some("high".into()),
-            fast_mode: true,
-        }));
-        let model_menu = cx.new(|cx| {
-            let (model, main) = (model.clone(), main.clone());
-            let mut menu = ModelMenu::new(
-                move |_| {
-                    let state = model.borrow().clone();
-                    let models: Vec<MenuModel> = main
-                        .catalog
-                        .borrow()
-                        .agent_models(AcpAgentId::ClaudeCode)
-                        .iter()
-                        .map(MenuModel::from)
-                        .collect();
-                    let label = models
-                        .iter()
-                        .find(|m| m.model_id == state.model_id)
-                        .map_or_else(|| "Claude Code".to_owned(), |m| m.name.clone());
-                    ModelMenuProps {
-                        agent_id: AcpAgentId::ClaudeCode,
-                        models,
-                        current_model_id: Some(state.model_id),
-                        label,
-                        effort: state.effort,
-                        fast_mode: state.fast_mode,
-                        live: true,
-                        disabled: false,
-                        panel: Some(Span {
-                            left: column(2).left + 12.0,
-                            right: column(2).right - 12.0,
-                        }),
-                    }
-                },
-                look.clone(),
-                cx,
-            );
-            menu.set_open(true, window, cx);
-            menu
-        });
-        cx.subscribe(&model_menu, {
-            let say = say.clone();
-            move |_, _, event: &ModelMenuEvent, cx| {
-                {
-                    let mut state = model.borrow_mut();
-                    match event {
-                        ModelMenuEvent::Model(m) => state.model_id = m.model_id.clone(),
-                        ModelMenuEvent::Effort(level) => state.effort = Some(level.clone()),
-                        ModelMenuEvent::FastMode(on) => state.fast_mode = *on,
-                    }
-                }
-                say(format!("model menu: {event:?}"), cx);
             }
         })
         .detach();
@@ -561,10 +412,8 @@ impl Preview {
             look,
             last,
             profile: profile.profile(),
-            tabs,
             picker,
             history,
-            model_menu,
             prompt,
         }
     }
@@ -677,36 +526,6 @@ impl Render for Preview {
                     .child(format!("last host call — {}", self.last.borrow())),
             );
 
-        // `.composer`
-        let composer = div()
-            .mx(px(12.0))
-            .mb(px(12.0))
-            .pt(px(10.0))
-            .px(px(12.0))
-            .pb(px(8.0))
-            .flex()
-            .flex_col()
-            .flex_none()
-            .gap(px(6.0))
-            .rounded(px(16.0))
-            .border_1()
-            .border_color(theme.border_2)
-            .bg(theme.chrome_toolbar)
-            .child(
-                div()
-                    .text_size(px(14.0))
-                    .text_color(theme.text_dim)
-                    .child(look.lang.t("chat.placeholder")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .child(div().flex_1())
-                    .child(self.model_menu.clone()),
-            );
-
         div()
             .size_full()
             .relative()
@@ -717,9 +536,8 @@ impl Render for Preview {
             .text_size(px(13.0))
             .font_family(".SystemUIFont")
             .child(bar)
-            .child(aside(0).child(self.tabs.clone()))
             .child(
-                aside(1)
+                aside(0)
                     .child(
                         header()
                             .child(label("ModelPicker"))
@@ -728,16 +546,14 @@ impl Render for Preview {
                     .child(div().flex_1()),
             )
             .child(
-                aside(2)
+                aside(1)
                     .child(
                         header()
                             .child(label("ChatHistoryMenu"))
                             .child(div().flex_1())
                             .child(self.history.clone()),
                     )
-                    .child(div().flex_1())
-                    .child(div().px(px(12.0)).pb(px(4.0)).child(label("ModelMenu")))
-                    .child(composer),
+                    .child(div().flex_1()),
             )
             .child(self.prompt.clone())
     }

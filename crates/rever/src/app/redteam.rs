@@ -2635,7 +2635,6 @@ pub(super) fn scan_picker_props(browser: &WeakEntity<Browser>, cx: &App) -> Mode
         chip_name,
         // A running scan already spawned its sessions on a model.
         disabled: running,
-        new_tab: false,
         column: None,
     }
 }

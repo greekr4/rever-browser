@@ -1,35 +1,23 @@
 //! Opens this crate's views alone with fixture data. See rever_ui_kit::preview.
 //!
-//! The toolbar holds the ⋮ menu, open. The page area holds a composer card with two
-//! chip selects (the second one open) and the bot-check button with its menu open. The copy confirmation fires
-//! every 1.7 seconds and page notices keep arriving, so a capture shows them at almost
-//! any moment (the confirmation is faint in the last 0.3 seconds of each round). The
-//! line at the top of the page area names the last thing a widget asked the host to do.
+//! The toolbar holds the ⋮ menu, open. Page notices keep arriving, so a capture shows them
+//! at almost any moment. The line at the top of the page area names the last thing a widget
+//! asked the host to do.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::{App, Context, Entity, SharedString, Window, div, prelude::*, px};
+use gpui::{App, Context, Entity, Window, div, prelude::*, px};
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::{Theme, ThemeMode};
 use rever_ui_menus::app_menu::{AppMenu, AppMenuItem, AppMenuProps};
-use rever_ui_menus::bot_check_button::BotCheckButton;
-use rever_ui_menus::chip_select::{ChipOption, ChipSelect, ChipSelectProps};
-use rever_ui_menus::copy_toast::{CopyToast, ElementCopied, Rect};
 use rever_ui_menus::page_event_toast::{Download, PageEvent, PageEventToast};
 use rever_ui_menus::ui::{Look, LookFn};
 
 const WIDTH: f32 = 1000.0;
 const HEIGHT: f32 = 640.0;
 const TOOLBAR: f32 = 46.0;
-/// The "picked element" the copy outline frames, in page coordinates.
-const PICKED: Rect = Rect {
-    x: 380.0,
-    y: 70.0,
-    width: 240.0,
-    height: 44.0,
-};
 
 fn notices() -> Vec<PageEvent> {
     let download = |id, filename: &str, state: &str| PageEvent::Download {
@@ -56,10 +44,6 @@ struct Preview {
     look: Rc<Cell<Look>>,
     last: Rc<RefCell<String>>,
     menu: Entity<AppMenu>,
-    permission: Entity<ChipSelect>,
-    profile: Entity<ChipSelect>,
-    botcheck: Entity<BotCheckButton>,
-    copy: Entity<CopyToast>,
     notices: Entity<PageEventToast>,
 }
 
@@ -149,94 +133,6 @@ impl Preview {
             menu
         });
 
-        let chip = |cx: &mut Context<Self>,
-                    icon: &'static str,
-                    title: &'static str,
-                    options: &'static [(&'static str, &'static str, &'static str)],
-                    open: bool| {
-            let value = Rc::new(RefCell::new(SharedString::from(
-                options.first().map_or("", |option| option.0),
-            )));
-            let (look, say, chosen) = (look.clone(), say.clone(), value.clone());
-            let look_fn = look_fn.clone();
-            cx.new(|cx| {
-                let mut select = ChipSelect::new(
-                    move |_| {
-                        let lang = look.get().lang;
-                        ChipSelectProps {
-                            icon: Some(icon),
-                            value: value.borrow().clone(),
-                            options: options
-                                .iter()
-                                .map(|(value, label, hint)| {
-                                    ChipOption::new(*value, lang.t(label)).hint(lang.t(hint))
-                                })
-                                .collect(),
-                            title: lang.t(title).into(),
-                            disabled: false,
-                            collapsed: false,
-                        }
-                    },
-                    move |value, _, cx| {
-                        *chosen.borrow_mut() = value.to_owned().into();
-                        say(format!("select: {value}"), cx);
-                    },
-                    look_fn,
-                );
-                select.set_open(open, cx);
-                select
-            })
-        };
-        let permission = chip(
-            cx,
-            "shield",
-            "chat.perm.label",
-            &[
-                ("auto", "chat.perm.auto", "chat.perm.auto.hint"),
-                ("manual", "chat.perm.manual", "chat.perm.manual.hint"),
-            ],
-            false,
-        );
-        let profile = chip(
-            cx,
-            "wrench",
-            "tools.profile.label",
-            &[
-                ("browse", "tools.profile.browse", "tools.profile.tip.browse"),
-                (
-                    "reverse",
-                    "tools.profile.reverse",
-                    "tools.profile.tip.reverse",
-                ),
-                ("probe", "tools.profile.probe", "tools.profile.tip.probe"),
-            ],
-            true,
-        );
-
-        let botcheck = cx.new(|cx| {
-            let say = say.clone();
-            let mut button = BotCheckButton::new(
-                move |url, _, cx| say(format!("navigate: {url}"), cx),
-                look_fn.clone(),
-            );
-            button.set_open(true, cx);
-            button
-        });
-
-        let copy = cx.new(|_| {
-            CopyToast::new(
-                |_| {
-                    Some(Rect {
-                        x: 0.0,
-                        y: TOOLBAR,
-                        width: WIDTH,
-                        height: HEIGHT - TOOLBAR,
-                    })
-                },
-                look_fn.clone(),
-            )
-        });
-
         let notices_view = cx.new(|_| {
             let say = say.clone();
             PageEventToast::new(
@@ -245,8 +141,8 @@ impl Preview {
             )
         });
 
-        // Four at once (one more than fits), then one more with each copy confirmation.
-        let (copy_loop, notices_loop) = (copy.clone(), notices_view.clone());
+        // Four at once (one more than fits), then one more every 1.7 seconds.
+        let notices_loop = notices_view.clone();
         cx.spawn(async move |_, cx| {
             let all = notices();
             let mut next = 0;
@@ -261,12 +157,6 @@ impl Preview {
             };
             push(4, cx);
             loop {
-                let payload = ElementCopied {
-                    rect: Some(PICKED),
-                    selector: Some("#picked".into()),
-                    reference: None,
-                };
-                copy_loop.update(cx, |toast, cx| toast.element_copied(&payload, cx));
                 cx.background_executor()
                     .timer(Duration::from_millis(1700))
                     .await;
@@ -279,10 +169,6 @@ impl Preview {
             look,
             last,
             menu,
-            permission,
-            profile,
-            botcheck,
-            copy,
             notices: notices_view,
         }
     }
@@ -314,65 +200,13 @@ impl Render for Preview {
             .child(label("AppMenu"))
             .child(self.menu.clone());
 
-        // `.composer`
-        let composer = div()
-            .absolute()
-            .left(px(360.0))
-            .top(px(360.0))
-            .w(px(300.0))
-            .pt(px(10.0))
-            .px(px(12.0))
-            .pb(px(8.0))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .rounded(px(16.0))
-            .border_1()
-            .border_color(theme.border_2)
-            .bg(theme.chrome_toolbar)
-            .child(
-                div()
-                    .text_size(px(14.0))
-                    .text_color(theme.text_dim)
-                    .child("ChipSelect (composer row)"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .child(self.permission.clone())
-                    .child(self.profile.clone()),
-            );
-
-        let page = div()
-            .flex_1()
-            .min_h_0()
-            .relative()
-            .child(
-                div()
-                    .p(px(12.0))
-                    .text_size(px(12.0))
-                    .text_color(theme.text_dim)
-                    .child(format!("last host call — {}", self.last.borrow())),
-            )
-            .child(
-                // The element the copy confirmation outlines.
-                div()
-                    .absolute()
-                    .left(px(PICKED.x))
-                    .top(px(PICKED.y))
-                    .w(px(PICKED.width))
-                    .h(px(PICKED.height))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(theme.surface_2)
-                    .text_size(px(12.0))
-                    .child("picked element (CopyToast)"),
-            )
-            .child(composer)
-            .child(self.botcheck.clone());
+        let page = div().flex_1().min_h_0().relative().child(
+            div()
+                .p(px(12.0))
+                .text_size(px(12.0))
+                .text_color(theme.text_dim)
+                .child(format!("last host call — {}", self.last.borrow())),
+        );
 
         div()
             .size_full()
@@ -384,7 +218,6 @@ impl Render for Preview {
             .font_family(".SystemUIFont")
             .child(toolbar)
             .child(page)
-            .child(self.copy.clone())
             .child(self.notices.clone())
     }
 }

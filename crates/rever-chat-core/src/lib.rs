@@ -1,9 +1,7 @@
-//! Chat logic ported from src/renderer/src/ai: update mapping, permissions, Red Team modes, without GPUI
+//! Chat logic ported from src/renderer/src/ai: permissions, Red Team modes, without GPUI
 
 use serde_json::Value;
 
-pub mod acp_background;
-pub mod acp_map_update;
 pub mod acp_permission;
 pub mod format_error;
 pub mod provider_notice;

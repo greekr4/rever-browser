@@ -266,7 +266,7 @@ fn own_word(name: &str, before: &str) -> bool {
         || CHECKS.iter().any(|check| check.id == name)
 }
 
-/// `text` with secrets masked: the session log's patterns (tokens, keys, PII) and the value
+/// `text` with secrets masked: the patterns of `secret_scan` (tokens, keys, PII) and the value
 /// of any secret header ([`secret_header`]) written in it, whatever the value looks like.
 pub(crate) fn scrub(text: &str) -> String {
     let mut out = String::with_capacity(text.len());

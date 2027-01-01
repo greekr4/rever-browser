@@ -3,7 +3,7 @@ name = "rever-chat-core"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "Chat logic ported from src/renderer/src/ai: update mapping, permissions, Red Team modes, without GPUI"
+description = "Chat logic ported from src/renderer/src/ai: permissions, Red Team modes, without GPUI"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

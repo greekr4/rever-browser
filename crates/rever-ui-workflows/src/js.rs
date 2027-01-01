@@ -1,4 +1,4 @@
-//! JavaScript semantics the ported code relies on: `trim`, truthiness, `String(value)`,
+//! JavaScript semantics the ported code relies on: `trim`, `String(value)`,
 //! number formatting, `JSON.stringify(value, null, 2)` and UTF-16 slicing.
 
 use rever_ui_state::format_json::try_pretty;
@@ -25,17 +25,6 @@ pub(crate) fn is_js_whitespace(c: char) -> bool {
 
 pub(crate) fn js_trim(text: &str) -> &str {
     text.trim_matches(is_js_whitespace)
-}
-
-/// `!!value` for a JSON value. `None` is `undefined`.
-pub(crate) fn js_truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(flag)) => *flag,
-        Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
-        Some(Value::String(text)) => !text.is_empty(),
-        Some(Value::Array(_) | Value::Object(_)) => true,
-    }
 }
 
 /// `Number.prototype.toString()`: the shortest digits that read back as the same
@@ -142,17 +131,6 @@ mod tests {
         assert_eq!(js_trim("\u{feff} a b \u{3000}\n"), "a b");
         // U+0085는 Rust에서만 공백이다.
         assert_eq!(js_trim("\u{85}a\u{85}"), "\u{85}a\u{85}");
-    }
-
-    #[test]
-    fn truthiness_matches_javascript() {
-        for falsy in [json!(null), json!(false), json!(0), json!(0.0), json!("")] {
-            assert!(!js_truthy(Some(&falsy)), "{falsy}");
-        }
-        assert!(!js_truthy(None));
-        for truthy in [json!(true), json!(1), json!("0"), json!([]), json!({})] {
-            assert!(js_truthy(Some(&truthy)), "{truthy}");
-        }
     }
 
     #[test]

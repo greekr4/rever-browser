@@ -1,4 +1,4 @@
-use crate::{RobotsPolicy, RobotsTxt, robots_request_target, robots_txt_url};
+use crate::{RobotsTxt, robots_request_target};
 use url::Url;
 
 const AGENT: &str = "ReverBot/1.0";
@@ -267,79 +267,6 @@ fn unencoded_pattern_matches_encoded_request_target() {
 fn leaves_lone_percent_sign_as_is() {
     let robots = "User-agent: *\nDisallow: /100%discount\n";
     assert!(!allows(robots, "/100%discount"));
-}
-
-#[test]
-fn http_status_selects_policy() {
-    let body = "User-agent: *\nDisallow: /\n";
-
-    // 2xx는 규칙을 실어 온다.
-    assert!(!RobotsPolicy::from_http_status(200, body).allows(AGENT, "/page"));
-    // 4xx는 오리진이 규칙을 내놓지 않았다는 뜻이다.
-    assert_eq!(
-        RobotsPolicy::from_http_status(404, body),
-        RobotsPolicy::AllowAll
-    );
-    assert_eq!(
-        RobotsPolicy::from_http_status(403, body),
-        RobotsPolicy::AllowAll
-    );
-    // 5xx는 규칙이 있었지만 읽지 못했다는 뜻이다.
-    assert_eq!(
-        RobotsPolicy::from_http_status(503, body),
-        RobotsPolicy::DisallowAll
-    );
-    assert_eq!(
-        RobotsPolicy::from_http_status(500, body),
-        RobotsPolicy::DisallowAll
-    );
-}
-
-#[test]
-fn unreachable_robots_file_blocks_everything() {
-    // RFC 9309 §2.3.1.4: 도달 불가능한 오리진의 침묵은 정지 신호다.
-    assert!(!RobotsPolicy::unreachable().allows(AGENT, "/"));
-}
-
-#[test]
-fn allow_all_and_disallow_all_ignore_request_target() {
-    assert!(RobotsPolicy::AllowAll.allows(AGENT, "/anything"));
-    assert!(!RobotsPolicy::DisallowAll.allows(AGENT, "/anything"));
-}
-
-#[test]
-fn robots_url_is_derived_from_origin() {
-    let target = Url::parse("https://example.test/deep/page.html?q=1#frag").expect("valid url");
-    assert_eq!(
-        robots_txt_url(&target).map(String::from).as_deref(),
-        Some("https://example.test/robots.txt")
-    );
-}
-
-#[test]
-fn robots_url_keeps_non_default_port() {
-    let target = Url::parse("http://example.test:8080/page").expect("valid url");
-    assert_eq!(
-        robots_txt_url(&target).map(String::from).as_deref(),
-        Some("http://example.test:8080/robots.txt")
-    );
-}
-
-#[test]
-fn robots_url_drops_credentials() {
-    let target = Url::parse("https://user:secret@example.test/page").expect("valid url");
-    assert_eq!(
-        robots_txt_url(&target).map(String::from).as_deref(),
-        Some("https://example.test/robots.txt")
-    );
-}
-
-#[test]
-fn non_http_schemes_have_no_robots_policy() {
-    for raw in ["file:///tmp/page.html", "data:text/html,hi", "about:blank"] {
-        let target = Url::parse(raw).expect("valid url");
-        assert_eq!(robots_txt_url(&target), None, "{raw} should have no policy");
-    }
 }
 
 #[test]

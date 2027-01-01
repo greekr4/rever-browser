@@ -12,6 +12,7 @@ Local adaptations:
 * Test names translated to Korean per repository convention
 * Test fixture agent tokens renamed from `MoliBot` to `ReverBot`
 * Comment punctuation adjusted to repository style
+* `RobotsPolicy` and `robots_txt_url`, which nothing here calls, left out
 
 [origin]: https://github.com/lexmount/moli/tree/main/moli-robots
 [repo]: https://github.com/lexmount/moli

@@ -3,12 +3,11 @@ name = "rever-ui-chat"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "Chat panel parts: tabs, history menu, model picker, provider icons, permission prompt"
+description = "Chat panel parts: history menu, model picker, provider icons, permission prompt"
 
 [dependencies]
 gpui = { workspace = true }
 rever-ui-kit = { path = "../rever-ui-kit" }
-rever-core = { path = "../rever-core" }
 # The agent and model tables, saved conversations, and `JSON.stringify(value, null, 2)`.
 rever-ui-state = { path = "../rever-ui-state" }
 # The permission queue's ids.

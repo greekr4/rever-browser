@@ -1,23 +1,14 @@
-//! Interface state stores (tabs, settings, drafts) ported from src/renderer/src/stores, without GPUI
+//! Interface state stores (tabs, settings, chats) ported from src/renderer/src/stores, without GPUI
 
 pub mod agent_choice;
-pub mod agent_mode;
 pub mod app_theme;
-pub mod approval_audit;
-pub mod browser_mode;
 pub mod chat_collapsed;
-pub mod chat_draft;
 pub mod chat_history;
 pub mod constants;
 pub mod format_json;
-pub mod navigation_request;
-pub mod notify;
-pub mod scan_mode;
 pub mod spaces;
 pub mod storage;
 pub mod tabs;
-pub mod viewport;
-pub mod webview_theme;
 pub mod ws_sequence;
 
 pub use storage::{FileStorage, MemoryStorage, Storage};

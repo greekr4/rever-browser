@@ -3,7 +3,7 @@ name = "rever-ui-menus"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "Popup menus, chip selects, toasts and small toolbar widgets"
+description = "Popup menus, toasts and small toolbar widgets"
 
 [dependencies]
 gpui = { workspace = true }

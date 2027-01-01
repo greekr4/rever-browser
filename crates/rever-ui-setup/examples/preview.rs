@@ -13,7 +13,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use gpui::{App, Context, Entity, EntityId, Task, Window, div, prelude::*, px};
 use rever_ui_kit::i18n::Lang;
@@ -30,8 +30,7 @@ use rever_ui_setup::proxy_button::ProxyButton;
 use rever_ui_setup::ui::{Look, LookFn};
 use rever_ui_state::agent_choice::AgentChoiceStore;
 use rever_ui_state::constants::AcpAgentId;
-use rever_ui_state::navigation_request::NavigationRequestStore;
-use rever_ui_state::tabs::{AddTabOptions, ProxyConfig, ProxyScheme, TabsStore};
+use rever_ui_state::tabs::{AddTabOptions, NEW_TAB_URL, ProxyConfig, ProxyScheme, Tab};
 use rever_ui_state::{MemoryStorage, Storage};
 
 const WIDTH: f32 = 1000.0;
@@ -43,8 +42,9 @@ const TOOLBAR: f32 = 46.0;
 struct PreviewHost {
     storage: Rc<MemoryStorage>,
     choice: RefCell<AgentChoiceStore>,
-    tabs: RefCell<TabsStore>,
-    navigation: RefCell<NavigationRequestStore>,
+    /// The last one is in front.
+    tabs: RefCell<Vec<Tab>>,
+    opened: Cell<usize>,
     profiles: RefCell<Vec<BrowserProfile>>,
     /// Providers a key was saved for: the next probe finds them ready.
     keyed: RefCell<Vec<KeyProvider>>,
@@ -68,6 +68,19 @@ impl PreviewHost {
                 .await;
             value
         })
+    }
+}
+
+fn tab(id: String, url: &str, opts: AddTabOptions) -> Tab {
+    Tab {
+        id,
+        url: url.to_owned(),
+        title: "New Tab".to_owned(),
+        web_contents_id: None,
+        initial_url: url.to_owned(),
+        proxy: opts.proxy,
+        partition: opts.partition,
+        profile_id: opts.profile_id,
     }
 }
 
@@ -287,26 +300,26 @@ impl SetupHost for PreviewHost {
     }
 
     fn add_tab(&self, url: &str, opts: AddTabOptions, cx: &mut App) -> String {
-        let id = self.tabs.borrow_mut().add_tab(url, opts);
+        self.opened.set(self.opened.get() + 1);
+        let id = format!("t{}", self.opened.get());
+        self.tabs.borrow_mut().push(tab(id.clone(), url, opts));
         self.say(format!("tabs.addTab({url:?}) → {id}"), cx);
         id
     }
 
     fn close_tab(&self, id: &str, cx: &mut App) {
-        self.tabs.borrow_mut().close_tab(id);
+        self.tabs.borrow_mut().retain(|tab| tab.id != id);
         self.say(format!("tabs.closeTab({id:?})"), cx);
     }
 
     fn set_tab_proxy(&self, id: &str, proxy: Option<ProxyConfig>, cx: &mut App) {
-        self.tabs.borrow_mut().set_tab_proxy(id, proxy);
+        for tab in self.tabs.borrow_mut().iter_mut().filter(|tab| tab.id == id) {
+            tab.proxy.clone_from(&proxy);
+        }
         self.say(format!("tabs.setTabProxy({id:?})"), cx);
     }
 
     fn request_navigation(&self, url: &str, cx: &mut App) {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_millis() as u64);
-        self.navigation.borrow_mut().request(url, now);
         self.say(format!("navigation.request({url:?})"), cx);
     }
 }
@@ -338,9 +351,10 @@ impl Preview {
             // The import offer is a first-run thing; keep it out of the other previews.
             let _ = storage.set("rev:browser-import-offered", "1");
         }
-        let mut tabs = TabsStore::new();
+        let mut tabs = vec![tab("t1".to_owned(), NEW_TAB_URL, AddTabOptions::default())];
         if view == "proxy-on" {
-            tabs.add_tab(
+            tabs.push(tab(
+                "t2".to_owned(),
                 "https://example.com/account",
                 AddTabOptions {
                     proxy: Some(ProxyConfig {
@@ -354,7 +368,7 @@ impl Preview {
                     partition: Some("rever-proxy-m3k9x1ab".to_owned()),
                     ..AddTabOptions::default()
                 },
-            );
+            ));
         }
         let profile = |id: &str, name: &str, kind, source: Option<&str>| BrowserProfile {
             id: id.to_owned(),
@@ -366,8 +380,8 @@ impl Preview {
         let host = Rc::new(PreviewHost {
             storage: storage.clone(),
             choice: RefCell::new(choice),
+            opened: Cell::new(tabs.len()),
             tabs: RefCell::new(tabs),
-            navigation: RefCell::default(),
             profiles: RefCell::new(vec![
                 profile("default", "Default", ProfileKind::Persistent, None),
                 profile("p1", "Work", ProfileKind::Persistent, Some("Chrome")),
@@ -384,13 +398,7 @@ impl Preview {
             let applied = host.clone();
             ProxyButton::new(
                 setup.clone(),
-                move |_| {
-                    let tabs = tabs.tabs.borrow();
-                    tabs.tabs()
-                        .iter()
-                        .find(|tab| tab.id == tabs.active_id())
-                        .cloned()
-                },
+                move |_| tabs.tabs.borrow().last().cloned(),
                 move |cx| applied.say("onApplied(): reload the tab".to_owned(), cx),
                 look_fn.clone(),
                 cx,
@@ -427,15 +435,11 @@ impl Render for Preview {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::resolve(self.look.theme_mode, window.appearance());
         let tabs = self.host.tabs.borrow();
+        let front = tabs.last().map(|tab| &tab.id);
         let open_tabs = tabs
-            .tabs()
             .iter()
             .map(|tab| {
-                let mark = if tab.id == tabs.active_id() {
-                    "●"
-                } else {
-                    "○"
-                };
+                let mark = if Some(&tab.id) == front { "●" } else { "○" };
                 format!("{mark} {} {}", tab.id, tab.url)
             })
             .collect::<Vec<_>>();

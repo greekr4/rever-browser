@@ -1,7 +1,6 @@
 //! Port of `src/renderer/src/stores/app-theme.ts` — the app-level UI theme.
 //!
-//! Distinct from the per-origin *webview* theme (webview_theme.rs) which
-//! recolors the loaded site — this themes the rever-browser chrome itself.
+//! This themes the rever-browser chrome itself, not the loaded site.
 //! `System` follows the OS color scheme.
 
 use std::io;
@@ -14,13 +13,6 @@ use crate::storage::{Storage, field, load_persisted, save_persisted};
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
     System,
-    Light,
-    Dark,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ResolvedTheme {
     Light,
     Dark,
 }
@@ -61,16 +53,6 @@ impl AppThemeStore {
             ThemeMode::Dark => ThemeMode::System,
         };
         self.set_mode(storage, next)
-    }
-}
-
-/// `system_prefers_dark` is the OS color scheme, which the caller asks the
-/// platform for (the TypeScript read it from a media query).
-pub fn resolve_theme(mode: ThemeMode, system_prefers_dark: bool) -> ResolvedTheme {
-    match mode {
-        ThemeMode::System if system_prefers_dark => ResolvedTheme::Dark,
-        ThemeMode::System | ThemeMode::Light => ResolvedTheme::Light,
-        ThemeMode::Dark => ResolvedTheme::Dark,
     }
 }
 
@@ -129,16 +111,5 @@ mod tests {
                 "{raw}"
             );
         }
-    }
-
-    #[test]
-    fn only_system_mode_follows_os_setting() {
-        assert_eq!(resolve_theme(ThemeMode::System, true), ResolvedTheme::Dark);
-        assert_eq!(
-            resolve_theme(ThemeMode::System, false),
-            ResolvedTheme::Light
-        );
-        assert_eq!(resolve_theme(ThemeMode::Light, true), ResolvedTheme::Light);
-        assert_eq!(resolve_theme(ThemeMode::Dark, false), ResolvedTheme::Dark);
     }
 }

@@ -65,7 +65,6 @@ pub const MAX_IMPORTED: usize = 5_000;
 /// Budget for the bodies of all imported requests together, in bytes held; a body that
 /// does not fit is left out (its row stays and is marked).
 pub const MAX_IMPORTED_BODY_BYTES: usize = 128 * 1024 * 1024;
-pub const MAX_PENDING_EXTRA_RESPONSE_HEADERS: usize = 1000;
 
 /// Capture order, like the JavaScript object it replaces: setting a name that
 /// is already there keeps its place.
@@ -475,12 +474,6 @@ impl SocketFrames {
     }
 }
 
-struct PendingExtraHeaders {
-    request_id: String,
-    status_code: u16,
-    headers: Headers,
-}
-
 /// Called before a live row (true) or just a body (false) leaves the ring.
 /// The observer runs synchronously and must not reenter the store.
 pub type EvictionObserver = Box<dyn Fn(Arc<StoredRequest>, bool) + Send + Sync>;
@@ -514,9 +507,6 @@ pub struct TrafficStore {
     // `har:<importId>:<index>`.
     import_order: VecDeque<String>,
     imported: HashMap<String, Arc<StoredRequest>>,
-    // Oldest first. shortcut: lookups scan at most 1000 entries; switch to an
-    // ordered map if the cap grows.
-    pending_extra_response_headers: VecDeque<PendingExtraHeaders>,
 }
 
 impl TrafficStore {
@@ -622,7 +612,6 @@ impl TrafficStore {
         self.ws_frames.clear();
         self.on_their_way.clear();
         self.rows_of_let_go.clear();
-        self.pending_extra_response_headers.clear();
         self.total_body_bytes = 0;
     }
 
@@ -1091,74 +1080,6 @@ impl TrafficStore {
 
     pub fn import_count(&self) -> usize {
         self.import_order.len()
-    }
-
-    // ── responseReceivedExtraInfo merge ─────────────────────────────────────
-    // Network.responseReceived.response.headers omits Set-Cookie (verified against
-    // Chrome via CDP: the event's header map carries no Set-Cookie even when the
-    // server sets one). Chromium delivers the complete raw header block in
-    // Network.responseReceivedExtraInfo instead — the same event Puppeteer uses
-    // for rawHeaders. Ordering of the two events is not guaranteed, so whichever
-    // arrives first is buffered here and merged when the other lands.
-    //
-    // Redirect hops share the requestId, so a buffered block may belong to an
-    // earlier hop than the response being stored. The block's own statusCode is
-    // kept alongside so callers can tell a 302's headers from the final 200's.
-
-    pub fn merge_extra_response_headers(
-        &mut self,
-        request_id: &str,
-        extra_headers: Headers,
-        status_code: u16,
-    ) {
-        // responseReceived already arrived — merge in place. ExtraInfo is the
-        // raw authoritative block, so it wins for shared names (Chromium folds
-        // repeated Set-Cookie into one '\n'-joined value). A block whose
-        // statusCode doesn't match belongs to a different hop of this requestId:
-        // if its responseReceived hasn't landed yet (redirect, auth retry) it is
-        // re-buffered so that event's statusCode check can pick it up; a truly
-        // stale block just expires via the cap.
-        if let Some(existing) = self.entries.get_mut(request_id)
-            && existing.status.is_none_or(|status| status == status_code)
-            && let Some(headers) = &mut row_mut(existing).response_headers
-        {
-            headers.extend(extra_headers);
-            return;
-        }
-        let pending = &mut self.pending_extra_response_headers;
-        if pending.len() >= MAX_PENDING_EXTRA_RESPONSE_HEADERS {
-            pending.pop_front();
-        }
-        // A block that replaces a buffered one keeps that one's place in line.
-        match pending.iter_mut().find(|p| p.request_id == request_id) {
-            Some(buffered) => {
-                buffered.status_code = status_code;
-                buffered.headers = extra_headers;
-            }
-            None => pending.push_back(PendingExtraHeaders {
-                request_id: request_id.to_owned(),
-                status_code,
-                headers: extra_headers,
-            }),
-        }
-    }
-
-    pub fn take_pending_extra_response_headers(
-        &mut self,
-        request_id: &str,
-        status_code: u16,
-    ) -> Option<Headers> {
-        let pending = &mut self.pending_extra_response_headers;
-        let index = pending.iter().position(|p| p.request_id == request_id)?;
-        let extra = pending.remove(index)?;
-        // Only hand the block over when it describes the response that just
-        // arrived — a redirect hop's block shares the requestId but not the status.
-        (extra.status_code == status_code).then_some(extra.headers)
-    }
-
-    pub fn discard_pending_extra_response_headers(&mut self, request_id: &str) {
-        self.pending_extra_response_headers
-            .retain(|p| p.request_id != request_id);
     }
 }
 
@@ -2710,12 +2631,6 @@ mod tests {
             .collect()
     }
 
-    /// `{ ...base, ...pending }` as the CDP callers build it.
-    fn spread(mut base: Headers, pending: Option<Headers>) -> Headers {
-        base.extend(pending.unwrap_or_default());
-        base
-    }
-
     fn response(id: &str, status: u16, response_headers: Headers) -> RequestPatch {
         RequestPatch {
             request_id: id.into(),
@@ -2723,15 +2638,6 @@ mod tests {
             response_headers: Some(response_headers),
             ..RequestPatch::default()
         }
-    }
-
-    fn response_header<'a>(store: &'a TrafficStore, id: &str, name: &str) -> Option<&'a str> {
-        store
-            .get(id)?
-            .response_headers
-            .as_ref()?
-            .get(name)
-            .map(String::as_str)
     }
 
     fn frame(direction: WsDirection, payload: &str, timestamp: u64) -> WsFrame {
@@ -2751,13 +2657,6 @@ mod tests {
             text: text.into(),
             ..ConsoleEntry::default()
         }
-    }
-
-    fn extra() -> Headers {
-        headers([
-            ("Content-Type", "text/html"),
-            ("Set-Cookie", "session=abc; HttpOnly\npref=dark; Secure"),
-        ])
     }
 
     fn imp(id: &str) -> StoredRequest {
@@ -3621,142 +3520,19 @@ mod tests {
         assert_eq!(all.last().unwrap().text, "boom249");
     }
 
-    // CDP Network.responseReceived.response.headers omits Set-Cookie; the raw
-    // header block arrives in responseReceivedExtraInfo in either order.
-
-    #[test]
-    fn merges_extra_info_arriving_before_response_received() {
-        let mut store = TrafficStore::default();
-        store.upsert(patch("r1", "https://a.com/", "a.com"), NOW);
-        store.merge_extra_response_headers("r1", extra(), 200);
-        // responseReceived lands: caller merges pending extra headers over the
-        // event's own header map (same shape as chrome-cdp.ts / external-cdp.ts).
-        let pending = store.take_pending_extra_response_headers("r1", 200);
-        let event = headers([("Content-Type", "text/html"), ("Server", "x")]);
-        store.upsert(response("r1", 200, spread(event, pending)), NOW);
-        assert_eq!(
-            response_header(&store, "r1", "Set-Cookie"),
-            Some("session=abc; HttpOnly\npref=dark; Secure")
-        );
-        assert_eq!(response_header(&store, "r1", "Server"), Some("x"));
-    }
-
-    #[test]
-    fn merges_extra_info_arriving_after_response_received() {
-        let mut store = TrafficStore::default();
-        store.upsert(
-            RequestPatch {
-                status: Some(200),
-                response_headers: Some(headers([("Content-Type", "text/html")])),
-                ..patch("r2", "https://a.com/", "a.com")
-            },
-            NOW,
-        );
-        store.merge_extra_response_headers("r2", extra(), 200);
-        assert_eq!(
-            response_header(&store, "r2", "Set-Cookie"),
-            Some("session=abc; HttpOnly\npref=dark; Secure")
-        );
-        assert_eq!(
-            response_header(&store, "r2", "Content-Type"),
-            Some("text/html")
-        );
-        assert_eq!(store.take_pending_extra_response_headers("r2", 200), None);
-    }
-
-    #[test]
-    fn returns_none_for_request_without_buffered_extra_info() {
-        let mut store = TrafficStore::default();
-        assert_eq!(store.take_pending_extra_response_headers("nope", 200), None);
-    }
-
-    #[test]
-    fn raw_extra_info_block_wins_over_event_header_map() {
-        let mut store = TrafficStore::default();
-        store.upsert(
-            RequestPatch {
-                status: Some(200),
-                response_headers: Some(headers([("X-Shared", "event-value")])),
-                ..patch("r2b", "https://a.com/", "a.com")
-            },
-            NOW,
-        );
-        store.merge_extra_response_headers("r2b", headers([("X-Shared", "raw-value")]), 200);
-        assert_eq!(
-            response_header(&store, "r2b", "X-Shared"),
-            Some("raw-value")
-        );
-    }
-
-    #[test]
-    fn discards_redirect_hop_extra_info_instead_of_leaking_into_final_response() {
-        // Redirect hops share the requestId: /login 302 (Set-Cookie: hop=REDIRECT)
-        // followed by /home 200 (Set-Cookie: hop=FINAL). The 302's raw block must
-        // never land on the 200's stored headers.
-        let mut store = TrafficStore::default();
-        store.upsert(patch("r3", "https://a.com/login", "a.com"), NOW);
-        store.merge_extra_response_headers("r3", headers([("Set-Cookie", "hop=REDIRECT")]), 302);
-        // requestWillBeSent for the next hop carries redirectResponse → discard.
-        store.discard_pending_extra_response_headers("r3");
-        let pending = store.take_pending_extra_response_headers("r3", 200);
-        let event = headers([("Content-Type", "text/html")]);
-        store.upsert(response("r3", 200, spread(event, pending)), NOW);
-        // The final hop's own ExtraInfo arrives after and wins.
-        store.merge_extra_response_headers("r3", headers([("Set-Cookie", "hop=FINAL")]), 200);
-        assert_eq!(
-            response_header(&store, "r3", "Set-Cookie"),
-            Some("hop=FINAL")
-        );
-    }
-
-    #[test]
-    fn discards_buffered_redirect_block_with_mismatched_status() {
-        // A 302's ExtraInfo buffered after the redirect requestWillBeSent (or
-        // without one being observed) is still rejected by the status check.
-        let mut store = TrafficStore::default();
-        store.upsert(patch("r4", "https://a.com/login", "a.com"), NOW);
-        store.merge_extra_response_headers("r4", headers([("Set-Cookie", "hop=REDIRECT")]), 302);
-        assert_eq!(store.take_pending_extra_response_headers("r4", 200), None);
-        // Consumed — a later take must not resurrect it.
-        assert_eq!(store.take_pending_extra_response_headers("r4", 302), None);
-    }
-
-    #[test]
-    fn discards_redirect_hop_extra_info_arriving_after_final_response() {
-        let mut store = TrafficStore::default();
-        store.upsert(
-            RequestPatch {
-                status: Some(200),
-                response_headers: Some(headers([("Set-Cookie", "hop=FINAL")])),
-                ..patch("r5", "https://a.com/home", "a.com")
-            },
-            NOW,
-        );
-        store.merge_extra_response_headers("r5", headers([("Set-Cookie", "hop=REDIRECT")]), 302);
-        assert_eq!(
-            response_header(&store, "r5", "Set-Cookie"),
-            Some("hop=FINAL")
-        );
-    }
-
     #[test]
     fn keeps_final_response_headers_on_auth_retry_with_same_request_id() {
-        // HTTP auth challenges reuse the requestId without redirectResponse:
-        // 401 → 200. The 200's ExtraInfo can land while the stored status is
-        // still 401 — it must not be dropped as a stale redirect hop.
+        // HTTP auth challenges reuse the requestId without redirectResponse: 401, then 200.
         let mut store = TrafficStore::default();
         store.upsert(patch("r6", "https://a.com/", "a.com"), NOW);
-        store.merge_extra_response_headers("r6", headers([("Set-Cookie", "challenge=1")]), 401);
-        let pending = store.take_pending_extra_response_headers("r6", 401);
         let challenge = headers([("WWW-Authenticate", "Basic")]);
-        store.upsert(response("r6", 401, spread(challenge, pending)), NOW);
-        store.merge_extra_response_headers("r6", headers([("Set-Cookie", "hop=FINAL")]), 200);
-        let pending = store.take_pending_extra_response_headers("r6", 200);
-        let event = headers([("Content-Type", "text/html")]);
-        store.upsert(response("r6", 200, spread(event, pending)), NOW);
+        store.upsert(response("r6", 401, challenge), NOW);
+        let last = headers([("Set-Cookie", "hop=FINAL")]);
+        store.upsert(response("r6", 200, last.clone()), NOW);
+        let row = store.get("r6").unwrap();
         assert_eq!(
-            response_header(&store, "r6", "Set-Cookie"),
-            Some("hop=FINAL")
+            (row.status, row.response_headers.as_ref()),
+            (Some(200), Some(&last))
         );
     }
 

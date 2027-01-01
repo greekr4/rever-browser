@@ -1,5 +1,5 @@
 //! Port of `secret-scan.ts`: credential and PII patterns, masking,
-//! and the per-request scan behind the secret tools and session-log redaction.
+//! and the per-request scan behind the secret tools and the masking of logs and reports.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -1777,7 +1777,7 @@ fn mask_urls_at(value: &mut Value, names: &[String]) {
     }
 }
 
-/// PII beyond credentials. Session logs persist to disk, so we also strip the
+/// PII beyond credentials. Scan logs and reports persist to disk, so we also strip the
 /// user data (emails, phones, OAuth refresh/access tokens) that reversing
 /// transcripts routinely carry. Best-effort — not a guarantee no secret leaks.
 pub static PII_PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
@@ -2015,20 +2015,6 @@ fn mask_values(text: &str, hide: fn(&str) -> String) -> String {
     NAMED
         .replace_all(&out, |found: &Captures| shown(&found[0], true))
         .into_owned()
-}
-
-/// Redact every string in a value in its natural (unescaped) form before it is
-/// re-serialized — catches secrets embedded in JSON that escaped quotes would hide.
-pub fn redact_deep(value: &Value) -> Value {
-    match value {
-        Value::String(text) => Value::String(redact(text)),
-        Value::Array(items) => items.iter().map(redact_deep).collect(),
-        Value::Object(fields) => fields
-            .iter()
-            .map(|(key, value)| (key.clone(), redact_deep(value)))
-            .collect(),
-        other => other.clone(),
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -2590,22 +2576,6 @@ mod tests {
     fn keeps_original_text_when_no_secrets() {
         let plain = "GET /v1/jobs 는 공개 목록입니다";
         assert_eq!(redact(plain), plain);
-    }
-
-    #[test]
-    fn masks_only_nested_strings_and_keeps_structure() {
-        let input = json!({
-            "update": {
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "text": "Bearer 6c70a033abcd1234efgh" }
-            },
-            "n": 42
-        });
-        let out = redact_deep(&input);
-        assert_eq!(out["n"], 42);
-        assert_eq!(out["update"]["sessionUpdate"], "agent_message_chunk");
-        let text = out["update"]["content"]["text"].as_str().unwrap();
-        assert!(!text.contains("6c70a033abcd1234efgh"));
     }
 
     // The cases below are not in the TypeScript suite. Their expected values

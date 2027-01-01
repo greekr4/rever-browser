@@ -3,7 +3,7 @@ name = "rever-ui-state"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "Interface state stores (tabs, settings, drafts) ported from src/renderer/src/stores, without GPUI"
+description = "Interface state stores (tabs, settings, chats) ported from src/renderer/src/stores, without GPUI"
 
 [dependencies]
 # How a file of the user is saved without losing the old one.

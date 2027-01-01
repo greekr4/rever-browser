@@ -63,8 +63,7 @@ pub enum Decision {
     Reject,
 }
 
-/// What `recordApprovalAudit` received: an audit entry before the audit store
-/// adds its id and timestamp.
+/// What `recordApprovalAudit` received: an audit entry, without an id or a timestamp.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalAudit {
     /// Best-effort tool label (matched risky tool id, else the request title).

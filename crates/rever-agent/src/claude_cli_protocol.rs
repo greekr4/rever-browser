@@ -14,61 +14,6 @@ use serde_json::{Value, json};
 /// Internal tool discovery events are hidden from the chat.
 const HIDDEN_TOOLS: &[&str] = &["ToolSearch"];
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CliModel {
-    pub value: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub resolved_model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supported_effort_levels: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_fast_mode: Option<bool>,
-}
-
-/// Session knobs beyond the model, changed live with apply_flag_settings.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CliOptions {
-    pub effort: Option<String>,
-    pub fast_mode: bool,
-}
-
-/// get_settings response → the effort/fast mode actually in force.
-pub fn options_from_settings(r: &Value) -> CliOptions {
-    CliOptions {
-        effort: r
-            .pointer("/applied/effort")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        fast_mode: r.pointer("/effective/fastMode") == Some(&Value::Bool(true)),
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum FlagKey {
-    Effort,
-    FastMode,
-}
-
-/// One option change → the apply_flag_settings request body.
-pub fn flag_settings_request(key: FlagKey, value: &Value) -> Result<Value, &'static str> {
-    let settings = match key {
-        FlagKey::Effort => {
-            json!({ "effortLevel": value.as_str().ok_or("effort must be a level name")? })
-        }
-        FlagKey::FastMode => {
-            json!({ "fastMode": value.as_bool().ok_or("fastMode must be true or false")? })
-        }
-    };
-    Ok(json!({ "subtype": "apply_flag_settings", "settings": settings }))
-}
-
 pub const REVER_CLI_GUIDE: &str = "Run every Rever tool through Bash as `revb`. \
 `revb list` prints the tool names, `revb describe <tool>` prints one tool's argument schema, \
 `revb skill` prints the full guide, and `revb call <tool> '{\"key\":\"value\"}'` calls one.";
@@ -553,48 +498,6 @@ pub fn error_response(request_id: &str, error: &str) -> String {
     }))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CliModelEntry {
-    pub model_id: String,
-    pub name: String,
-    pub description: Option<String>,
-    pub effort_levels: Vec<String>,
-    pub supports_fast_mode: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CliModelState {
-    pub available_models: Vec<CliModelEntry>,
-    pub current_model_id: Option<String>,
-    pub effort: Option<String>,
-    pub fast_mode: bool,
-}
-
-/// initialize's model list → the model-picker state.
-pub fn model_state(
-    models: &[CliModel],
-    current: Option<&str>,
-    options: Option<&CliOptions>,
-) -> CliModelState {
-    CliModelState {
-        available_models: models
-            .iter()
-            .map(|m| CliModelEntry {
-                model_id: m.value.clone(),
-                name: m.display_name.clone().unwrap_or_else(|| m.value.clone()),
-                description: m.description.clone(),
-                effort_levels: m.supported_effort_levels.clone().unwrap_or_default(),
-                supports_fast_mode: m.supports_fast_mode == Some(true),
-            })
-            .collect(),
-        current_model_id: current.map(str::to_owned),
-        effort: options.and_then(|o| o.effort.clone()),
-        fast_mode: options.is_some_and(|o| o.fast_mode),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1073,74 +976,5 @@ mod tests {
                 "response": { "behavior": "deny", "message": "run one revb call" }
             })
         );
-    }
-
-    // ── modelState ──
-
-    #[test]
-    fn turns_initialize_models_current_effort_and_fast_mode_into_picker_form() {
-        let models: Vec<CliModel> = serde_json::from_value(json!([
-            { "value": "opus", "displayName": "Opus 5.5", "description": "x", "supportedEffortLevels": ["low", "high"], "supportsFastMode": true }
-        ]))
-        .unwrap();
-        let options = CliOptions {
-            effort: Some("high".to_owned()),
-            fast_mode: false,
-        };
-        assert_eq!(
-            serde_json::to_value(model_state(&models, Some("opus"), Some(&options))).unwrap(),
-            json!({
-                "availableModels": [{ "modelId": "opus", "name": "Opus 5.5", "description": "x", "effortLevels": ["low", "high"], "supportsFastMode": true }],
-                "currentModelId": "opus",
-                "effort": "high",
-                "fastMode": false
-            })
-        );
-        let haiku = CliModel {
-            value: "haiku".to_owned(),
-            ..CliModel::default()
-        };
-        let state = model_state(&[haiku], None, None);
-        assert_eq!(
-            state.available_models[0].effort_levels,
-            Vec::<String>::new()
-        );
-        assert!(!state.available_models[0].supports_fast_mode);
-    }
-
-    // ── 추론 수준·빠른 모드 ──
-
-    #[test]
-    fn reads_effective_values_from_get_settings_response() {
-        assert_eq!(
-            options_from_settings(
-                &json!({ "effective": { "fastMode": true }, "applied": { "effort": "low" } })
-            ),
-            CliOptions {
-                effort: Some("low".to_owned()),
-                fast_mode: true
-            }
-        );
-        assert_eq!(
-            options_from_settings(&json!({ "applied": { "effort": null } })),
-            CliOptions {
-                effort: None,
-                fast_mode: false
-            }
-        );
-    }
-
-    #[test]
-    fn builds_apply_flag_settings_request_and_rejects_bad_values() {
-        assert_eq!(
-            flag_settings_request(FlagKey::Effort, &json!("xhigh")),
-            Ok(json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": "xhigh" } }))
-        );
-        assert_eq!(
-            flag_settings_request(FlagKey::FastMode, &json!(true)),
-            Ok(json!({ "subtype": "apply_flag_settings", "settings": { "fastMode": true } }))
-        );
-        assert!(flag_settings_request(FlagKey::Effort, &json!(true)).is_err());
-        assert!(flag_settings_request(FlagKey::FastMode, &json!("yes")).is_err());
     }
 }

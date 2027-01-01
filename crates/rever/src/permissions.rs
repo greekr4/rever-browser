@@ -77,8 +77,7 @@ impl RiskyTools for ChatRules {
 
 /// The chat's queue with the auto-approve setting the profile was left with. It is on until
 /// the user turns it off.
-// shortcut: the approvals are not written to the audit log yet; connect
-// `ApprovalAuditStore` when the log's panel is ported.
+// shortcut: the approvals are written to no audit log; add one when it gets a panel.
 pub(crate) fn open_queue(storage: &dyn Storage) -> PermissionStore<ChatRules> {
     let mut queue = PermissionStore::new(ChatRules, |_| {});
     let stored = storage.get(AUTO_APPROVE_STORAGE_KEY);
